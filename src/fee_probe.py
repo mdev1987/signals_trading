@@ -1,0 +1,395 @@
+"""One-shot round-trip probe: what does a real fill actually cost?
+
+Read-only by default. The probe answers the one question paper cannot: how far
+an *executed* swap lands from the quote it was built on, and therefore how much
+of the deployed 1.25 %/side broker overlay is real cost rather than buffer.
+
+Modes
+-----
+``--quote-only`` (default)
+    Build a real Jupiter order for both legs and report the round trip the
+    quotes imply. No private key, no signature, no broadcast.
+
+``--execute``
+    Buy ``--notional-sol`` of ``--mint``, then immediately sell exactly the
+    filled token amount. Records executed-vs-quoted for each leg. Requires
+    ``LIVE_TRADING_ENABLED=1`` and ``SOLANA_PRIVATE_KEY`` in the environment;
+    fails closed without them. Exactly one buy and one sell per invocation —
+    there is no loop, no retry ladder beyond the executor's own, and no
+    Telegram, store or lane state is touched.
+
+Why the size matters
+--------------------
+A priority fee is fixed in SOL, so as a percentage it scales with 1/notional.
+Probing at 0.02 SOL would inflate it five-fold relative to the lane's 0.1 SOL
+and measure an artefact. The default is therefore the lane's own size.
+
+The key is read from the environment only, never from argv: a flag would put
+secret material in ``ps`` output and shell history.
+
+Usage::
+
+    env PYTHONPATH=src .venv/bin/python src/fee_probe.py --mint <MINT>
+
+    env PYTHONPATH=src LIVE_TRADING_ENABLED=1 .venv/bin/python src/fee_probe.py \\
+        --mint <MINT> --execute --i-accept-the-loss
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from paper_bot.execution import LiveSolanaExecutor, live_config_from_env
+from paper_bot.models import WSOL_MINT
+from paper_bot.quotes import JupiterQuoteProvider, QuoteError
+
+LAMPORTS_PER_SOL = 1_000_000_000
+DEFAULT_NOTIONAL_SOL = 0.1
+# A probe is a measurement, not a position. Anything above this is a trade and
+# needs its own pre-registration.
+HARD_MAX_NOTIONAL_SOL = 0.2
+DEFAULT_SLIPPAGE_BPS = 50
+# A pool far thinner than the lane's population measures the wrong thing. The
+# lane's median entry impact is ~1.5 %, so 5 % is already generous.
+MAX_REPRESENTATIVE_IMPACT_PCT = 5.0
+# The deployed broker overlay, both sides, in basis points.
+DEPLOYED_OVERLAY_ROUND_TRIP_BPS = 250.0
+
+
+def deviation_bps(actual: int | float, reference: int | float) -> float | None:
+    """Signed distance of ``actual`` from ``reference``, in basis points.
+
+    Negative means the outcome was worse than the reference. ``None`` when the
+    reference is missing, so an absent quote never masquerades as a perfect one.
+    """
+    if not reference or float(reference) <= 0:
+        return None
+    return (float(actual) / float(reference) - 1.0) * 10_000.0
+
+
+def round_trip_bps(sol_in_lamports: int, sol_out_lamports: int) -> float | None:
+    """Cost of a completed round trip, in bps of the SOL put in."""
+    return deviation_bps(sol_out_lamports, sol_in_lamports)
+
+
+def executed_amounts(fill: Any) -> tuple[int, int, int, int]:
+    """``(quoted_out, executed_out, quoted_in, executed_in)`` for a live fill.
+
+    ``outputAmountResult`` is what the chain actually delivered; ``outAmount``
+    is only what Jupiter promised when it built the order. The difference is
+    the quantity this probe exists to measure.
+    """
+    raw = getattr(getattr(fill, "quote", None), "raw", None) or {}
+    order = raw.get("order") or {}
+    result = raw.get("execute") or {}
+    quoted_out = int(order.get("outAmount") or 0)
+    quoted_in = int(order.get("inAmount") or 0)
+    executed_out = int(result.get("outputAmountResult") or quoted_out)
+    executed_in = int(result.get("inputAmountResult") or quoted_in)
+    return quoted_out, executed_out, quoted_in, executed_in
+
+
+def _leg(payload: Any) -> dict[str, Any]:
+    """Compact a :class:`FillQuote` down to the fields worth keeping."""
+    return {
+        "in_amount": payload.in_amount,
+        "out_amount": payload.out_amount,
+        "price_sol": payload.price_sol,
+        "price_impact_pct": payload.price_impact_pct,
+        "router": payload.router,
+        "request_id": payload.request_id,
+        "slippage_bps": payload.slippage_bps,
+        "latency_ms": payload.latency_ms,
+        "quoted_at_ms": payload.quoted_at_ms,
+    }
+
+
+def validate(
+    *,
+    mint: str,
+    notional_sol: float,
+    execute: bool,
+    accepted: bool,
+) -> None:
+    """Refuse the invocation before any network call if it cannot be trusted."""
+    if not mint or not mint.strip():
+        raise ValueError("--mint is required")
+    if mint.strip() == WSOL_MINT:
+        raise ValueError("--mint must be a token, not wrapped SOL")
+    if notional_sol <= 0:
+        raise ValueError("--notional-sol must be positive")
+    if notional_sol > HARD_MAX_NOTIONAL_SOL:
+        raise ValueError(
+            f"--notional-sol {notional_sol} exceeds the probe cap of "
+            f"{HARD_MAX_NOTIONAL_SOL} SOL"
+        )
+    if execute and not accepted:
+        raise ValueError("--execute also requires --i-accept-the-loss")
+
+
+async def quote_only(
+    mint: str, notional_sol: float, slippage_bps: int
+) -> dict[str, Any]:
+    """Quote both legs. Spends nothing and needs no key."""
+    provider = JupiterQuoteProvider(
+        api_key=os.environ.get("JUPITER_API_KEY") or None,
+        slippage_bps=slippage_bps,
+    )
+    try:
+        entry = await provider.entry_quote(mint, notional_sol, None)
+        decimals = await provider.metadata.decimals(mint)
+        tokens = entry.out_amount / (10**decimals)
+        exit_quote = await provider.exit_quote(mint, tokens, None)
+    finally:
+        await provider.close()
+
+    trip = round_trip_bps(entry.in_amount, exit_quote.out_amount)
+    return {
+        "mode": "quote_only",
+        "mint": mint,
+        "notional_sol": notional_sol,
+        "slippage_bps": slippage_bps,
+        "entry": _leg(entry),
+        "exit": _leg(exit_quote),
+        "quote_implied_round_trip_bps": trip,
+        "unmodeled_round_trip_bps": None,
+        "open_position": None,
+    }
+
+
+async def execute(
+    mint: str, notional_sol: float, slippage_bps: int
+) -> dict[str, Any]:
+    """Buy, then sell the exact filled amount. One shot, no loop."""
+    config = live_config_from_env(
+        dict(os.environ),
+        enabled=True,
+        slippage_bps=slippage_bps,
+        max_notional_sol=notional_sol,
+    )
+    if not config.enabled:
+        raise RuntimeError(
+            "refusing to sign: LIVE_TRADING_ENABLED=1 is required in addition "
+            "to --execute"
+        )
+    if not config.private_key:
+        raise RuntimeError("refusing to sign: SOLANA_PRIVATE_KEY is not set")
+
+    executor = LiveSolanaExecutor(config)
+    record: dict[str, Any] = {
+        "mode": "execute",
+        "mint": mint,
+        "notional_sol": notional_sol,
+        "slippage_bps": slippage_bps,
+        "entry": None,
+        "exit": None,
+        "quote_implied_round_trip_bps": None,
+        "unmodeled_round_trip_bps": None,
+        "open_position": None,
+    }
+    try:
+        buy = await executor.buy(mint, notional_sol)
+        quoted_out, executed_out, quoted_in, executed_in = executed_amounts(buy)
+        record["entry"] = {
+            **_leg(buy.quote),
+            "signature": buy.signature,
+            "tokens": buy.size,
+            "value_sol": buy.value_sol,
+            "quoted_out": quoted_out,
+            "executed_out": executed_out,
+            "quoted_in": quoted_in,
+            "executed_in": executed_in,
+            "fill_vs_quote_bps": deviation_bps(executed_out, quoted_out),
+        }
+    finally:
+        await executor.close()
+
+    try:
+        executor = LiveSolanaExecutor(config)
+        try:
+            sell = await executor.sell(mint, buy.size)
+        finally:
+            await executor.close()
+        quoted_out, executed_out, quoted_in, executed_in = executed_amounts(sell)
+        record["exit"] = {
+            **_leg(sell.quote),
+            "signature": sell.signature,
+            "tokens": sell.size,
+            "value_sol": sell.value_sol,
+            "quoted_out": quoted_out,
+            "executed_out": executed_out,
+            "quoted_in": quoted_in,
+            "executed_in": executed_in,
+            "fill_vs_quote_bps": deviation_bps(executed_out, quoted_out),
+        }
+    except Exception as exc:  # noqa: BLE001 - the bag matters more than the type
+        # A half round trip leaves a real position. Never swallow this.
+        record["open_position"] = {
+            "mint": mint,
+            "tokens": buy.size,
+            "entry_signature": buy.signature,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        return record
+
+    entry_leg = record["entry"]
+    exit_leg = record["exit"]
+    record["quote_implied_round_trip_bps"] = round_trip_bps(
+        entry_leg["quoted_in"], exit_leg["quoted_out"]
+    )
+    legs = [
+        value
+        for value in (
+            entry_leg["fill_vs_quote_bps"],
+            exit_leg["fill_vs_quote_bps"],
+        )
+        if value is not None
+    ]
+    record["unmodeled_round_trip_bps"] = sum(legs) if legs else None
+    return record
+
+
+def render(record: dict[str, Any]) -> str:
+    """Human summary. Deliberately shows the reference it is comparing to."""
+    lines = [
+        f"# Fee probe: {record['mint']}",
+        "",
+        f"- mode: **{record['mode']}**",
+        f"- notional: **{record['notional_sol']} SOL**",
+        f"- slippage tolerance: **{record['slippage_bps']} bps**",
+    ]
+    open_position = record.get("open_position")
+    if open_position:
+        lines += [
+            "",
+            "## !! POSITION LEFT OPEN !!",
+            "",
+            f"- mint: `{open_position['mint']}`",
+            f"- tokens: **{open_position['tokens']}**",
+            f"- entry signature: `{open_position['entry_signature']}`",
+            f"- sell failed: {open_position['error']}",
+            "",
+            "Sell this amount before doing anything else.",
+        ]
+        return "\n".join(lines)
+
+    for name in ("entry", "exit"):
+        leg = record.get(name)
+        if not leg:
+            continue
+        lines += [
+            "",
+            f"## {name}",
+            "",
+            f"- quote: {leg['in_amount']} in -> {leg['out_amount']} out",
+            f"- price impact: {leg['price_impact_pct']} %",
+            f"- router: `{leg['router']}` at {leg['slippage_bps']} bps",
+            f"- latency: {leg['latency_ms']} ms",
+        ]
+        if leg.get("executed_out") is not None:
+            lines += [
+                f"- executed: {leg['executed_in']} in -> "
+                f"{leg['executed_out']} out",
+                f"- fill vs quote: **{leg['fill_vs_quote_bps']:+.1f} bps**",
+            ]
+
+    trip = record.get("quote_implied_round_trip_bps")
+    if trip is not None:
+        lines += ["", "## Round trip", "", f"- quoted: **{trip:+.1f} bps**"]
+    unmodeled = record.get("unmodeled_round_trip_bps")
+    if unmodeled is not None:
+        covered = DEPLOYED_OVERLAY_ROUND_TRIP_BPS + unmodeled
+        verdict = (
+            "overlay is conservative"
+            if covered > 0
+            else "overlay is too small"
+        )
+        lines += [
+            f"- executed-vs-quote, both legs: **{unmodeled:+.1f} bps**",
+            f"- deployed overlay: {DEPLOYED_OVERLAY_ROUND_TRIP_BPS:+.0f} bps",
+            f"- overlay minus measured: **{covered:+.1f} bps** ({verdict})",
+        ]
+    elif record["mode"] == "quote_only":
+        lines += [
+            "",
+            "_Quote-only: the executed-vs-quote term is not measured. "
+            "Re-run with `--execute` for it._",
+        ]
+    return "\n".join(lines)
+
+
+def write_record(record: dict[str, Any], out_dir: Path) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    path = out_dir / f"probe_{stamp}.json"
+    path.write_text(
+        json.dumps(record, indent=2, sort_keys=True, default=str) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="One-shot round-trip cost probe (read-only by default)."
+    )
+    parser.add_argument("--mint", required=True)
+    parser.add_argument(
+        "--notional-sol", type=float, default=DEFAULT_NOTIONAL_SOL
+    )
+    parser.add_argument("--slippage-bps", type=int, default=DEFAULT_SLIPPAGE_BPS)
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="actually sign and broadcast one buy and one sell",
+    )
+    parser.add_argument("--i-accept-the-loss", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--out-dir", type=Path, default=Path("output/fee_probe"))
+    args = parser.parse_args(argv)
+
+    try:
+        validate(
+            mint=args.mint,
+            notional_sol=args.notional_sol,
+            execute=args.execute,
+            accepted=args.i_accept_the_loss,
+        )
+    except ValueError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+
+    if args.execute:
+        print(
+            "!! EXECUTING: this will sign and broadcast one buy and one sell",
+            file=sys.stderr,
+        )
+
+    runner = execute if args.execute else quote_only
+    try:
+        record = asyncio.run(
+            runner(args.mint.strip(), args.notional_sol, args.slippage_bps)
+        )
+    except (QuoteError, RuntimeError) as exc:
+        print(f"probe failed: {exc}", file=sys.stderr)
+        return 1
+
+    record["ts_utc"] = datetime.now(UTC).isoformat()
+    path = write_record(record, args.out_dir)
+    if args.json:
+        print(json.dumps(record, indent=2, sort_keys=True, default=str))
+    else:
+        print(render(record))
+    print(f"\nwrote {path}")
+    return 2 if record.get("open_position") else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
