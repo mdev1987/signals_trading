@@ -168,25 +168,46 @@ would need its own pre-registration.
 `--quote-only` builds a real Jupiter order for both legs and spends nothing.
 Three targets, 0.1 SOL, 50 bps tolerance:
 
-| target | entry / exit impact | round trip |
-| --- | --- | ---: |
-| USDC (deep route) | 0.03 % / 0.00 % | **+0.9 bps** |
-| pump-amm pool, matured | 0.50 % / −1.31 % | **−81.8 bps** |
-| lane entries already dead | −100 % / −100 % | −9,998 bps |
+| target | router | declared fee | entry / exit impact | round trip |
+| --- | --- | ---: | --- | ---: |
+| USDC | `jupiterz` | 2 bps | 0.00 % / 0.02 % | **+2.0 bps** |
+| pump-amm pool, matured | `metis` | 10 bps | 0.50 % / −1.31 % | **−81.8 bps** |
+| lane entries already dead | — | — | −100 % / −100 % | −9,998 bps |
 
 The dead rows are the control: the probe reads the pool, it does not invent a
-price. The deep-route row is a surprise — the documented platform fee is
-`feeBps` = 10, i.e. ~20 bps round trip, but the measured USDC round trip is
-~1 bps, so the platform fee is not being charged on that route. Worth
-confirming before it is relied on in a cost model.
+price.
 
-The −81.8 bps row is the **optimistic** end: that pool survived and deepened,
-while `docs/EXECUTION_RESEARCH.md` measured a 233 bps median quote-embedded
-round trip at entry on the fresh pools the lane actually buys. Either way, the
-250 bps overlay sits **on top of** that cost and is comparable to or larger than
-the entire measured term.
+**`feeBps` is route-dependent, not a constant.** Per Jupiter's docs the
+top-level `feeBps` is the *total* charged rate and `platformFee.feeBps` is
+Jupiter's own share; the two diverge when gasless support is being recouped.
+Measured: USDC on `jupiterz` declares **2 bps**, while all 319 of the lane's
+pump-amm quotes on `metis` declare **10 bps** (`feeBps` and
+`platformFee.feeBps` both 10). So the 20 bps round-trip platform component in
+`docs/EXECUTION_RESEARCH.md` is real for this lane, and an early reading of the
+USDC number as "no fee is charged" was wrong — it was a cheaper route.
 
-`--quote-only` cannot see fill-vs-quote, which is the one term still
+The −81.8 bps pump-amm row is the **optimistic** end: that pool survived and
+deepened, while `docs/EXECUTION_RESEARCH.md` measured a 233 bps median
+quote-embedded round trip at entry on the fresh pools the lane actually buys.
+Either way, the 250 bps overlay sits **on top of** that cost and is comparable
+to or larger than the entire measured term.
+
+### Gasless quotes are not measurements
+
+Jupiter can make a swap gasless by three paths: automatic sponsorship for a
+taker holding under 0.01 SOL, an RFQ (`jupiterz`) market maker paying
+signature and priority fees, or an integrator `payer`. The reliable test is
+`signatureFeePayer != taker`. A gasless leg paid no signature or priority fee,
+so the gap it shows is not a cost the lane would ever pay.
+
+The lane is immune: all 319 recorded quotes carry `taker: null` and
+`gasless: false`, because the paper provider quotes without a taker. The probe
+is not immune, because `--execute` must send a taker. `src/fee_probe.py`
+therefore records `fee_bps`, `platform_fee_bps`, `router`, `taker` and
+`signature_fee_payer` per leg, flags a gasless leg, and refuses to compare one
+against the deployed overlay.
+
+`--quote-only` still cannot see fill-vs-quote, which is the one term left
 unmeasured; `--execute` measures it and is a human-run action.
 
 ## Verdict

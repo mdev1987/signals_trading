@@ -114,6 +114,44 @@ def probe_environment(path: Path | None = None) -> dict[str, str]:
     return merged
 
 
+def _order_payload(payload: Any) -> dict[str, Any]:
+    """The raw ``/order`` body, whichever shape the caller produced."""
+    raw = getattr(payload, "raw", None) or {}
+    if not isinstance(raw, dict):
+        return {}
+    order = raw.get("order")
+    if isinstance(order, dict):
+        return order
+    return raw
+
+
+def fee_fields(payload: Any) -> dict[str, Any]:
+    """Fee and sponsorship fields, which decide whether a quote is measurable.
+
+    A quote where ``signatureFeePayer`` differs from ``taker`` is gasless: the
+    signature and priority fees were paid by Jupiter's sponsor wallet or by an
+    RFQ market maker. The round trip it implies is then *not* the cost of a
+    self-paid swap, and treating it as one understates the real cost.
+    """
+    order = _order_payload(payload)
+    taker = order.get("taker")
+    payer = order.get("signatureFeePayer")
+    platform = order.get("platformFee")
+    return {
+        "fee_bps": order.get("feeBps"),
+        "platform_fee_bps": (
+            platform.get("feeBps") if isinstance(platform, dict) else None
+        ),
+        "taker": taker,
+        "signature_fee_payer": payer,
+        "gasless": bool(payer) and payer != taker,
+        "priority_fee_lamports": order.get("prioritizationFeeLamports"),
+        "signature_fee_lamports": order.get("signatureFeeLamports"),
+        "rent_fee_lamports": order.get("rentFeeLamports"),
+        "other_amount_threshold": order.get("otherAmountThreshold"),
+    }
+
+
 def _leg(payload: Any) -> dict[str, Any]:
     """Compact a :class:`FillQuote` down to the fields worth keeping."""
     return {
@@ -126,6 +164,7 @@ def _leg(payload: Any) -> dict[str, Any]:
         "slippage_bps": payload.slippage_bps,
         "latency_ms": payload.latency_ms,
         "quoted_at_ms": payload.quoted_at_ms,
+        **fee_fields(payload),
     }
 
 
@@ -302,6 +341,16 @@ def render(record: dict[str, Any]) -> str:
             f"- router: `{leg['router']}` at {leg['slippage_bps']} bps",
             f"- latency: {leg['latency_ms']} ms",
         ]
+        if leg.get("fee_bps") is not None:
+            lines.append(
+                f"- fee: {leg['fee_bps']} bps "
+                f"(platform {leg.get('platform_fee_bps')} bps)"
+            )
+        if leg.get("gasless"):
+            lines += [
+                f"- **GASLESS**: fees paid by "
+                f"`{leg.get('signature_fee_payer')}`, not the taker",
+            ]
         if leg.get("executed_out") is not None:
             lines += [
                 f"- executed: {leg['executed_in']} in -> "
@@ -309,11 +358,26 @@ def render(record: dict[str, Any]) -> str:
                 f"- fill vs quote: **{leg['fill_vs_quote_bps']:+.1f} bps**",
             ]
 
+    gasless = [
+        name for name in ("entry", "exit") if (record.get(name) or {}).get(
+            "gasless"
+        )
+    ]
+    if gasless:
+        lines += [
+            "",
+            "> **Not a valid cost measurement.** "
+            f"{' and '.join(gasless)} routed gasless, so the signature and "
+            "priority fees were paid by Jupiter or an RFQ market maker. "
+            "Re-run until the route is self-paid, or subtract the sponsored "
+            "fees before comparing against the deployed overlay.",
+        ]
+
     trip = record.get("quote_implied_round_trip_bps")
     if trip is not None:
         lines += ["", "## Round trip", "", f"- quoted: **{trip:+.1f} bps**"]
     unmodeled = record.get("unmodeled_round_trip_bps")
-    if unmodeled is not None:
+    if unmodeled is not None and not gasless:
         covered = DEPLOYED_OVERLAY_ROUND_TRIP_BPS + unmodeled
         verdict = (
             "overlay is conservative"
@@ -325,6 +389,13 @@ def render(record: dict[str, Any]) -> str:
             f"- deployed overlay: {DEPLOYED_OVERLAY_ROUND_TRIP_BPS:+.0f} bps",
             f"- overlay minus measured: **{covered:+.1f} bps** ({verdict})",
         ]
+    elif unmodeled is not None:
+        # A gasless leg paid no signature or priority fee, so the gap it shows
+        # is not a cost the lane would ever pay.
+        lines.append(
+            f"- executed-vs-quote, both legs: **{unmodeled:+.1f} bps** "
+            "(gasless, not comparable to the overlay)"
+        )
     elif record["mode"] == "quote_only":
         lines += [
             "",

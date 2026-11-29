@@ -28,6 +28,7 @@ from fee_probe import (  # noqa: E402
     _filled_leg,
     deviation_bps,
     executed_amounts,
+    fee_fields,
     main,
     probe_environment,
     render,
@@ -145,6 +146,55 @@ class GuardTests(unittest.TestCase):
         )
 
 
+class FeeFieldTests(unittest.TestCase):
+    """A gasless quote is not a cost measurement, so it has to be detectable."""
+
+    def test_a_self_paid_quote_is_not_gasless(self) -> None:
+        payload = SimpleNamespace(
+            raw={
+                "feeBps": 10,
+                "platformFee": {"feeBps": 10},
+                "taker": "TAKER",
+                "signatureFeePayer": "TAKER",
+                "router": "metis",
+            }
+        )
+        fields = fee_fields(payload)
+        self.assertFalse(fields["gasless"])
+        self.assertEqual(fields["fee_bps"], 10)
+        self.assertEqual(fields["platform_fee_bps"], 10)
+
+    def test_a_sponsored_quote_is_gasless(self) -> None:
+        payload = SimpleNamespace(
+            raw={
+                "taker": "TAKER",
+                "signatureFeePayer": "gasTzr94Pmp4Gf8vknQnqxeYxdgwFjbgdJa4msYRpnB",
+                "router": "metis",
+            }
+        )
+        self.assertTrue(fee_fields(payload)["gasless"])
+
+    def test_a_quote_without_a_taker_is_not_gasless(self) -> None:
+        # The paper lane quotes with no taker; that is absence, not sponsorship.
+        payload = SimpleNamespace(raw={"feeBps": 10, "signatureFeePayer": None})
+        self.assertFalse(fee_fields(payload)["gasless"])
+
+    def test_live_fills_read_the_nested_order(self) -> None:
+        payload = SimpleNamespace(
+            raw={
+                "order": {
+                    "feeBps": 10,
+                    "taker": "T",
+                    "signatureFeePayer": "MM",
+                },
+                "execute": {},
+            }
+        )
+        fields = fee_fields(payload)
+        self.assertTrue(fields["gasless"])
+        self.assertEqual(fields["fee_bps"], 10)
+
+
 class RenderTests(unittest.TestCase):
     def _record(self, **overrides):
         record = {
@@ -206,6 +256,14 @@ class RenderTests(unittest.TestCase):
             unmodeled_round_trip_bps=None,
         )
         self.assertIn("not measured", render(record))
+
+    def test_a_gasless_leg_is_not_compared_to_the_overlay(self) -> None:
+        record = self._record(unmodeled_round_trip_bps=-10.0)
+        record["entry"]["gasless"] = True
+        text = render(record)
+        self.assertIn("Not a valid cost measurement", text)
+        self.assertIn("not comparable to the overlay", text)
+        self.assertNotIn("overlay is conservative", text)
 
     def test_an_open_position_is_shouted_about(self) -> None:
         record = self._record(
