@@ -35,6 +35,7 @@ SUPPORTED_RULES = (
     "scanner_pumpfun_amm_tp50",
     "scanner_pumpfun_amm_quote50",
     "scanner_pumpfun_amm_tp50_quote_guard",
+    "scanner_pumpfun_amm_entry_exitability_v1",
 )
 
 # Human-readable descriptions used by the startup report and meta.json.
@@ -93,6 +94,12 @@ RULE_DESCRIPTIONS = {
         "probed every 15 s; fractional-route recovery on an unavailable "
         "full-size quote (pre-registered exit variant)"
     ),
+    "scanner_pumpfun_amm_entry_exitability_v1": (
+        "frozen scanner entry with a pre-entry full-position exitability gate: "
+        "buy at the normal notional, sell-quote the exact buy-quote token amount, "
+        "and reject when the net round-trip output is <= 1% of the buy input "
+        "(pre-registered entry experiment, docs/ENTRY_EXITABILITY_GATE_PREREGISTRATION.txt)"
+    ),
 }
 
 # Scanner-feed strategy (2026-11-22). On the four replay days with scanner
@@ -127,6 +134,12 @@ SCANNER_QUOTE_GUARD_RULE = "scanner_pumpfun_amm_quote50"
 # guard walks the normal exit-fraction ladder instead of waiting blind. Its own
 # recovery snapshot keeps the sample separate from every other lane.
 SCANNER_TP50_QUOTE_GUARD_RULE = "scanner_pumpfun_amm_tp50_quote_guard"
+# Pre-registered entry experiment lane
+# (docs/ENTRY_EXITABILITY_GATE_PREREGISTRATION.txt). Same scanner card entry
+# and frozen exit policy as ``scanner_pumpfun_amm``; the single added decision
+# is the pre-entry full-position exitability gate. Its own recovery snapshot
+# keeps its sample separate from the frozen lane and every other lane.
+SCANNER_ENTRY_EXITABILITY_V1_RULE = "scanner_pumpfun_amm_entry_exitability_v1"
 # Frozen parameters for that lane. A different value is a new pre-registration,
 # not a retune of this sample.
 SCANNER_TP50_QUOTE_GUARD_TP_PCT = 0.50
@@ -138,6 +151,7 @@ SCANNER_RULES = (
     SCANNER_TP50_RULE,
     SCANNER_QUOTE_GUARD_RULE,
     SCANNER_TP50_QUOTE_GUARD_RULE,
+    SCANNER_ENTRY_EXITABILITY_V1_RULE,
 )
 # Rules that may only run in paper mode. Live execution is refused for these
 # even when the operator supplies the LIVE_TRADING_ENABLED opt-in, because the
@@ -147,6 +161,7 @@ PAPER_ONLY_RULES = frozenset(
         SCANNER_TP50_RULE,
         SCANNER_QUOTE_GUARD_RULE,
         SCANNER_TP50_QUOTE_GUARD_RULE,
+        SCANNER_ENTRY_EXITABILITY_V1_RULE,
     }
 )
 SCANNER_ALLOWED_DEX = "Pumpfunamm"

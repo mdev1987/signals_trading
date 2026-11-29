@@ -66,6 +66,7 @@ from .signals import (
     SCANNER_TP50_QUOTE_GUARD_INTERVAL_MS,
     SCANNER_TP50_QUOTE_GUARD_RATIO,
     SCANNER_TP50_QUOTE_GUARD_RULE,
+    SCANNER_ENTRY_EXITABILITY_V1_RULE,
     SCANNER_TP50_QUOTE_GUARD_TP_PCT,
     SCANNER_TP_CONFIRM_MIN_RATIO,
     SUPPORTED_RULES,
@@ -184,6 +185,12 @@ class LiveConfig:
     # Execution-sanity guard, frozen with the validation sample. See
     # EngineConfig.min_preflight_exit_value_ratio.
     min_preflight_exit_value_ratio: float = 0.90
+    # Pre-registered entry-time exitability gate
+    # (docs/ENTRY_EXITABILITY_GATE_PREREGISTRATION.txt). Consumed only by the
+    # lane whose rule is ``scanner_pumpfun_amm_entry_exitability_v1``.
+    entry_exitability_gate: bool = False
+    entry_exitability_dust_ratio_max: float = 0.01
+    entry_exitability_max_pair_elapsed_ms: int = 3_000
     exit_fallback_feed: bool = False
     history_horizon_ms: int = 2_100_000
     # Memory budget: real firehose events cost ~300-600 B each (signature and
@@ -341,6 +348,14 @@ class LiveConfig:
         if not 0.0 < self.min_preflight_exit_value_ratio <= 1.0:
             raise ValueError(
                 "min_preflight_exit_value_ratio must be in (0, 1]"
+            )
+        if self.entry_exitability_dust_ratio_max <= 0 or self.entry_exitability_dust_ratio_max > 1.0:
+            raise ValueError(
+                "entry_exitability_dust_ratio_max must be in (0, 1]"
+            )
+        if self.entry_exitability_max_pair_elapsed_ms < 0:
+            raise ValueError(
+                "entry_exitability_max_pair_elapsed_ms must be non-negative"
             )
         if self.quote_guard_ratio is not None and not (
             0.0 < self.quote_guard_ratio < 1.0
@@ -1073,6 +1088,14 @@ def _create_lane(
             preflight_exit_route=config.preflight_exit_route,
             min_preflight_exit_value_ratio=(
                 config.min_preflight_exit_value_ratio
+            ),
+            entry_exitability_gate=(
+                config.entry_exitability_gate
+                or config.rule == SCANNER_ENTRY_EXITABILITY_V1_RULE
+            ),
+            entry_exitability_dust_ratio_max=config.entry_exitability_dust_ratio_max,
+            entry_exitability_max_pair_elapsed_ms=(
+                config.entry_exitability_max_pair_elapsed_ms
             ),
             exit_fallback_feed=config.exit_fallback_feed,
             shutdown_timeout_ms=config.shutdown_timeout_ms,

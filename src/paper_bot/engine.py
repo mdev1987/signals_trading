@@ -40,6 +40,10 @@ from types import SimpleNamespace
 from typing import Any
 
 from .broker import ExitFill, PaperBroker
+from .entry_exitability import (
+    classify_entry_exitability,
+    entry_exitability_skip_reason,
+)
 from .history import MarketHistory, attach_history_features
 from .models import (
     ClosedTrade,
@@ -59,6 +63,7 @@ from .quotes import (
 from .safety import safety_check
 from .signals import (
     POST_SIGNAL_CROWDED_RULES,
+    SCANNER_ENTRY_EXITABILITY_V1_RULE,
     GateConfig,
     evaluate_gate,
     post_signal_crowded,
@@ -229,6 +234,17 @@ class EngineConfig:
     # is not worth entering", which catches thin/one-sided pools that quote a
     # route but no usable depth. Frozen before a validation sample.
     min_preflight_exit_value_ratio: float = 0.90
+    # Pre-registered entry-time exitability gate
+    # (docs/ENTRY_EXITABILITY_GATE_PREREGISTRATION.txt). Consumed only by the
+    # lane whose gate rule is ``scanner_pumpfun_amm_entry_exitability_v1``; the
+    # frozen lanes never set it, so their behaviour is unchanged.
+    entry_exitability_gate: bool = False
+    # Dust level for the entry gate: a full-position sell quote worth <= this
+    # fraction of the buy-side input value is ``REJECT_DUST``.
+    entry_exitability_dust_ratio_max: float = 0.01
+    # Maximum buy-to-sell quote-pair elapsed time (ms). Exactly this value is
+    # accepted; a slower pair is ``REJECT_STALE``.
+    entry_exitability_max_pair_elapsed_ms: int = 3_000
     exit_fractions: tuple[float, ...] = (1.0, 0.5, 0.25, 0.1, 0.01)
     exit_max_fills: int = 8
     exit_fallback_feed: bool = False
@@ -264,6 +280,14 @@ class EngineConfig:
         if not 0.0 < self.min_preflight_exit_value_ratio <= 1.0:
             raise ValueError(
                 "min_preflight_exit_value_ratio must be in (0, 1]"
+            )
+        if self.entry_exitability_dust_ratio_max <= 0 or self.entry_exitability_dust_ratio_max > 1.0:
+            raise ValueError(
+                "entry_exitability_dust_ratio_max must be in (0, 1]"
+            )
+        if self.entry_exitability_max_pair_elapsed_ms < 0:
+            raise ValueError(
+                "entry_exitability_max_pair_elapsed_ms must be non-negative"
             )
         if self.quote_guard_ratio is not None and not (
             0.0 < self.quote_guard_ratio < 1.0
@@ -1603,6 +1627,79 @@ class PaperEngine:
                 await_actions=True,
             )
 
+    async def _run_entry_exitability_gate(
+        self,
+        pending: PendingEntry,
+        *,
+        quote: FillQuote,
+        entry: Any,
+        decimals: int | None,
+    ) -> bool:
+        """Run the pre-registered entry-time exitability gate.
+
+        ``quote`` is the entry buy quote; ``entry`` is the broker's
+        ``Entry`` built from it (the buy-quote token amount is therefore the
+        exact size the sell quote must consume). Returns ``True`` when the
+        entry must be skipped (gate rejected), ``False`` when it passes.
+
+        Read-only with respect to the strategy: it places no order, signs
+        nothing, reserves nothing, and does not change the frozen lanes (it is
+        reachable only when the running rule is the pre-registered experiment
+        lane).
+        """
+        try:
+            exit_quote = await self.quotes.exit_quote(
+                pending.mint,
+                entry.size,
+                entry.entry_price_sol,
+                decimals=decimals,
+                action="preflight",
+            )
+            pair_elapsed_ms = int((exit_quote.quoted_at_ms or 0) - (quote.quoted_at_ms or 0))
+            ratio = preflight_exit_value_ratio(
+                entry_cost_sol=entry.entry_value_sol + entry.entry_fee_sol,
+                size_tokens=entry.size,
+                exit_price_sol=exit_quote.price_sol,
+                fee=self.broker.config.fee,
+                slippage=self.broker.config.slippage,
+            )
+            verdict = classify_entry_exitability(
+                ratio=ratio,
+                dust_ratio_max=self.config.entry_exitability_dust_ratio_max,
+                entry_cost_sol=entry.entry_value_sol + entry.entry_fee_sol,
+                size_tokens=entry.size,
+                exit_price_sol=exit_quote.price_sol,
+                fee=self.broker.config.fee,
+                slippage=self.broker.config.slippage,
+                pair_elapsed_ms=pair_elapsed_ms,
+                max_pair_elapsed_ms=self.config.entry_exitability_max_pair_elapsed_ms,
+            )
+        except QuoteError as exc:
+            verdict = classify_entry_exitability(
+                ratio=None,
+                dust_ratio_max=self.config.entry_exitability_dust_ratio_max,
+                entry_cost_sol=0.0,
+                size_tokens=0.0,
+                exit_price_sol=None,
+                fee=self.broker.config.fee,
+                slippage=self.broker.config.slippage,
+                quote_failed_reason=exc.reason,
+                pair_elapsed_ms=0,
+                max_pair_elapsed_ms=self.config.entry_exitability_max_pair_elapsed_ms,
+            )
+        if not verdict.rejected:
+            return False
+        LOGGER.info(
+            "entry exitability gate mint=%s status=%s ratio=%s",
+            pending.mint,
+            verdict.status,
+            f"{verdict.ratio:.9f}" if verdict.ratio is not None else "unavailable",
+        )
+        detail = verdict.detail or f"status={verdict.status}"
+        async with self._lock(pending.mint):
+            self._skip_pending(pending, entry_exitability_skip_reason(verdict), detail)
+        return True
+
     async def _trigger_entry(
         self,
         pending: PendingEntry,
@@ -1685,10 +1782,22 @@ class PaperEngine:
                         )
                     return
 
+                entry_gate_applies = (
+                    self.config.entry_exitability_gate
+                    and self.gate.rule == SCANNER_ENTRY_EXITABILITY_V1_RULE
+                )
+                if entry_gate_applies:
+                    if await self._run_entry_exitability_gate(
+                        pending, quote=quote, entry=entry, decimals=decimals
+                    ):
+                        return
                 # Verify the position can be sold again before spending SOL on
                 # the buy. This is the live-wallet failure the paper run must
-                # surface. Transient failures retry on the next BUY trade.
-                if self.config.preflight_exit_route:
+                # surface. Transient failures retry on the next BUY trade. For
+                # the pre-registered entry-exitability lane the gate above already
+                # performed that sell quote and subsumes this economics check, so
+                # only the frozen lanes reach this branch.
+                elif self.config.preflight_exit_route:
                     try:
                         exit_quote = await self.quotes.exit_quote(
                             pending.mint,
