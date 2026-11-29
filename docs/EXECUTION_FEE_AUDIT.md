@@ -1,0 +1,183 @@
+# Execution fee + tail audit of the running TP50/quote-guard lane
+
+Status: **measurement only, read-only.** Nothing here changes the deployed
+`scanner_pumpfun_amm_tp50_quote_guard` lane, any gate, any threshold, the cost
+model, or any frozen verdict. No parameter is retuned. The 1.25 %/side broker
+overlay is **not** changed by this document; it is characterised and left alone.
+
+Sample: `output/paper/live_20261128_011337`, 314 closed trades, snapshot
+2026-11-29 07:49 UTC (lifetime PnL **−0.359289 SOL**, equity 9.640711).
+
+## Question
+
+The lane is gross-positive and fee-negative. Two separate claims need testing
+before any lever is pulled:
+
+1. Is the deployed 1.25 %/side broker fee a **measurement** or a **buffer**?
+2. Are the TP-confirmation failures a **plumbing bug** (router, slippage cap,
+   size) or genuinely unsellable positions?
+
+## 1. Where the 1.25 %/side comes from, and what it is not
+
+`docs/EXECUTION_RESEARCH.md` §2.1 already separates the components:
+
+| component | status |
+| --- | --- |
+| platform fee (`feeBps` = 10) | measured, **inside `outAmount`** |
+| pool fee + price impact | measured, **inside `outAmount`** |
+| broker `--fee` 1.25 %/side | **assumed**, applied on top of every fill |
+| slippage tolerance (50 bps/side) | not applied by paper |
+| priority / Jito / signature | not modeled |
+
+So the pool fee is **already in the fill price**. The 1.25 %/side overlay is a
+buffer for the things the quote cannot show: slippage beyond the quote, priority
+fees, ATA rent.
+
+That distinction matters because the feed shows the pump-amm pool fee is *not* a
+constant 0.3 % — it is frequently 1.25 %/side, which is where the overlay number
+came from:
+
+`poolFeeRate` on 2026-11-20 12:00 UTC, 3,157 unique pump-amm pools (modal rate
+per pool), 560,412 events:
+
+| modal `poolFeeRate` | pools |
+| ---: | ---: |
+| 1.25 % | 1,387 |
+| 0.30 % | 878 |
+| 1.20 % | 240 |
+| 0.55 % | 158 |
+| other (48 distinct values, 0.05 %–3.25 %) | 494 |
+
+**Consequence:** for the modal pool the quote already charges 1.25 %/side, and
+the broker then charges another 1.25 %/side on top. The overlay is therefore a
+conservative double-cover, not a model of the pool fee. That is defensible for a
+paper lane, but it means the reported PnL is a *lower bound* whose distance from
+reality is exactly the unmeasured slippage/priority cost.
+
+## 2. How much the overlay is worth
+
+`src/execution_cost_report.py` reprices the 308 trades that had an executable
+full-size exit, holding quote prices fixed and varying only the overlay:
+
+| fee / side | slip 0.00 % | slip 0.50 % | slip 1.00 % |
+| ---: | ---: | ---: | ---: |
+| 0.00 % | +1.031 | +0.718 | +0.405 |
+| 0.25 % | +0.875 | +0.561 | +0.248 |
+| 0.50 % | +0.718 | +0.405 | +0.092 |
+| 0.75 % | +0.561 | +0.248 | −0.065 |
+| 1.00 % | +0.405 | +0.092 | −0.221 |
+| **1.25 % (deployed)** | **+0.248** | −0.065 | −0.378 |
+| 1.50 % | +0.092 | −0.221 | −0.535 |
+| 2.00 % | −0.222 | −0.535 | −0.848 |
+
+Sensitivity: **0.1566 SOL per 0.25 %/side**, i.e. ~1.6 % of the account per
+quarter-point of overlay.
+
+Break-even, stated on both populations:
+
+| population | break-even all-in overlay |
+| --- | ---: |
+| 308 trades with an exit route | ≈ **1.65 %/side** |
+| lane as traded (all 314) | ≈ **0.68 %/side** (0 % slip) |
+| lane, fee = slippage = s | s ≈ **0.35 %/side each** |
+
+The deployed assumption is 1.25 %/side. The unmeasured extras (slippage beyond
+quote + priority) are plausibly below that, but the 50 bps/side slippage
+tolerance alone sits close to the diagonal break-even. **The sign of this lane is
+decided by a number nobody has measured.** That is the whole finding.
+
+## 3. Where the loss actually sits
+
+| bucket | n | PnL (SOL) |
+| --- | ---: | ---: |
+| wins | 246 | +6.4006 |
+| `near_zero_exit` | 59 | −5.9539 |
+| `no_route` | 6 | −0.6075 |
+| `forced_no_quote` | 1 | −0.1012 |
+| `quote_guard_exit` | 1 | −0.0971 |
+| `forced_shutdown` | 1 | +0.0165 |
+| **total** | 314 | **−0.3593** |
+
+Average win **+0.0260**, average loss **−0.0994** → break-even win rate 79.3 %,
+actual 78.3 %. One point short.
+
+The 308 trades that had an exit route are **+0.2482 SOL already net of the full
+1.25 %/side overlay**, and that subset still contains all 59 near-zero wipeouts.
+The six `no_route` trades alone cost **−0.6075 SOL**, more than the entire net
+loss.
+
+**This is diagnostic, not an estimate of what the lane earns.** Dropping the
+worst six trades and calling the rest profitable is the survivorship error this
+project already rejected in `docs/SCANNER_EVIDENCE.md`. The correct reading is
+narrower and still useful: *fees are not what kills the lane; a handful of
+positions that never had an exit route are.* No cost assumption can fix a
+position that never quoted; only an earlier probe can, which is precisely what
+`docs/ENTRY2S_LANE.md` (L1, first probe at +2 s) pre-registers.
+
+## 4. TP confirmation is not broken
+
+35 trades reached at least one TP confirmation. 42 probe results were recorded:
+
+| status | n | reason |
+| --- | ---: | --- |
+| `confirmed` | 26 | net ratio ≥ 1.00× entry cost |
+| `unconfirmed` | 9 | quote returned, net ratio < 1.00× |
+| `unavailable` | 6 | `quote_bad_request` (HTTP 400, dead route) |
+| `unavailable` | 1 | `quote_rate_limited` (HTTP 429) |
+
+Of the 9 `unconfirmed` quotes, **8 returned ≤ 3.4 % of entry cost** (ratios
+1e-8 to 0.034, price impact −98 % to −100 %): the pool was empty and Jupiter
+correctly quoted a token dust amount. Only one is a real near-miss:
+
+- ratio **0.971**, price impact −1.20 %, a sane quote at 2.04e-07 SOL/token.
+  It was triggered by a **corrupt mark of 60.002 SOL/token**. The confirmation
+  used the *quote*, not the mark, refused the 2.9 % loss, and the position later
+  died `no_route`. This is the confirm rule working exactly as designed.
+
+So there is **no router, slippage-cap or sizing bug to fix.** 74 % of TP checks
+confirm; the rest are genuinely unsellable, plus one corrupt mark that the rule
+correctly rejected. Lowering the confirm ratio below 1.00 would book the 0.971
+case as a small loss on a fake +50 % mark — a change that looks like more trades
+and is strictly worse.
+
+## 5. Rate limiting is real but did not cost a trade
+
+Quote-guard probes: 5,279 total — 4,819 `ok`, 360 `partial_unavailable`,
+100 `unavailable`. Reasons: **429 `quote_bad_request`**, **31
+`quote_rate_limited`** (0.59 %).
+
+All 31 rate-limited probes are concentrated in two `no_route` positions that each
+made **64 probes in 300 s** (~4.7 s cadence despite `--quote-guard-interval-ms
+15000`, because failed quotes retry on the next print) while the pool was already
+dead. Their final error is `quote_bad_request`, so no trade was lost to a 429.
+
+Residual risk, not a PnL loss: a dead position can monopolise the quote budget and
+push a 429 onto a *different*, still-alive position's confirmation. Worth
+watching; **not** worth changing mid-sample, since it alters probe behaviour and
+would need its own pre-registration.
+
+## Verdict
+
+- **Do not retune 1.25 %/side.** The grid shows what it is worth, and the
+  project rule stands: do not tune the cost constant to flatter PnL.
+- **The highest-value next step is still one small funded round trip** to measure
+  the real all-in cost. It is the only number that decides whether this lane is
+  +0.4 SOL or −0.4 SOL per 314 trades, and it cannot be obtained in paper.
+- **The tail, not the fee, is the second lever**, and it is already
+  pre-registered as L1 (+2 s first probe). Its frozen order requires the fee
+  measurement first.
+- **TP confirmation needs no change.** Leave it.
+- **No lane change, no gate change, no threshold change is justified by this
+  audit.** It removes two candidate levers and confirms the one that remains.
+
+## Limitations
+
+- One lane, one venue, one 1.4-day sample, 314 trades.
+- The cost grid holds quote prices fixed; it reprices cost, not the price path.
+- `poolFeeRate` is read from one replay hour (2026-11-20 12:00 UTC) and one pool
+  type; it establishes that 1.25 %/side is common, not what this lane's pools
+  charged.
+- Paper fills are at the quote's `outAmount`; a real fill can be worse, which is
+  exactly the unmeasured term.
+- No executed on-chain transaction exists in this sample, so priority fees, Jito
+  tips and ATA rent are absent by construction.
