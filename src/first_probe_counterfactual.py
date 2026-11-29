@@ -12,16 +12,20 @@ the pool reserves at two probe times (``entry + 2 s`` and ``entry + 15 s``) and
 asks the reference fill model (``paper_bot.pool_health.sell_quote_sol``) what a
 **full-position sell** would return at that instant.
 
-* **Primary (paired, same mints):** already-unsellable-at-first-probe rate,
-  ``P(proceeds is None or proceeds < 1 % of entry cost)``, +2 s vs +15 s.
+* **Primary (paired, same mints):** already-unsellable-at-first-probe rate, under
+  two readings (see ``primary`` in the report):
+  - measured: a *dust* quote (proceeds < 1 % of entry cost) is unsellable;
+  - strict: a missing replay quote is also unsellable (the literal "no route").
+  +2 s vs +15 s is compared on both.
 * **Secondary:** full-horizon net-of-fee mean return, catastrophic rate
   (``return_pct <= -90 %``), Wilson intervals, day-split, mint-split,
   concentration.
 
-The counterfactual is deliberately narrow: a probe only *acts* when the
-position is already unsellable, in which case it exits at the probe instead of
-riding to zero. Otherwise the recorded outcome is kept, so the comparison
-isolates the probe and changes nothing else. The deployed cost model is applied
+The counterfactual is deliberately narrow: a probe only *acts* when the position
+is already unsellable, in which case it exits at the probe instead of riding to
+zero; a missing quote is kept as the recorded outcome (it is a coverage gap, not
+proof the pool was empty). Otherwise the recorded outcome is kept, so the
+comparison isolates the probe and changes nothing else. The deployed cost model is applied
 unchanged (``1.25 %/side``) so the numbers are comparable with the lane.
 
 Validation: the replay-reconstructed +15 s sell is compared with the Jupiter
