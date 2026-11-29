@@ -86,6 +86,13 @@ quote + priority) are plausibly below that, but the 50 bps/side slippage
 tolerance alone sits close to the diagonal break-even. **The sign of this lane is
 decided by a number nobody has measured.** That is the whole finding.
 
+The overlay can err in **either** direction, and that must not be forgotten:
+it double-covers the pool fee (too high), but paper fills at the quote's
+`outAmount` with a ~6 ms quote-to-fill gap, whereas a live fill lands 1–3 s
+later on a token that can move several percent in that window (too low). The
+two errors are not obviously in the same direction, which is the second reason
+not to substitute an opinion for a measurement.
+
 ## 3. Where the loss actually sits
 
 | bucket | n | PnL (SOL) |
