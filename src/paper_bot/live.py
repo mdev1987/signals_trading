@@ -955,6 +955,31 @@ def _lane_meta(
     }
 
 
+def _seed_stats_from_trades(
+    stats: ReporterStats, payloads: list[dict[str, Any]]
+) -> None:
+    """Replay already-closed trades so running stats survive a ``--resume``.
+
+    Without this the "Total PnL" block restarts at zero on every restart while
+    ``starting_sol`` still holds the original balance, so a resumed run reports
+    a positive subtotal next to a balance that is down.
+    """
+    replayed = 0
+    for payload in payloads:
+        try:
+            exit_ts_ms = int(payload["exit_ts_ms"])
+            pnl_sol = float(payload["pnl_sol"])
+            return_pct = float(payload["return_pct"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        stats.record_values(
+            exit_ts_ms=exit_ts_ms, pnl_sol=pnl_sol, return_pct=return_pct
+        )
+        replayed += 1
+    if replayed:
+        LOGGER.warning("replayed %d closed trade(s) into the running stats", replayed)
+
+
 def _create_lane(
     config: LiveConfig,
     *,
@@ -1001,6 +1026,8 @@ def _create_lane(
     if not config.reports:
         reporter.config.enabled = False
     stats = ReporterStats(starting_sol=config.starting_sol)
+    if resumed_at is not None:
+        _seed_stats_from_trades(stats, store.closed_trade_payloads())
 
     def on_entry(
         position: Any,

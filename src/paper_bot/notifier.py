@@ -448,15 +448,29 @@ class ReporterStats:
         self.day_worst_sol = None
 
     def record(self, trade: ClosedTrade) -> None:
-        day = datetime.fromtimestamp(trade.exit_ts_ms / 1000, tz=UTC).strftime(
+        self.record_values(
+            exit_ts_ms=trade.exit_ts_ms,
+            pnl_sol=float(trade.pnl_sol),
+            return_pct=float(trade.return_pct),
+        )
+
+    def record_values(
+        self, *, exit_ts_ms: int, pnl_sol: float, return_pct: float
+    ) -> None:
+        """Fold one closed trade into the running totals.
+
+        Split out from :meth:`record` so a resumed run can replay the trades
+        already on disk without rebuilding ``ClosedTrade`` objects.
+        """
+        day = datetime.fromtimestamp(exit_ts_ms / 1000, tz=UTC).strftime(
             "%Y-%m-%d"
         )
         if day != self.day:
             self._reset_day(day)
-        pnl = float(trade.pnl_sol)
+        pnl = float(pnl_sol)
         self.trades += 1
         self.total_pnl_sol += pnl
-        self.total_return_pct += float(trade.return_pct)
+        self.total_return_pct += float(return_pct)
         self.day_trades += 1
         self.day_pnl_sol += pnl
         if pnl > 0:

@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
 
 import polars as pl
 
@@ -61,7 +62,7 @@ from paper_bot.notifier import (  # noqa: E402
     format_startup,
     format_status,
 )
-from paper_bot.live import _claim_scanner_card  # noqa: E402
+from paper_bot.live import _claim_scanner_card, _seed_stats_from_trades  # noqa: E402
 from paper_bot.recovery import RecoveryStore  # noqa: E402
 from paper_bot.quotes import (  # noqa: E402
     QuoteError,
@@ -3671,6 +3672,85 @@ class ReportTests(unittest.TestCase):
         )
         self.assertNotIn("gate `", text)
         self.assertIn("(context)", text)
+
+
+class RunningStatsResumeTests(unittest.TestCase):
+    """A ``--resume`` must not reset the reported PnL to a per-process subtotal."""
+
+    def test_resume_replays_closed_trades_so_pnl_is_lifetime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PaperStore(Path(tmp))
+            for payload in (
+                {"exit_ts_ms": 1_792_600_000_000, "pnl_sol": -0.1, "return_pct": -1.0},
+                {"exit_ts_ms": 1_792_600_060_000, "pnl_sol": 0.02, "return_pct": 0.2},
+                {"exit_ts_ms": 1_792_600_120_000, "pnl_sol": -0.78338, "return_pct": -7.8},
+            ):
+                store.record_trade_payload(dict(payload))
+
+            stats = ReporterStats(starting_sol=10.0)
+            _seed_stats_from_trades(stats, store.closed_trade_payloads())
+
+            self.assertEqual(stats.trades, 3)
+            self.assertEqual(stats.wins, 1)
+            self.assertEqual(stats.losses, 2)
+            self.assertAlmostEqual(stats.total_pnl_sol, -0.86338, places=9)
+            # The balance shown beside the stats must be configured capital
+            # plus lifetime PnL; that identity is what looked impossible.
+            self.assertAlmostEqual(10.0 + stats.total_pnl_sol, 9.13662, places=9)
+
+    def test_seeded_stats_keep_accumulating_after_the_resume(self) -> None:
+        stats = ReporterStats(starting_sol=10.0)
+        _seed_stats_from_trades(
+            stats,
+            [{"exit_ts_ms": 1_792_600_000_000, "pnl_sol": -0.78338, "return_pct": -7.8}],
+        )
+        stats.record_values(
+            exit_ts_ms=1_792_600_060_000, pnl_sol=0.332851, return_pct=3.3
+        )
+
+        self.assertEqual(stats.trades, 2)
+        self.assertAlmostEqual(stats.total_pnl_sol, -0.450529, places=9)
+        # 10 SOL start, 9.549472 on the wallet: -0.450528, not +0.332851.
+        self.assertAlmostEqual(10.0 + stats.total_pnl_sol, 9.549471, places=9)
+
+    def test_seeding_skips_rows_it_cannot_use(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trades.jsonl"
+            path.write_text(
+                "\n".join(
+                    [
+                        '{"exit_ts_ms": 1000, "pnl_sol": 0.5}',
+                        "not json",
+                        '{"exit_ts_ms": "x", "pnl_sol": 1, "return_pct": 1}',
+                        '{"exit_ts_ms": 2000, "pnl_sol": 0.25, "return_pct": 0.1}',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            stats = ReporterStats(starting_sol=10.0)
+            _seed_stats_from_trades(stats, PaperStore(Path(tmp)).closed_trade_payloads())
+
+            self.assertEqual(stats.trades, 1)
+            self.assertAlmostEqual(stats.total_pnl_sol, 0.25, places=9)
+
+    def test_record_and_record_values_agree(self) -> None:
+        values = dict(exit_ts_ms=1_792_600_000_000, pnl_sol=0.125, return_pct=1.25)
+        via_values = ReporterStats(starting_sol=10.0)
+        via_values.record_values(**values)
+
+        via_trade = ReporterStats(starting_sol=10.0)
+        via_trade.record(
+            SimpleNamespace(
+                exit_ts_ms=values["exit_ts_ms"],
+                pnl_sol=values["pnl_sol"],
+                return_pct=values["return_pct"],
+            )
+        )
+
+        self.assertEqual(via_values.trades, via_trade.trades)
+        self.assertAlmostEqual(via_values.total_pnl_sol, via_trade.total_pnl_sol)
+        self.assertAlmostEqual(via_values.total_return_pct, via_trade.total_return_pct)
 
 
 if __name__ == "__main__":

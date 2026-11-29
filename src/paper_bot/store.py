@@ -97,6 +97,10 @@ class PaperStore:
                 encoding="utf-8",
             )
 
+    def closed_trade_payloads(self) -> list[dict[str, Any]]:
+        """Every closed trade already written for this run, oldest first."""
+        return _read_jsonl(self.trades_path)
+
     def closed_position_keys(self) -> set[tuple[str, int]]:
         """``(mint, entry_ts_ms)`` for every trade already on disk.
 
