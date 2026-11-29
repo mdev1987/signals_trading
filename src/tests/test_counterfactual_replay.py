@@ -21,8 +21,10 @@ from counterfactual_replay import (  # noqa: E402
     _try_json,
     hour_url,
     iter_hour,
+    mint_prefilter,
     schema_check,
 )
+import counterfactual_replay as cr  # noqa: E402
 
 
 def write_zst_jsonl(path: Path, objects: list[dict]) -> None:
@@ -158,6 +160,63 @@ class SchemaCheckTests(unittest.TestCase):
         self.assertEqual(len(report["sample"]), 1)
         self.assertIn("No PnL computed", report["note"])
         self.assertIn("real fee unmeasured", report["note"])
+
+
+class MintPrefilterTests(unittest.TestCase):
+    def test_keeps_only_wanted_mints(self) -> None:
+        keep = mint_prefilter({"AAA", "BBB"})
+        self.assertTrue(keep('{"action":"buy","mint":"AAA","price":1}'))
+        self.assertTrue(keep('{"action":"sell","mint":"BBB","price":1}'))
+        self.assertFalse(keep('{"action":"buy","mint":"CCC","price":1}'))
+
+    def test_tolerates_whitespace(self) -> None:
+        keep = mint_prefilter({"AAA"})
+        self.assertTrue(keep('{"action": "buy", "mint": "AAA", "price": 1}'))
+
+    def test_missing_or_malformed_mint_is_rejected(self) -> None:
+        keep = mint_prefilter({"AAA"})
+        self.assertFalse(keep('{"action":"buy"}'))
+        self.assertFalse(keep('{"mint":}'))
+        self.assertFalse(keep('{"mint" "AAA"}'))
+        self.assertFalse(keep(""))
+
+    def test_does_not_match_a_prefix(self) -> None:
+        keep = mint_prefilter({"AAA"})
+        self.assertFalse(keep('{"mint":"AAAB"}'))
+
+    def test_iter_hour_applies_prefilter_before_parse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            src = scratch / "src.zst"
+            write_zst_jsonl(
+                src,
+                [{"mint": "KEEP", "price": 1.0}, {"mint": "DROP", "price": 2.0}],
+            )
+            payload = src.read_bytes()
+
+            class FakeResp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    self.close()
+                    return False
+
+            original = cr.urllib.request.urlopen
+            cr.urllib.request.urlopen = lambda request, timeout=0: FakeResp(payload)
+            try:
+                got = list(
+                    iter_hour(
+                        "x/y/z/w",
+                        line_filter=lambda o: True,
+                        line_prefilter=mint_prefilter({"KEEP"}),
+                        via_file=True,
+                        scratch_dir=scratch,
+                    )
+                )
+            finally:
+                cr.urllib.request.urlopen = original
+        self.assertEqual([o["mint"] for o in got], ["KEEP"])
 
 
 if __name__ == "__main__":

@@ -45,6 +45,53 @@ TEMP_NAME = "pumpapi_replay_hour.jsonl.zst"
 DEFAULT_SCRATCH = Path("/tmp/opencode")
 
 LineFilter = Callable[[dict[str, Any]], bool]
+LinePrefilter = Callable[[str], bool]
+
+# An hour can be absent (the current hour is not published yet) or briefly
+# unreachable. Callers record the gap instead of aborting a multi-hour scan.
+MISSING_HOUR_ERRORS: tuple[type[BaseException], ...] = (
+    urllib.error.HTTPError,
+    urllib.error.URLError,
+    TimeoutError,
+)
+
+
+def mint_prefilter(mints: set[str] | frozenset[str]) -> LinePrefilter:
+    """Cheap raw-line filter: keep lines whose ``mint`` field is wanted.
+
+    Parsing a multi-megabyte JSON object for every line of an hour is the
+    bottleneck of a full replay scan. This slices the mint straight out of the
+    compact JSON text (``"mint":"<value>"``) so only wanted lines reach
+    ``json.loads``. It is a *pre*filter: callers still apply the real
+    ``line_filter`` on the parsed object, so a formatting surprise degrades to
+    "no match", never to a wrong match.
+    """
+    marker = '"mint"'
+    wanted = frozenset(mints)
+
+    def keep(line: str) -> bool:
+        idx = line.find(marker)
+        if idx < 0:
+            return False
+        size = len(line)
+        pos = idx + len(marker)
+        while pos < size and line[pos] in " \t":
+            pos += 1
+        if pos >= size or line[pos] != ":":
+            return False
+        pos += 1
+        while pos < size and line[pos] in " \t":
+            pos += 1
+        if pos >= size or line[pos] != '"':
+            return False
+        start = pos + 1
+        end = line.find('"', start)
+        if end < 0:
+            return False
+        return line[start:end] in wanted
+
+    return keep
+
 
 
 def hour_url(yyyy_mm_dd_hh: str) -> str:
@@ -98,6 +145,7 @@ def iter_hour(
     yyyy_mm_dd_hh: str,
     *,
     line_filter: LineFilter | None = None,
+    line_prefilter: LinePrefilter | None = None,
     limit: int | None = None,
     timeout: float = 120.0,
     via_file: bool = False,
@@ -109,12 +157,19 @@ def iter_hour(
     old file before returning**; the scratch dir is removed on exit. By default
     (``via_file=False``) HTTP is streamed straight into the decompressor and
     nothing is persisted. A pre-existing temp is removed before downloading.
+
+    ``line_prefilter`` sees the raw line before JSON parsing and can reject it
+    cheaply (see :func:`mint_prefilter`). ``line_filter`` still runs on every
+    parsed object that survives the prefilter.
     """
     url = hour_url(yyyy_mm_dd_hh)
     emitted = 0
 
     def accept(obj: dict[str, Any]) -> bool:
         return line_filter is None or line_filter(obj)
+
+    def wanted(line: str) -> bool:
+        return line_prefilter is None or line_prefilter(line)
 
     if via_file:
         with _scratch(scratch_dir) as tmp:
@@ -126,6 +181,8 @@ def iter_hour(
                 shutil.copyfileobj(response, out, length=1 << 20)  # stream copy
             try:
                 for line in _open_lines_from_file(tmp):
+                    if not wanted(line):
+                        continue
                     obj = _try_json(line)
                     if obj is None or not accept(obj):
                         continue
@@ -138,6 +195,8 @@ def iter_hour(
         return
 
     for line in _open_lines_from_url(url, timeout):
+        if not wanted(line):
+            continue
         obj = _try_json(line)
         if obj is None or not accept(obj):
             continue
