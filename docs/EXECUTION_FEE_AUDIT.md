@@ -163,6 +163,32 @@ push a 429 onto a *different*, still-alive position's confirmation. Worth
 watching; **not** worth changing mid-sample, since it alters probe behaviour and
 would need its own pre-registration.
 
+## 6. Read-only calibration with `src/fee_probe.py`
+
+`--quote-only` builds a real Jupiter order for both legs and spends nothing.
+Three targets, 0.1 SOL, 50 bps tolerance:
+
+| target | entry / exit impact | round trip |
+| --- | --- | ---: |
+| USDC (deep route) | 0.03 % / 0.00 % | **+0.9 bps** |
+| pump-amm pool, matured | 0.50 % / −1.31 % | **−81.8 bps** |
+| lane entries already dead | −100 % / −100 % | −9,998 bps |
+
+The dead rows are the control: the probe reads the pool, it does not invent a
+price. The deep-route row is a surprise — the documented platform fee is
+`feeBps` = 10, i.e. ~20 bps round trip, but the measured USDC round trip is
+~1 bps, so the platform fee is not being charged on that route. Worth
+confirming before it is relied on in a cost model.
+
+The −81.8 bps row is the **optimistic** end: that pool survived and deepened,
+while `docs/EXECUTION_RESEARCH.md` measured a 233 bps median quote-embedded
+round trip at entry on the fresh pools the lane actually buys. Either way, the
+250 bps overlay sits **on top of** that cost and is comparable to or larger than
+the entire measured term.
+
+`--quote-only` cannot see fill-vs-quote, which is the one term still
+unmeasured; `--execute` measures it and is a human-run action.
+
 ## Verdict
 
 - **Do not retune 1.25 %/side.** The grid shows what it is worth, and the
