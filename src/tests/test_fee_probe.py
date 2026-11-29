@@ -8,23 +8,28 @@ are pinned here rather than trusted to review.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 SRC_DIR = Path(__file__).resolve().parents[1]
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import fee_probe  # noqa: E402
 from fee_probe import (  # noqa: E402
     DEFAULT_NOTIONAL_SOL,
     DEPLOYED_OVERLAY_ROUND_TRIP_BPS,
     HARD_MAX_NOTIONAL_SOL,
+    _filled_leg,
     deviation_bps,
     executed_amounts,
     main,
+    probe_environment,
     render,
     round_trip_bps,
     validate,
@@ -215,6 +220,90 @@ class RenderTests(unittest.TestCase):
         self.assertIn("POSITION LEFT OPEN", text)
         self.assertIn("1234.5", text)
         self.assertIn("Sell this amount", text)
+
+
+class EnvironmentTests(unittest.TestCase):
+    """``.env`` supplies the key, but never the switch that arms the probe."""
+
+    def test_real_environment_wins_over_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text("SOLANA_RPC_URL=from-file\n", encoding="utf-8")
+            os.environ["SOLANA_RPC_URL"] = "from-shell"
+            try:
+                env = probe_environment(path)
+            finally:
+                del os.environ["SOLANA_RPC_URL"]
+            self.assertEqual(env["SOLANA_RPC_URL"], "from-shell")
+
+    def test_the_live_switch_is_never_inherited_from_the_file(self) -> None:
+        # A lane that left LIVE_TRADING_ENABLED=1 in .env must not arm the probe.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text(
+                "LIVE_TRADING_ENABLED=1\nSOLANA_PRIVATE_KEY=abc\n",
+                encoding="utf-8",
+            )
+            env = probe_environment(path)
+            self.assertNotIn("LIVE_TRADING_ENABLED", env)
+            self.assertEqual(env["SOLANA_PRIVATE_KEY"], "abc")
+
+    def test_a_missing_file_is_not_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = probe_environment(Path(tmp) / "absent")
+            self.assertIsInstance(env, dict)
+
+
+class FilledLegTests(unittest.TestCase):
+    def test_a_filled_leg_reports_the_gap_it_closed_at(self) -> None:
+        fill = SimpleNamespace(
+            quote=SimpleNamespace(
+                in_amount=500,
+                out_amount=1000,
+                price_sol=0.01,
+                price_impact_pct=-1.0,
+                router="metis",
+                request_id="r1",
+                slippage_bps=50,
+                latency_ms=10,
+                quoted_at_ms=1,
+                raw={
+                    "order": {"outAmount": "1000", "inAmount": "500"},
+                    "execute": {
+                        "outputAmountResult": "990",
+                        "inputAmountResult": "500",
+                    },
+                },
+            ),
+            signature="sig",
+            size=10.0,
+            value_sol=0.1,
+        )
+        leg = _filled_leg(fill)
+        self.assertAlmostEqual(leg["fill_vs_quote_bps"], -100.0, places=6)
+        self.assertEqual(leg["executed_out"], 990)
+        self.assertEqual(leg["signature"], "sig")
+
+
+class ExecuteGuardTests(unittest.IsolatedAsyncioTestCase):
+    """The signing path must refuse before it can build an order.
+
+    ``probe_environment`` is patched so these tests never read the real ``.env``
+    and can therefore never reach a broadcast.
+    """
+
+    async def test_execute_refuses_without_the_second_opt_in(self) -> None:
+        with mock.patch.object(fee_probe, "probe_environment", return_value={}):
+            with self.assertRaises(RuntimeError):
+                await fee_probe.execute(TOKEN, 0.1, 50)
+
+    async def test_execute_refuses_with_the_flag_but_no_key(self) -> None:
+        env = {"LIVE_TRADING_ENABLED": "1"}
+        with mock.patch.object(
+            fee_probe, "probe_environment", return_value=env
+        ):
+            with self.assertRaises(ValueError):
+                await fee_probe.execute(TOKEN, 0.1, 50)
 
 
 class RecordTests(unittest.TestCase):

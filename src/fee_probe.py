@@ -47,7 +47,9 @@ from pathlib import Path
 from typing import Any
 
 from paper_bot.execution import LiveSolanaExecutor, live_config_from_env
+from paper_bot.live import _load_env
 from paper_bot.models import WSOL_MINT
+from paper_bot.paths import env_file
 from paper_bot.quotes import JupiterQuoteProvider, QuoteError
 
 LAMPORTS_PER_SOL = 1_000_000_000
@@ -96,6 +98,22 @@ def executed_amounts(fill: Any) -> tuple[int, int, int, int]:
     return quoted_out, executed_out, quoted_in, executed_in
 
 
+def probe_environment(path: Path | None = None) -> dict[str, str]:
+    """Environment for the probe: the real environment wins over ``.env``.
+
+    ``.env`` is the documented home for ``SOLANA_PRIVATE_KEY``, but it is also
+    the file the paper lane reads. If ``LIVE_TRADING_ENABLED`` were taken from
+    it, a lane that had that flag set for some other reason would silently arm
+    this probe, so the switch is never inherited from the file.
+    """
+    merged = dict(os.environ)
+    for key, value in _load_env(path or env_file()).items():
+        if key == "LIVE_TRADING_ENABLED":
+            continue
+        merged.setdefault(key, value)
+    return merged
+
+
 def _leg(payload: Any) -> dict[str, Any]:
     """Compact a :class:`FillQuote` down to the fields worth keeping."""
     return {
@@ -108,6 +126,22 @@ def _leg(payload: Any) -> dict[str, Any]:
         "slippage_bps": payload.slippage_bps,
         "latency_ms": payload.latency_ms,
         "quoted_at_ms": payload.quoted_at_ms,
+    }
+
+
+def _filled_leg(fill: Any) -> dict[str, Any]:
+    """A live fill, with the quoted amounts it actually beat or missed."""
+    quoted_out, executed_out, quoted_in, executed_in = executed_amounts(fill)
+    return {
+        **_leg(fill.quote),
+        "signature": fill.signature,
+        "tokens": fill.size,
+        "value_sol": fill.value_sol,
+        "quoted_out": quoted_out,
+        "executed_out": executed_out,
+        "quoted_in": quoted_in,
+        "executed_in": executed_in,
+        "fill_vs_quote_bps": deviation_bps(executed_out, quoted_out),
     }
 
 
@@ -139,7 +173,7 @@ async def quote_only(
 ) -> dict[str, Any]:
     """Quote both legs. Spends nothing and needs no key."""
     provider = JupiterQuoteProvider(
-        api_key=os.environ.get("JUPITER_API_KEY") or None,
+        api_key=probe_environment().get("JUPITER_API_KEY") or None,
         slippage_bps=slippage_bps,
     )
     try:
@@ -169,7 +203,7 @@ async def execute(
 ) -> dict[str, Any]:
     """Buy, then sell the exact filled amount. One shot, no loop."""
     config = live_config_from_env(
-        dict(os.environ),
+        probe_environment(),
         enabled=True,
         slippage_bps=slippage_bps,
         max_notional_sol=notional_sol,
@@ -196,48 +230,23 @@ async def execute(
     }
     try:
         buy = await executor.buy(mint, notional_sol)
-        quoted_out, executed_out, quoted_in, executed_in = executed_amounts(buy)
-        record["entry"] = {
-            **_leg(buy.quote),
-            "signature": buy.signature,
-            "tokens": buy.size,
-            "value_sol": buy.value_sol,
-            "quoted_out": quoted_out,
-            "executed_out": executed_out,
-            "quoted_in": quoted_in,
-            "executed_in": executed_in,
-            "fill_vs_quote_bps": deviation_bps(executed_out, quoted_out),
-        }
-    finally:
-        await executor.close()
-
-    try:
-        executor = LiveSolanaExecutor(config)
+        record["entry"] = _filled_leg(buy)
+        # Sell on the same client. Reconnecting between the legs would widen
+        # the window in which the price can move against an open position.
         try:
             sell = await executor.sell(mint, buy.size)
-        finally:
-            await executor.close()
-        quoted_out, executed_out, quoted_in, executed_in = executed_amounts(sell)
-        record["exit"] = {
-            **_leg(sell.quote),
-            "signature": sell.signature,
-            "tokens": sell.size,
-            "value_sol": sell.value_sol,
-            "quoted_out": quoted_out,
-            "executed_out": executed_out,
-            "quoted_in": quoted_in,
-            "executed_in": executed_in,
-            "fill_vs_quote_bps": deviation_bps(executed_out, quoted_out),
-        }
-    except Exception as exc:  # noqa: BLE001 - the bag matters more than the type
-        # A half round trip leaves a real position. Never swallow this.
-        record["open_position"] = {
-            "mint": mint,
-            "tokens": buy.size,
-            "entry_signature": buy.signature,
-            "error": f"{type(exc).__name__}: {exc}",
-        }
-        return record
+        except Exception as exc:  # noqa: BLE001 - the bag matters more
+            # A half round trip leaves a real position. Never swallow this.
+            record["open_position"] = {
+                "mint": mint,
+                "tokens": buy.size,
+                "entry_signature": buy.signature,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            return record
+        record["exit"] = _filled_leg(sell)
+    finally:
+        await executor.close()
 
     entry_leg = record["entry"]
     exit_leg = record["exit"]
@@ -377,8 +386,13 @@ def main(argv: list[str] | None = None) -> int:
         record = asyncio.run(
             runner(args.mint.strip(), args.notional_sol, args.slippage_bps)
         )
-    except (QuoteError, RuntimeError) as exc:
+    except (QuoteError, RuntimeError, ValueError) as exc:
         print(f"probe failed: {exc}", file=sys.stderr)
+        if "SOLANA_PRIVATE_KEY" in str(exc):
+            print(
+                "hint: put SOLANA_PRIVATE_KEY=... in .env, or export it",
+                file=sys.stderr,
+            )
         return 1
 
     record["ts_utc"] = datetime.now(UTC).isoformat()
