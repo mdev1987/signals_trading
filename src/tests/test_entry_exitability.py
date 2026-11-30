@@ -114,7 +114,14 @@ class EngineGateTests(unittest.IsolatedAsyncioTestCase):
             *,
             decimals: int | None = None,
         ) -> FillQuote:
-            return FillQuote(price_sol=self.entry_price, source="test")
+            size = notional_sol / self.entry_price
+            return FillQuote(
+                price_sol=self.entry_price,
+                source="test",
+                in_amount=int(notional_sol * 1_000_000_000),
+                out_amount=int(size),
+                quoted_at_ms=1_800_000_000_000,
+            )
 
         async def exit_quote(
             self,
@@ -127,7 +134,13 @@ class EngineGateTests(unittest.IsolatedAsyncioTestCase):
         ) -> FillQuote:
             self.exit_calls += 1
             self.actions.append(action)
-            return FillQuote(price_sol=self.exit_price, source="test")
+            return FillQuote(
+                price_sol=self.exit_price,
+                source="test",
+                in_amount=int(size_tokens),
+                out_amount=int(size_tokens * self.exit_price * 1_000_000_000),
+                quoted_at_ms=1_800_000_000_001,
+            )
 
     def make_engine(
         self,

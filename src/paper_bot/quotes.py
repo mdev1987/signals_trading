@@ -536,6 +536,56 @@ class JupiterQuoteProvider:
             raw=payload,
         )
 
+    async def sell_quote_raw(
+        self,
+        mint: str,
+        amount_raw: int,
+        *,
+        decimals: int | None = None,
+        action: str = "preflight",
+    ) -> FillQuote:
+        """Sell-quote an exact raw token amount.
+
+        The entry-exitability gate and its Stage A shadow must quote the exact
+        integer token amount returned by the buy quote. Round-tripping that
+        amount through a float whole-token value can lose integer precision for
+        large-supply mints, so this path takes the raw amount directly.
+        """
+        if amount_raw <= 0:
+            raise QuoteError("quote_zero_amount", str(amount_raw))
+        token_decimals = await self.metadata.decimals(mint, decimals)
+        payload = await self._order_with_escalation(
+            {
+                "inputMint": mint,
+                "outputMint": WSOL_MINT,
+                "amount": str(amount_raw),
+                "swapMode": "ExactIn",
+            },
+            action=action,
+        )
+        out_lamports = int(payload["outAmount"])
+        if out_lamports <= 0:
+            raise QuoteError("quote_zero_out", "exit outAmount is zero")
+        token_units = amount_raw / (10**token_decimals)
+        if token_units <= 0:
+            raise QuoteError("quote_zero_amount", "token amount is zero")
+        price_sol = (out_lamports / 1_000_000_000) / token_units
+        if price_sol <= 0:
+            raise QuoteError("quote_zero_price", "exit price is zero")
+        return FillQuote(
+            price_sol=price_sol,
+            source="jupiter",
+            in_amount=amount_raw,
+            out_amount=out_lamports,
+            price_impact_pct=normalize_price_impact_pct(payload),
+            router=payload.get("router"),
+            request_id=payload.get("requestId"),
+            latency_ms=payload.get("_latency_ms"),
+            quoted_at_ms=payload.get("_quoted_at_ms"),
+            slippage_bps=payload.get("_slippage_bps"),
+            raw=payload,
+        )
+
 
 class ReplayQuoteProvider:
     """Deterministic quote source used by the replay parity harness.

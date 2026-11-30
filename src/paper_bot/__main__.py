@@ -143,6 +143,55 @@ def _add_live(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--entry-exitability-mode",
+        choices=("off", "shadow", "gate"),
+        default="off",
+        help=(
+            "pre-registered entry-exitability experiment: 'off' (default) or "
+            "'shadow' (Stage A capture; never rejects an entry). 'gate' "
+            "(Stage B) is refused until the Stage A report is reviewed"
+        ),
+    )
+    parser.add_argument(
+        "--entry-exitability-dust-ratio-max",
+        type=float,
+        default=0.01,
+        help="frozen Stage A dust threshold (default 0.01 = 1%%)",
+    )
+    parser.add_argument(
+        "--entry-exitability-max-pair-elapsed-ms",
+        type=int,
+        default=3_000,
+        help="frozen maximum buy-to-sell quote-pair age (default 3000 ms)",
+    )
+    parser.add_argument(
+        "--entry-exitability-shadow-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Stage A record directory; default is "
+            "<run-dir>/entry_exitability_shadow"
+        ),
+    )
+    parser.add_argument(
+        "--entry-exitability-shadow-concurrency",
+        type=int,
+        default=2,
+        help="maximum concurrent shadow quote pairs (default 2)",
+    )
+    parser.add_argument(
+        "--entry-exitability-shadow-timeout-ms",
+        type=int,
+        default=8_000,
+        help="per-quote timeout for shadow capture (default 8000 ms)",
+    )
+    parser.add_argument(
+        "--entry-exitability-shadow-queue-max",
+        type=int,
+        default=256,
+        help="bounded shadow capture queue (default 256)",
+    )
+    parser.add_argument(
         "--exit-fallback-feed",
         action="store_true",
         help=(
@@ -530,6 +579,23 @@ def main() -> int:
             preflight_exit_route=not args.no_preflight_exit,
             min_preflight_exit_value_ratio=(
                 args.min_preflight_exit_value_ratio
+            ),
+            entry_exitability_mode=args.entry_exitability_mode,
+            entry_exitability_dust_ratio_max=(
+                args.entry_exitability_dust_ratio_max
+            ),
+            entry_exitability_max_pair_elapsed_ms=(
+                args.entry_exitability_max_pair_elapsed_ms
+            ),
+            entry_exitability_shadow_dir=args.entry_exitability_shadow_dir,
+            entry_exitability_shadow_concurrency=(
+                args.entry_exitability_shadow_concurrency
+            ),
+            entry_exitability_shadow_timeout_ms=(
+                args.entry_exitability_shadow_timeout_ms
+            ),
+            entry_exitability_shadow_queue_max=(
+                args.entry_exitability_shadow_queue_max
             ),
             exit_fallback_feed=args.exit_fallback_feed,
             slippage_bps=args.slippage_bps,

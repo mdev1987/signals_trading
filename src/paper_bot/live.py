@@ -185,12 +185,21 @@ class LiveConfig:
     # Execution-sanity guard, frozen with the validation sample. See
     # EngineConfig.min_preflight_exit_value_ratio.
     min_preflight_exit_value_ratio: float = 0.90
-    # Pre-registered entry-time exitability gate
-    # (docs/ENTRY_EXITABILITY_GATE_PREREGISTRATION.txt). Consumed only by the
-    # lane whose rule is ``scanner_pumpfun_amm_entry_exitability_v1``.
-    entry_exitability_gate: bool = False
+    # Pre-registered entry-time exitability experiment
+    # (docs/ENTRY_EXITABILITY_GATE_PREREGISTRATION.txt). ``off`` leaves the
+    # lane untouched. ``shadow`` is Stage A measurement only: quote pairs are
+    # captured, no entry is rejected. ``gate`` is Stage B and is blocked until
+    # the Stage A dataset/report is reviewed. Applies only to the lane whose
+    # rule is ``scanner_pumpfun_amm_entry_exitability_v1``.
+    entry_exitability_mode: str = "off"
     entry_exitability_dust_ratio_max: float = 0.01
     entry_exitability_max_pair_elapsed_ms: int = 3_000
+    # Stage A capture location. ``None`` derives a per-lane directory under
+    # the run directory; set explicitly to keep a capture across restarts.
+    entry_exitability_shadow_dir: Path | None = None
+    entry_exitability_shadow_concurrency: int = 2
+    entry_exitability_shadow_timeout_ms: int = 8_000
+    entry_exitability_shadow_queue_max: int = 256
     exit_fallback_feed: bool = False
     history_horizon_ms: int = 2_100_000
     # Memory budget: real firehose events cost ~300-600 B each (signature and
@@ -356,6 +365,40 @@ class LiveConfig:
         if self.entry_exitability_max_pair_elapsed_ms < 0:
             raise ValueError(
                 "entry_exitability_max_pair_elapsed_ms must be non-negative"
+            )
+        if self.entry_exitability_mode not in ("off", "shadow", "gate"):
+            raise ValueError(
+                "entry_exitability_mode must be 'off', 'shadow', or 'gate'"
+            )
+        if self.entry_exitability_mode == "gate":
+            # Tripwire, not a missing feature: the code path exists and is
+            # tested, but running Stage B before the Stage A dataset/report is
+            # complete and reviewed would violate the pre-registration.
+            raise ValueError(
+                "entry_exitability_mode='gate' (Stage B) is blocked until the "
+                "Stage A shadow report is complete and reviewed; see "
+                "docs/ENTRY_EXITABILITY_STAGE_A.md"
+            )
+        if self.entry_exitability_mode != "off":
+            if SCANNER_ENTRY_EXITABILITY_V1_RULE not in (
+                self.rule,
+                self.ab_rule,
+            ):
+                raise ValueError(
+                    f"{self.entry_exitability_mode!r} mode requires the "
+                    f"pre-registered lane {SCANNER_ENTRY_EXITABILITY_V1_RULE!r}"
+                )
+        if self.entry_exitability_shadow_concurrency < 1:
+            raise ValueError(
+                "entry_exitability_shadow_concurrency must be >= 1"
+            )
+        if self.entry_exitability_shadow_timeout_ms <= 0:
+            raise ValueError(
+                "entry_exitability_shadow_timeout_ms must be positive"
+            )
+        if self.entry_exitability_shadow_queue_max < 1:
+            raise ValueError(
+                "entry_exitability_shadow_queue_max must be >= 1"
             )
         if self.quote_guard_ratio is not None and not (
             0.0 < self.quote_guard_ratio < 1.0
@@ -631,6 +674,22 @@ def _recovery_fingerprint(
         "preflight_exit_route": config.preflight_exit_route,
         "min_preflight_exit_value_ratio": (
             config.min_preflight_exit_value_ratio
+        ),
+        "entry_exitability_mode": config.entry_exitability_mode,
+        "entry_exitability_dust_ratio_max": (
+            config.entry_exitability_dust_ratio_max
+        ),
+        "entry_exitability_max_pair_elapsed_ms": (
+            config.entry_exitability_max_pair_elapsed_ms
+        ),
+        "entry_exitability_shadow_concurrency": (
+            config.entry_exitability_shadow_concurrency
+        ),
+        "entry_exitability_shadow_timeout_ms": (
+            config.entry_exitability_shadow_timeout_ms
+        ),
+        "entry_exitability_shadow_queue_max": (
+            config.entry_exitability_shadow_queue_max
         ),
         "exit_fallback_feed": config.exit_fallback_feed,
         # Entry convention and fidelity guards.
@@ -951,6 +1010,22 @@ def _lane_meta(
         "min_preflight_exit_value_ratio": (
             config.min_preflight_exit_value_ratio
         ),
+        "entry_exitability_mode": config.entry_exitability_mode,
+        "entry_exitability_dust_ratio_max": (
+            config.entry_exitability_dust_ratio_max
+        ),
+        "entry_exitability_max_pair_elapsed_ms": (
+            config.entry_exitability_max_pair_elapsed_ms
+        ),
+        "entry_exitability_shadow_concurrency": (
+            config.entry_exitability_shadow_concurrency
+        ),
+        "entry_exitability_shadow_timeout_ms": (
+            config.entry_exitability_shadow_timeout_ms
+        ),
+        "entry_exitability_shadow_queue_max": (
+            config.entry_exitability_shadow_queue_max
+        ),
         "exit_fallback_feed": config.exit_fallback_feed,
         "exit_quote_timeout_ms": config.exit_quote_timeout_ms,
         "safety_screen": config.safety_screen,
@@ -1058,6 +1133,17 @@ def _create_lane(
     ) -> None:
         reporter.schedule(reporter.notify_exit(trade, before, after))
 
+    experiment_lane = rule == SCANNER_ENTRY_EXITABILITY_V1_RULE
+    gate_enabled = config.entry_exitability_mode == "gate" and experiment_lane
+    shadow_enabled = (
+        config.entry_exitability_mode == "shadow" and experiment_lane
+    )
+    shadow_dir = (
+        config.entry_exitability_shadow_dir
+        if config.entry_exitability_shadow_dir is not None
+        else run_dir / "entry_exitability_shadow"
+    )
+
     engine = PaperEngine(
         config=EngineConfig(
             entry_delay_ms=config.entry_delay_ms,
@@ -1089,9 +1175,17 @@ def _create_lane(
             min_preflight_exit_value_ratio=(
                 config.min_preflight_exit_value_ratio
             ),
-            entry_exitability_gate=(
-                config.entry_exitability_gate
-                or config.rule == SCANNER_ENTRY_EXITABILITY_V1_RULE
+            entry_exitability_gate=gate_enabled,
+            entry_exitability_shadow=shadow_enabled,
+            entry_exitability_shadow_dir=shadow_dir,
+            entry_exitability_shadow_concurrency=(
+                config.entry_exitability_shadow_concurrency
+            ),
+            entry_exitability_shadow_timeout_ms=(
+                config.entry_exitability_shadow_timeout_ms
+            ),
+            entry_exitability_shadow_queue_max=(
+                config.entry_exitability_shadow_queue_max
             ),
             entry_exitability_dust_ratio_max=config.entry_exitability_dust_ratio_max,
             entry_exitability_max_pair_elapsed_ms=(

@@ -41,9 +41,11 @@ from typing import Any
 
 from .broker import ExitFill, PaperBroker
 from .entry_exitability import (
-    classify_entry_exitability,
+    classify_quote_entry_exitability,
     entry_exitability_skip_reason,
+    min_output_amount_raw,
 )
+from .entry_exitability_shadow import ShadowCapture, ShadowCaptureConfig
 from .history import MarketHistory, attach_history_features
 from .models import (
     ClosedTrade,
@@ -239,6 +241,14 @@ class EngineConfig:
     # lane whose gate rule is ``scanner_pumpfun_amm_entry_exitability_v1``; the
     # frozen lanes never set it, so their behaviour is unchanged.
     entry_exitability_gate: bool = False
+    # Stage A shadow capture (docs/ENTRY_EXITABILITY_STAGE_A.md). Records a
+    # candidate's buy/exact-size-sell quote pair and the would-be gate verdict
+    # without touching entry, reservation, fill, exit, or PnL decisions.
+    entry_exitability_shadow: bool = False
+    entry_exitability_shadow_dir: Path | None = None
+    entry_exitability_shadow_concurrency: int = 2
+    entry_exitability_shadow_timeout_ms: int = 8_000
+    entry_exitability_shadow_queue_max: int = 256
     # Dust level for the entry gate: a full-position sell quote worth <= this
     # fraction of the buy-side input value is ``REJECT_DUST``.
     entry_exitability_dust_ratio_max: float = 0.01
@@ -288,6 +298,22 @@ class EngineConfig:
         if self.entry_exitability_max_pair_elapsed_ms < 0:
             raise ValueError(
                 "entry_exitability_max_pair_elapsed_ms must be non-negative"
+            )
+        if self.entry_exitability_shadow_concurrency < 1:
+            raise ValueError(
+                "entry_exitability_shadow_concurrency must be >= 1"
+            )
+        if self.entry_exitability_shadow_timeout_ms <= 0:
+            raise ValueError(
+                "entry_exitability_shadow_timeout_ms must be positive"
+            )
+        if self.entry_exitability_shadow_queue_max < 1:
+            raise ValueError(
+                "entry_exitability_shadow_queue_max must be >= 1"
+            )
+        if self.entry_exitability_shadow and self.entry_exitability_shadow_dir is None:
+            raise ValueError(
+                "entry_exitability_shadow requires entry_exitability_shadow_dir"
             )
         if self.quote_guard_ratio is not None and not (
             0.0 < self.quote_guard_ratio < 1.0
@@ -408,6 +434,7 @@ class PaperEngine:
         gate: GateConfig,
         safety: SafetyConfig | None = None,
         store: Any | None = None,
+        shadow: ShadowCapture | None = None,
         clock: Callable[[], int] | None = None,
         on_watch: Callable[[str], None] | None = None,
         on_entry: Callable[
@@ -427,6 +454,32 @@ class PaperEngine:
         self.gate = gate
         self.safety = safety or SafetyConfig()
         self.store = store
+        if shadow is None and config.entry_exitability_shadow:
+            if config.entry_exitability_shadow_dir is None:
+                raise ValueError(
+                    "entry_exitability_shadow_dir is required when shadow "
+                    "capture is enabled"
+                )
+            shadow = ShadowCapture(
+                ShadowCaptureConfig(
+                    directory=config.entry_exitability_shadow_dir,
+                    dust_ratio_max=config.entry_exitability_dust_ratio_max,
+                    max_pair_elapsed_ms=(
+                        config.entry_exitability_max_pair_elapsed_ms
+                    ),
+                    max_concurrency=(
+                        config.entry_exitability_shadow_concurrency
+                    ),
+                    quote_timeout_ms=(
+                        config.entry_exitability_shadow_timeout_ms
+                    ),
+                    queue_max=config.entry_exitability_shadow_queue_max,
+                ),
+                quotes=quotes,
+            )
+        # Stage A shadow capture runs only for the pre-registered experiment
+        # lane and never influences a decision. ``None`` for every other lane.
+        self.shadow = shadow
         self._clock = clock or (lambda: int(time.time() * 1000))
         self.on_watch = on_watch
         self.on_entry = on_entry
@@ -1627,6 +1680,31 @@ class PaperEngine:
                 await_actions=True,
             )
 
+    async def _sell_quote_raw(
+        self,
+        mint: str,
+        amount_raw: int | None,
+        *,
+        reference_price_sol: float | None,
+        fallback_size_tokens: float,
+        decimals: int | None,
+    ) -> Any:
+        """Sell-quote the exact raw buy output, with a test-provider fallback."""
+        provider = getattr(self.quotes, "sell_quote_raw", None)
+        if provider is not None and amount_raw is not None and amount_raw > 0:
+            return await provider(
+                mint, amount_raw, decimals=decimals, action="preflight"
+            )
+        if amount_raw is not None and amount_raw <= 0:
+            raise QuoteError("quote_zero_amount", str(amount_raw))
+        return await self.quotes.exit_quote(
+            mint,
+            fallback_size_tokens,
+            reference_price_sol,
+            decimals=decimals,
+            action="preflight",
+        )
+
     async def _run_entry_exitability_gate(
         self,
         pending: PendingEntry,
@@ -1642,48 +1720,40 @@ class PaperEngine:
         exact size the sell quote must consume). Returns ``True`` when the
         entry must be skipped (gate rejected), ``False`` when it passes.
 
-        Read-only with respect to the strategy: it places no order, signs
-        nothing, reserves nothing, and does not change the frozen lanes (it is
-        reachable only when the running rule is the pre-registered experiment
-        lane).
+        Gating places no order, signs nothing, and reserves nothing before a
+        ``PASS``; a rejected candidate never reserves capital or opens a
+        position. It is reachable only when the running rule is the
+        pre-registered experiment lane *and* Stage B mode is selected, so the
+        frozen lanes are unchanged.
         """
         try:
-            exit_quote = await self.quotes.exit_quote(
+            sell_quote = await self._sell_quote_raw(
                 pending.mint,
-                entry.size,
-                entry.entry_price_sol,
+                quote.out_amount,
+                reference_price_sol=entry.entry_price_sol,
+                fallback_size_tokens=entry.size,
                 decimals=decimals,
-                action="preflight",
             )
-            pair_elapsed_ms = int((exit_quote.quoted_at_ms or 0) - (quote.quoted_at_ms or 0))
-            ratio = preflight_exit_value_ratio(
-                entry_cost_sol=entry.entry_value_sol + entry.entry_fee_sol,
-                size_tokens=entry.size,
-                exit_price_sol=exit_quote.price_sol,
-                fee=self.broker.config.fee,
-                slippage=self.broker.config.slippage,
-            )
-            verdict = classify_entry_exitability(
-                ratio=ratio,
+            if quote.quoted_at_ms is not None and sell_quote.quoted_at_ms is not None:
+                pair_elapsed_ms = int(
+                    sell_quote.quoted_at_ms - quote.quoted_at_ms
+                )
+            else:
+                pair_elapsed_ms = 0
+            verdict = classify_quote_entry_exitability(
+                buy_in_raw=quote.in_amount,
+                sell_out_raw=sell_quote.out_amount,
+                sell_min_out_raw=min_output_amount_raw(sell_quote.raw),
                 dust_ratio_max=self.config.entry_exitability_dust_ratio_max,
-                entry_cost_sol=entry.entry_value_sol + entry.entry_fee_sol,
-                size_tokens=entry.size,
-                exit_price_sol=exit_quote.price_sol,
-                fee=self.broker.config.fee,
-                slippage=self.broker.config.slippage,
                 pair_elapsed_ms=pair_elapsed_ms,
                 max_pair_elapsed_ms=self.config.entry_exitability_max_pair_elapsed_ms,
             )
         except QuoteError as exc:
-            verdict = classify_entry_exitability(
-                ratio=None,
+            verdict = classify_quote_entry_exitability(
+                buy_in_raw=quote.in_amount,
+                sell_out_raw=None,
                 dust_ratio_max=self.config.entry_exitability_dust_ratio_max,
-                entry_cost_sol=0.0,
-                size_tokens=0.0,
-                exit_price_sol=None,
-                fee=self.broker.config.fee,
-                slippage=self.broker.config.slippage,
-                quote_failed_reason=exc.reason,
+                sell_failed_reason=exc.reason,
                 pair_elapsed_ms=0,
                 max_pair_elapsed_ms=self.config.entry_exitability_max_pair_elapsed_ms,
             )
@@ -1717,6 +1787,32 @@ class PaperEngine:
         event_ts_ms = trigger_ts_ms
 
         async def attempt() -> None:
+            # Stage A shadow capture: enqueue a measurement for this attempt.
+            # It is independent of the real entry decision below and must
+            # never raise into, block, or reorder that decision.
+            shadow_observation: str | None = None
+            entered_now = False
+            if self.shadow is not None:
+                try:
+                    shadow_observation = await self.shadow.enqueue(
+                        rule=self.gate.rule,
+                        mint=pending.mint,
+                        signal_ts_ms=pending.signal.signal_ts_ms,
+                        decision_ts_ms=event_ts_ms,
+                        attempt=pending.attempts,
+                        notional_sol=self.broker.config.notional_sol,
+                        reference_price_sol=price_sol,
+                        decimals=decimals,
+                        liquidity_usd=_usd(
+                            pending.signal.features.get("liquidity_usd")
+                        ),
+                        mcap_usd=_usd(
+                            pending.signal.features.get("mcap_usd")
+                        ),
+                        token_age_s=None,
+                    )
+                except Exception:  # noqa: BLE001 - measurement only
+                    LOGGER.exception("Stage A shadow enqueue failed")
             try:
                 try:
                     quote = await self.quotes.entry_quote(
@@ -1955,6 +2051,7 @@ class PaperEngine:
                         ),
                     )
                     self.positions[pending.mint] = position
+                    entered_now = True
                     if self.store is not None:
                         self.store.record_entry(position)
                     self._emit(self.on_entry, position, wallet_before, wallet_after)
@@ -1981,6 +2078,20 @@ class PaperEngine:
                                     pending.last_reason, pending.last_detail
                                 ),
                             )
+                if self.shadow is not None and shadow_observation is not None:
+                    try:
+                        await self.shadow.record_outcome(
+                            shadow_observation,
+                            entered=entered_now,
+                            reason=(
+                                "entered"
+                                if entered_now
+                                else (pending.last_reason or "not_entered")
+                            ),
+                            ts_ms=self._now(),
+                        )
+                    except Exception:  # noqa: BLE001 - measurement only
+                        LOGGER.exception("Stage A shadow outcome write failed")
 
         if await_actions:
             await attempt()
@@ -3027,3 +3138,9 @@ class PaperEngine:
                     status=position.exit_status or "forced_shutdown",
                     reason=position.exit_reason or "shutdown",
                 )
+
+        if self.shadow is not None:
+            try:
+                await self.shadow.close()
+            except Exception:  # noqa: BLE001 - never block shutdown
+                LOGGER.exception("Stage A shadow capture close failed")
