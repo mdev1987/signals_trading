@@ -314,6 +314,8 @@ def build_report(
             "Descriptive only: no gate, threshold or bot behaviour changes.",
             "Only pit=true snapshots are compared; late captures are excluded.",
             f"Numeric comparisons need >= {MIN_GROUP} per group; otherwise 'sufficient' is false.",
+            "api_age_ms = captured_at_ms - Debot's update_time; a negative value means the "
+            "provider's clock is ahead (observed -177 s), so read it as skew, not freshness.",
             "A signal here is a candidate for a new pre-registration, not a result.",
         ],
     }

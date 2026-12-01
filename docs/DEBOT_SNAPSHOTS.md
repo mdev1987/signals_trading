@@ -33,6 +33,12 @@ Debot's own market row can be stale. In the first live capture the row was
 `metrics_update_ts` (liquidity/holders source) and `pair_update_ts` (price
 source) so staleness is visible, and the report prints `api_age_ms`.
 
+`api_age_ms` is `captured_at_ms - update_time`. It has been observed
+**negative** (first live entry: **-177 s**), which means Debot's clock/timestamp
+is ahead of ours. Treat a negative value as a clock-skew indicator, not as
+proof that the row is fresh; the raw timestamps are in the record so the
+comparison can be redone.
+
 ## Point-in-time rules
 
 - Append-only JSONL, one record per attempt; a failure is an `error` record,
