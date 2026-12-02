@@ -190,3 +190,60 @@ env PYTHONPATH=src .venv/bin/python -m pytest -q src/tests/test_exit_policy_stud
 The raw prints are cached under `output/backtest/exit_study/<day>.json` after the
 first pass (≈3 min per day, streaming 24 hourly archives); the simulation itself
 takes seconds.
+
+## Addendum 2026-12-02 — exact 10-minute trace/partial/trail rule
+
+Declared **before** the run, so the result is a test and not a choice of
+parameters after seeing the table. This policy is exploratory and must never be
+pooled with the frozen lane, TP50, V2 or Stage A samples.
+
+Policy id: `trace50_25_50_10`. Entry is unchanged (first BUY print at card + 5 s,
+`Pumpfunamm`, 20–100k launch liquidity). Price tracing is on the lane's own trade
+prints, not a fixed quote poll.
+
+| decision | rule |
+| --- | --- |
+| hard stop | sell the whole remaining position at `entry × 0.50` |
+| partial TP | sell 50 % once at `entry × 1.50` |
+| trailing stop | after the partial, sell the remainder at `peak × 0.75` (25 % trail) |
+| base duration | 10 minutes |
+| extension | at 10 min, extend once to 15 min only if a fresh print is still net profitable, defined as `≥ entry × 1.03` |
+| final deadline | 15 minutes; sell the remainder at the first fresh print |
+| dead pool | a deadline with no print inside the 60 s freshness window writes the remaining weight off at −100 % |
+
+The 15-minute cap is the study's print-collection horizon; a longer extension is
+a separate pre-registration. Freshness is reported at 60 s (primary) and 5 s
+(sensitivity), fees at 1.25 %/side, notional 0.1 SOL, mint-cluster bootstrap as
+above.
+
+### Result (982 trades, 0.1 SOL)
+
+| freshness | n | win | mean | median | PF | cat | PnL SOL | bootstrap P(>0) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 60 s | 982 | 40.73 % | −26.76 % | −26.68 % | 0.47 | 47.6 % | **−26.27** | 0.00 |
+| 5 s | 982 | 37.68 % | −30.41 % | −99.61 % | 0.43 | 50.2 % | **−29.86** | 0.00 |
+
+Same sample, same freshness, for comparison:
+
+| policy | 60 s PnL | 5 s PnL |
+| --- | ---: | ---: |
+| `base5` (deployed) | −5.11 | −8.98 |
+| `tp50h5` (50 % at +50 %, rest at 5 min) | −1.67 | −5.55 |
+| **`trace50_25_50_10`** | **−26.27** | **−29.86** |
+
+Leg census at 60 s: `partial_tp` 360, `trailing_stop` 30, `stop_loss` 8,
+`horizon` 369, `deadline_no_fresh_print` 575. At 5 s the write-off count rises
+to 605.
+
+### Verdict
+
+**Rejected.** The partial and the trail are not the problem; the extension is.
+58.6 % of trades at 60 s (61.6 % at 5 s) have at least one leg with no fresh
+print at a deadline and are written off at −100 %. The trailing stop fires only
+30 times in 982 trades: by the time the 25 % trail can trigger, the cliff has
+already printed. The exact rule loses about five times the deployed `base5` and
+is significantly negative under the mint-cluster bootstrap (P(>0) = 0.00).
+
+Do not start a lane for this rule. A longer extension is worse, not better:
+the pool has already stopped printing, so the extra time only increases the
+write-off share.

@@ -94,6 +94,36 @@ class PolicyTests(unittest.TestCase):
         expected = 0.5 * net(1.0, 1.6) + 0.5 * net(1.0, 1.2)
         self.assertAlmostEqual(simulate(ROW, series, "tp50h5", 60_000), expected)
 
+    def test_trace_policy_takes_partial_then_trails_the_remainder(self) -> None:
+        # +50 % partial at 1.6, then the 25 % trail fires at 1.15.
+        series = [(0, 1.0), (60_000, 1.6), (120_000, 1.3), (180_000, 1.15)]
+        expected = 0.5 * net(1.0, 1.6) + 0.5 * net(1.0, 1.15)
+        self.assertAlmostEqual(
+            simulate(ROW, series, "trace50_25_50_10", 60_000), expected
+        )
+
+    def test_trace_policy_hard_stop_is_the_whole_position(self) -> None:
+        series = [(0, 1.0), (60_000, 0.4)]
+        self.assertAlmostEqual(
+            simulate(ROW, series, "trace50_25_50_10", 60_000), net(1.0, 0.4)
+        )
+
+    def test_trace_policy_extends_once_when_profitable_at_ten_minutes(self) -> None:
+        # 1.10 at 10 min is >= entry x 1.03, so the remainder is held to 15 min.
+        series = [(0, 1.0), (600_000, 1.10), (720_000, 1.25), (900_000, 1.20)]
+        self.assertAlmostEqual(
+            simulate(ROW, series, "trace50_25_50_10", 60_000), net(1.0, 1.20)
+        )
+
+    def test_trace_policy_writes_off_when_ten_minute_print_is_stale(self) -> None:
+        series = [(0, 1.0), (300_000, 1.10)]
+        self.assertEqual(simulate(ROW, series, "trace50_25_50_10", 60_000), -1.0)
+
+    def test_trace_policy_writes_off_after_a_dead_extension(self) -> None:
+        # Profitable at 10 min, then the pool stops printing before 15 min.
+        series = [(0, 1.0), (600_000, 1.10)]
+        self.assertEqual(simulate(ROW, series, "trace50_25_50_10", 60_000), -1.0)
+
     def test_dynamic_hold_exits_when_the_floor_breaks(self) -> None:
         series = [(0, 1.0), (300_000, 1.20), (330_000, 1.01)]
         self.assertAlmostEqual(simulate(ROW, series, "dyn5", 60_000), net(1.0, 1.01))

@@ -77,6 +77,10 @@ POLICIES = (
     "ladder",
     "oracle5",
     "oracle15",
+    # Declared 2026-12-02, before the run: the exact 10-minute version of the
+    # price-trace + partial-TP + trailing-SL request. The string encodes
+    # partial 50 %, trail 25 %, stop 50 %, base 10 min.
+    "trace50_25_50_10",
 )
 
 
@@ -307,6 +311,95 @@ def simulate_trade(
         else:
             tail["weight"] = 0.5
             legs = [leg, tail]
+    elif policy == "trace50_25_50_10":
+        # Declared 2026-12-02, before the run. Price tracing on trade prints:
+        #   - hard stop at 0.50x entry on the whole remaining position;
+        #   - sell 50 % once at +50 %;
+        #   - the remainder trails 25 % below the peak print;
+        #   - 10-minute base deadline. At the deadline, extend once to 15 min
+        #     only if a fresh print is still net profitable (>= entry x 1.03);
+        #     otherwise sell the remainder. A deadline with no fresh print is a
+        #     -100 % write-off for the remaining weight.
+        # The 15-minute cap is the study's print-collection horizon; a longer
+        # extension is a different pre-registration, not this one.
+        partial_target = entry_px * 1.50
+        trail = 0.25
+        stop_floor = entry_px * 0.50
+        base_deadline = entry_ts + 600_000
+        final_deadline = entry_ts + 900_000
+        extend_min_ratio = 1.03
+        partial_weight = 0.5
+        remaining_weight = 1.0
+        peak = entry_px
+        partial_taken = False
+        legs = []
+        deadline = base_deadline
+        idx = bisect.bisect_right(times, entry_ts)
+        exited = False
+        while not exited:
+            if idx < len(times) and times[idx] <= deadline:
+                ts, px = series[idx]
+                idx += 1
+                peak = max(peak, px)
+                if px <= stop_floor:
+                    legs.append(
+                        _leg("stop_loss", ts, px, entry_px, fee, weight=remaining_weight)
+                    )
+                    exited = True
+                    break
+                if not partial_taken and px >= partial_target:
+                    legs.append(
+                        _leg("partial_tp", ts, px, entry_px, fee, weight=partial_weight)
+                    )
+                    partial_taken = True
+                    remaining_weight -= partial_weight
+                    # This print is the peak, so the trail cannot fire on it.
+                    continue
+                if partial_taken and px <= peak * (1 - trail):
+                    legs.append(
+                        _leg(
+                            "trailing_stop",
+                            ts,
+                            px,
+                            entry_px,
+                            fee,
+                            weight=remaining_weight,
+                        )
+                    )
+                    exited = True
+                    break
+                continue
+
+            # No print at or before the deadline: the deadline is the decision.
+            found = _print_at(times, prices, deadline, fresh_ms)
+            if found is None:
+                legs.append(
+                    _leg(
+                        "deadline_no_fresh_print",
+                        None,
+                        None,
+                        entry_px,
+                        fee,
+                        weight=remaining_weight,
+                    )
+                )
+                exited = True
+                break
+            ts_deadline, px_deadline = found
+            if deadline < final_deadline and px_deadline >= entry_px * extend_min_ratio:
+                # Still net profitable: extend once to the 15-minute cap and
+                # consume the deadline print as the extension check.
+                deadline = final_deadline
+                idx = bisect.bisect_right(times, ts_deadline)
+                peak = max(peak, px_deadline)
+                continue
+            legs.append(
+                _leg("horizon", ts_deadline, px_deadline, entry_px, fee, weight=remaining_weight)
+            )
+            exited = True
+            break
+        if not legs:
+            legs = [_leg("no_prints", None, None, entry_px, fee)]
     elif policy.startswith("dyn"):
         floor = int(policy[3:]) / 100.0
         when = horizon
@@ -509,13 +602,13 @@ def build_artifact(
 def format_table(title: str, results: dict[str, list[float]], notional: float) -> str:
     lines = [
         f"## {title}",
-        f"{'policy':12} {'n':>4} {'win':>7} {'mean':>8} {'median':>8} "
+        f"{'policy':20} {'n':>4} {'win':>7} {'mean':>8} {'median':>8} "
         f"{'PF':>6} {'cat':>6} {'SOL':>8}",
     ]
     for policy in POLICIES:
         row = summarize(results[policy], notional)
         lines.append(
-            f"{policy:12} {row['n']:4d} {row['win']*100:6.2f}% "
+            f"{policy:20} {row['n']:4d} {row['win']*100:6.2f}% "
             f"{row['mean']*100:+7.2f}% {row['median']*100:+7.2f}% "
             f"{row['pf']:6.2f} {row['catastrophic']*100:5.1f}% {row['pnl_sol']:+8.2f}"
         )

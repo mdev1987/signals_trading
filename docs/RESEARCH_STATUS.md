@@ -38,7 +38,14 @@ VPS (13 MB: reports, trades/entries/skips/signals, recovery DB, Debot data).
 3. **Debot per-token snapshot** (`DEBOT_SNAPSHOTS.md`). Liquidity, holders and
    market cap are identical between catastrophic and other trades; rank and
    heatmap feeds do not join to the trades (0–1/322 overlap).
-4. **Established-token short-horizon momentum**
+4. **Price-trace + partial TP + trailing SL + duration extension**
+   (`EXIT_POLICY_STUDY.md`, 2026-12-02 addendum). The exact 10-minute rule
+   (50 % at +50 %, 25 % trail, 0.50 stop, extend to 15 min while net
+   profitable) loses **−26.27 SOL at 60 s freshness and −29.86 SOL at 5 s** on
+   982 trades, with 47.6–50.2 % catastrophic. 58–62 % of trades have a deadline
+   leg with no fresh print and are written off; the trailing stop fires only
+   30/982 times. **Rejected.**
+5. **Established-token short-horizon momentum**
    (`ESTABLISHED_FEASIBILITY.md`). 18 liquid established pools, 34,527
    five-minute bars, 10 variants × 5 horizons, 0.70 %/side base cost. Only
    baseline and trend reach 200 trades; both are negative at every horizon and
