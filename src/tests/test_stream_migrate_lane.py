@@ -224,6 +224,21 @@ class LaneTests(unittest.TestCase):
         self.assertIn("MINT", restored.positions)
         self.assertEqual(restored.positions["MINT"].entry_ts, 1_000_100)
 
+    def test_quote_counters_restore_from_the_audit_file(self) -> None:
+        rows = [
+            {"kind": "entry", "ok": True},
+            {"kind": "exit", "ok": False},
+            {"kind": "entry", "ok": True},
+        ]
+        (Path(self.tmp.name) / "quotes.jsonl").write_text(
+            "\n".join(json.dumps(row) for row in rows) + "\n",
+            encoding="utf-8",
+        )
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_000_200)
+        self.assertEqual(restored.quote_ok["entry"], 2)
+        self.assertEqual(restored.quote_errors["exit"], 1)
+
     def test_shutdown_does_not_force_close(self) -> None:
         self.feed(migrate())
         self.feed(buy(1_000_100, 1e-6))

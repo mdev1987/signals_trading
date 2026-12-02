@@ -566,6 +566,20 @@ class StreamMigrateLane:
                     self.seen_trades.add(
                         (trade.get("mint", ""), int(trade.get("entry_ts", 0)))
                     )
+        if self.quotes_path.exists():
+            with self.quotes_path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    kind = row.get("kind")
+                    if kind not in ("entry", "exit"):
+                        continue
+                    if row.get("ok"):
+                        self.quote_ok[kind] += 1
+                    else:
+                        self.quote_errors[kind] += 1
         if not self.state_path.exists():
             return
         try:
