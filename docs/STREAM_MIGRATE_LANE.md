@@ -344,4 +344,8 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   Re-marking the same exits at the entry quote gave +1.59 SOL, but that number
   is dominated by the 0.083× outlier and is **not** a live estimate. A
   pre-registered price-deviation guard is the next decision before any live
-  sizing; it is not added to the frozen sample.
+  sizing; it is not added to the frozen sample. One trade in the 32
+  (`pDbo8mf7…`) also returned a buy route with `price_impact = −100 %` that the
+  lane accepted, so an impact ceiling is part of the same v3 decision. The new
+  `roundtrip` row sell-quotes every entry and makes such an unsellable route
+  visible without changing the paper PnL.
