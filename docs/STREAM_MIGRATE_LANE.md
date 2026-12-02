@@ -309,7 +309,8 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   feed print's notional instead of the 0.1 SOL order, producing a 2,823 SOL
   quote. The trade's PnL was unaffected (feed mark, 0.1 SOL notional) and the
   exit quote was the correct size. The bug is fixed and pinned by a test. The
-  affected one-trade directory is archived as
+  affected directory (1 closed trade plus 1 position persisted open at the
+  handover) is archived as
   `output/paper/stream_migrate_v2_quote_gate_20261202_quote_size_bug`
   (diagnostic, never pooled); the official v2 sample restarted empty after the
   fix.
