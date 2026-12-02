@@ -280,8 +280,11 @@ class QuoteGateTests(unittest.TestCase):
             self.assertIn("quote_no_route", rows[0]["error"])
 
     def test_entry_opens_at_the_print_after_the_quote_succeeds(self) -> None:
+        quoted: list[float] = []
+
         class Routed:
-            async def entry_quote(self, *args, **kwargs):
+            async def entry_quote(self, mint, notional_sol, reference_price_sol, **kwargs):
+                quoted.append(notional_sol)
                 return FillQuote(
                     price_sol=1e-6,
                     source="jupiter",
@@ -300,11 +303,13 @@ class QuoteGateTests(unittest.TestCase):
         async def scenario(tmp: str) -> None:
             lane = self._lane(tmp, quotes=Routed())
             lane.handle_raw(json.dumps(migrate()))
-            lane.handle_raw(json.dumps(buy(1_000_100, 1.2e-6)))
+            # The feed print is far larger than the order the lane places.
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.2e-6, notional=2_823.0)))
             await asyncio.sleep(0.05)
             self.assertIn("MINT", lane.positions)
             self.assertEqual(lane.positions["MINT"].entry_ts, 1_000_100)
             self.assertAlmostEqual(lane.positions["MINT"].entry_px, 1.2e-6)
+            self.assertAlmostEqual(quoted[0], lane.config.notional_sol)
 
             lane.handle_raw(json.dumps(buy(1_030_000, 2.4e-6)))
             lane.close_due(1_060_100)

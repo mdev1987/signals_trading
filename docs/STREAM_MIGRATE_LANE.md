@@ -304,3 +304,12 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   traded mints resolved both the buy and the sell route at 50 bps. SIGUSR1 was
   exercised on the deployed process: `paused`/`resumed` were logged and the
   notification was queued.
+* **2026-12-02 08:33 UTC** — the first deployed quote-gated trade
+  (`nB56adVr…`) exposed a sizing bug: the **entry quote** was built from the
+  feed print's notional instead of the 0.1 SOL order, producing a 2,823 SOL
+  quote. The trade's PnL was unaffected (feed mark, 0.1 SOL notional) and the
+  exit quote was the correct size. The bug is fixed and pinned by a test. The
+  affected one-trade directory is archived as
+  `output/paper/stream_migrate_v2_quote_gate_20261202_quote_size_bug`
+  (diagnostic, never pooled); the official v2 sample restarted empty after the
+  fix.

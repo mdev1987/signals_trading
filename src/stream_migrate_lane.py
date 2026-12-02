@@ -727,16 +727,15 @@ class StreamMigrateLane:
             return
         if notional >= self.config.min_notional_sol:
             if self.quotes is not None and self.config.entry_quote_required:
-                self._begin_quoted_open(pending, ts, px, notional)
+                self._begin_quoted_open(pending, ts, px)
             else:
-                self._open(pending, ts, px, notional)
+                self._open(pending, ts, px)
 
     def _begin_quoted_open(
         self,
         pending: PendingEntry,
         entry_ts: int,
         entry_px: float,
-        entry_notional: float,
     ) -> None:
         """Quote the buy before counting the position.
 
@@ -754,7 +753,7 @@ class StreamMigrateLane:
         self.quote_inflight.add(mint)
         self.quote_last_attempt[mint] = entry_ts
         task = asyncio.create_task(
-            self._quoted_open(pending, entry_ts, entry_px, entry_notional)
+            self._quoted_open(pending, entry_ts, entry_px)
         )
         self.quote_tasks.add(task)
         task.add_done_callback(self.quote_tasks.discard)
@@ -764,10 +763,9 @@ class StreamMigrateLane:
         pending: PendingEntry,
         entry_ts: int,
         entry_px: float,
-        entry_notional: float,
     ) -> None:
         row = await self._quote_entry(
-            pending.mint, entry_ts, entry_notional
+            pending.mint, entry_ts, self.config.notional_sol
         )
         self.quote_inflight.discard(pending.mint)
         if row.get("ok"):
@@ -776,7 +774,6 @@ class StreamMigrateLane:
                     pending,
                     entry_ts,
                     entry_px,
-                    entry_notional,
                     entry_quote=row,
                 )
             return
@@ -792,7 +789,6 @@ class StreamMigrateLane:
         pending: PendingEntry,
         entry_ts: int,
         entry_px: float,
-        entry_notional: float,
         *,
         entry_quote: dict[str, Any] | None = None,
     ) -> None:
