@@ -247,9 +247,9 @@ source are unchanged. Only quote acceptance is stricter:
 2. **Price sanity** — reject when the buy quote price is more than `3x` or less
    than `1/3x` the feed print. This catches a route to a stale or different
    market; it is not a return filter.
-3. **Retry** — a rejected or unavailable route is retried every 400 ms inside
-   the 5 s window. Rejections are counted separately as `entry_quote_impact`
-   and `entry_quote_price_gap`.
+3. **Retry** — an unavailable route is retried every 400 ms inside the 5 s
+   window; a guard rejection is definitive and drops the candidate. Rejections
+   are counted separately as `entry_quote_impact` and `entry_quote_price_gap`.
 4. **Roundtrip stays observational** — the exact raw token amount from the buy
    quote is sell-quoted at entry, but it never gates the entry (a second
    round-trip would add latency and change the timing).
@@ -283,9 +283,10 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
 * Quote checks (default on): `--entry-quote-required` skips an entry when the
   Jupiter buy route cannot be built; `--no-entry-quote-required` only records
   the route. `--quote-slippage-bps 50 --quote-max-slippage-bps 1000` mirror the
-  live ladder. A buy quote is retried every 400 ms while the entry window is
-  open, so a mint Jupiter has not indexed yet is not dropped on the first
-  `quote_not_ready`. Every entry is also **round-tripped**: the exact raw token
+  live ladder. An unavailable buy quote is retried every 400 ms while the entry
+  window is open, so a mint Jupiter has not indexed yet is not dropped on the
+  first `quote_not_ready`; a guard rejection is definitive and drops the
+  candidate. Every entry is also **round-tripped**: the exact raw token
   amount returned by the buy quote is sell-quoted immediately, which is the
   live-parity check that a freshly bought position can be exited. Exits
   sell-quote the same raw amount, falling back to a sized quote only when the

@@ -889,6 +889,18 @@ class StreamMigrateLane:
                         )
                         opened = True
                     break
+                # A guard rejection is definitive: retrying the same route just
+                # burns quotes. Drop the candidate so later prints cannot
+                # re-enter it.
+                if self.pending.pop(pending.mint, None) is pending:
+                    self.skips[rejection] += 1
+                self.quote_inflight.discard(pending.mint)
+                LOGGER.info(
+                    "entry quote rejected for %s (%s); candidate dropped",
+                    pending.mint,
+                    rejection,
+                )
+                return
             else:
                 rejection = "entry_quote_unavailable"
             if self.pending.get(pending.mint) is not pending:

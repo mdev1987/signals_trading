@@ -433,6 +433,7 @@ class QuoteGuardTests(unittest.TestCase):
             lane.pending[pending.mint] = pending
             await lane._quoted_open(pending, 1_000_000, 1e-6)
             self.assertEqual(lane.positions, {})
+            self.assertNotIn(pending.mint, lane.pending)
             self.assertEqual(lane.skips["entry_quote_impact"], 1)
 
         with tempfile.TemporaryDirectory() as tmp:
