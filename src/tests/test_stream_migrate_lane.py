@@ -315,6 +315,14 @@ class QuoteGateTests(unittest.TestCase):
                     out_amount=1,
                 )
 
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=100_000_000,
+                )
+
         async def scenario(tmp: str) -> None:
             lane = self._lane(tmp, quotes=Routed())
             lane.handle_raw(json.dumps(migrate()))
@@ -339,7 +347,9 @@ class QuoteGateTests(unittest.TestCase):
                 .read_text(encoding="utf-8")
                 .splitlines()
             ]
-            self.assertEqual([row["kind"] for row in rows], ["entry", "exit"])
+            self.assertEqual(
+                [row["kind"] for row in rows], ["entry", "roundtrip", "exit"]
+            )
             self.assertTrue(all(row["ok"] for row in rows))
 
     def test_pause_blocks_new_entries(self) -> None:
@@ -353,6 +363,19 @@ class QuoteGateTests(unittest.TestCase):
 
 
 class NotificationFormatTests(unittest.TestCase):
+    def test_cash_balance_tracks_realised_pnl_and_open_notional(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            self.assertAlmostEqual(lane.balance_sol(), 10.0)
+            lane.trades.append({"pnl_sol": 0.02, "return_pct": 0.2})
+            lane.positions["MINT"] = type(
+                "P", (), {"notional_sol": 0.1, "mint": "MINT"}
+            )()
+            self.assertAlmostEqual(lane.balance_sol(), 9.92)
+            self.assertAlmostEqual(lane.stats()["balance_sol"], 9.92)
+
     def test_open_and_close_messages_carry_the_quote_status(self) -> None:
         position = type(
             "P",
@@ -372,9 +395,12 @@ class NotificationFormatTests(unittest.TestCase):
             {"ok": True, "ms": 210.0, "price_impact_pct": 0.4},
             open_count=1,
             max_open=10,
+            balance_before=10.0,
+            balance_after=9.9,
         )
         self.assertIn("POSITION OPENED", opened)
         self.assertIn("✅ routed · 210 ms", opened)
+        self.assertIn("Balance** · `10.0000 → 9.9000 SOL`", opened)
         self.assertIn("solscan.io/token/MINT", opened)
 
         trade = {
@@ -388,10 +414,17 @@ class NotificationFormatTests(unittest.TestCase):
             "liquidity_sol": 40.0,
         }
         stats = {"closed": 1, "pnl_sol": 0.02, "win_rate": 1.0}
-        closed = format_close_message(trade, stats=stats, open_count=0)
+        closed = format_close_message(
+            trade,
+            stats=stats,
+            open_count=0,
+            balance_before=9.9,
+            balance_after=10.02,
+        )
         self.assertIn("POSITION CLOSED", closed)
         self.assertIn("Horizon mark", closed)
         self.assertIn("+25.0%", closed)
+        self.assertIn("Balance** · `9.9000 → 10.0200 SOL`", closed)
 
 
 class RecorderSamplingTests(unittest.TestCase):

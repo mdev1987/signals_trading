@@ -179,6 +179,7 @@ class LaneConfig:
     entry_window_ms: int = 5_000
     min_notional_sol: float = 0.01
     notional_sol: float = 0.1
+    starting_sol: float = 10.0
     fee: float = 0.0125
     max_open: int = 10
     max_seconds: float = 0.0
@@ -228,6 +229,7 @@ class Position:
     last_px: float
     last_ts: int
     quote_mint: str = ""
+    entry_out_amount: int | None = None
 
 
 _DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
@@ -243,6 +245,12 @@ def _pct(value: float | None, digits: int = 1) -> str:
     if value is None:
         return "n/a"
     return f"{value * 100:+.{digits}f}%"
+
+
+def _rate(value: float | None, digits: int = 1) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value * 100:.{digits}f}%"
 
 
 def _price(value: float | None) -> str:
@@ -289,31 +297,39 @@ def _quote_status(row: dict[str, Any] | None) -> str:
     return f"❌ failed · `{row.get('error')}`"
 
 
+def _balance_line(before: float | None, after: float | None) -> str:
+    if before is None or after is None:
+        return ""
+    return f"💳 **Balance** · `{before:.4f} → {after:.4f} SOL`"
+
+
 def format_open_message(
     position: Position,
     quote_row: dict[str, Any] | None,
     *,
     open_count: int,
     max_open: int,
+    balance_before: float | None = None,
+    balance_after: float | None = None,
 ) -> str:
-    return "\n".join(
-        [
-            "🟢 **POSITION OPENED**",
-            _DIVIDER,
-            f"🪙 **Token** · `{_mint_short(position.mint)}`",
-            f"🏊 **Pool** · `{position.pool}`",
-            f"💧 **Liquidity** · `{position.liquidity_sol:.1f} SOL`",
-            "",
-            f"💵 **Entry** · `{_price(position.entry_px)} SOL`",
-            f"⏱️ **Entry delay** · `{position.delay_ms} ms`",
-            f"📦 **Size** · `{position.notional_sol:g} SOL`",
-            f"💱 **Buy quote** · {_quote_status(quote_row)}",
-            _DIVIDER,
-            f"📊 **Open positions** · `{open_count}/{max_open}`",
-            f"🕒 **Opened** · `{_utc(position.entry_ts)}`",
-            f"🔗 [Solscan](https://solscan.io/token/{position.mint})",
-        ]
-    )
+    lines = [
+        "🟢 **POSITION OPENED**",
+        _DIVIDER,
+        f"🪙 **Token** · `{_mint_short(position.mint)}`",
+        f"🏊 **Pool** · `{position.pool}`",
+        f"💧 **Liquidity** · `{position.liquidity_sol:.1f} SOL`",
+        "",
+        f"💵 **Entry** · `{_price(position.entry_px)} SOL`",
+        f"⏱️ **Entry delay** · `{position.delay_ms} ms`",
+        f"📦 **Size** · `{position.notional_sol:g} SOL`",
+        f"💱 **Buy quote** · {_quote_status(quote_row)}",
+        _balance_line(balance_before, balance_after),
+        _DIVIDER,
+        f"📊 **Open positions** · `{open_count}/{max_open}`",
+        f"🕒 **Opened** · `{_utc(position.entry_ts)}`",
+        f"🔗 [Solscan](https://solscan.io/token/{position.mint})",
+    ]
+    return "\n".join(line for line in lines if line)
 
 
 def format_close_message(
@@ -321,6 +337,8 @@ def format_close_message(
     *,
     stats: dict[str, Any],
     open_count: int,
+    balance_before: float | None = None,
+    balance_after: float | None = None,
 ) -> str:
     pnl = float(trade["pnl_sol"])
     won = pnl > 0
@@ -329,26 +347,26 @@ def format_close_message(
         str(trade["exit_reason"]), ("ℹ️", str(trade["exit_reason"]))
     )
     hold_s = (trade["exit_ts"] - trade["entry_ts"]) / 1000
-    return "\n".join(
-        [
-            f"{icon} **POSITION CLOSED** · {reason_icon} {reason_label}",
-            _DIVIDER,
-            f"🪙 **Token** · `{_mint_short(trade['mint'])}`",
-            f"🏊 **Pool** · `{trade.get('pool', 'n/a')}`",
-            f"💧 **Liquidity** · `{trade['liquidity_sol']:.1f} SOL`",
-            "",
-            f"{'📈' if won else '📉'} **Return** · `{_pct(trade['return_pct'])}`",
-            f"💰 **PnL** · `{pnl:+.4f} SOL`",
-            f"⏱️ **Hold** · `{_duration(hold_s)}`",
-            _DIVIDER,
-            f"📊 **Session** · `{stats['closed']} trades · "
-            f"{stats['pnl_sol']:+.4f} SOL`",
-            f"🎯 **Win rate** · `{_pct(stats['win_rate'])}` · "
-            f"**Median** `{_pct(stats.get('median_return'))}`",
-            f"📂 **Open positions** · `{open_count}`",
-            f"🔗 [Solscan](https://solscan.io/token/{trade['mint']})",
-        ]
-    )
+    lines = [
+        f"{icon} **POSITION CLOSED** · {reason_icon} {reason_label}",
+        _DIVIDER,
+        f"🪙 **Token** · `{_mint_short(trade['mint'])}`",
+        f"🏊 **Pool** · `{trade.get('pool', 'n/a')}`",
+        f"💧 **Liquidity** · `{trade['liquidity_sol']:.1f} SOL`",
+        "",
+        f"{'📈' if won else '📉'} **Return** · `{_pct(trade['return_pct'])}`",
+        f"💰 **PnL** · `{pnl:+.4f} SOL`",
+        _balance_line(balance_before, balance_after),
+        f"⏱️ **Hold** · `{_duration(hold_s)}`",
+        _DIVIDER,
+        f"📊 **Session** · `{stats['closed']} trades · "
+        f"{stats['pnl_sol']:+.4f} SOL`",
+        f"🎯 **Win rate** · `{_rate(stats['win_rate'])}` · "
+        f"**Median** `{_pct(stats.get('median_return'))}`",
+        f"📂 **Open positions** · `{open_count}`",
+        f"🔗 [Solscan](https://solscan.io/token/{trade['mint']})",
+    ]
+    return "\n".join(line for line in lines if line)
 
 
 # ---------------------------------------------------------------------------
@@ -637,7 +655,7 @@ class StreamMigrateLane:
                     except json.JSONDecodeError:
                         continue
                     kind = row.get("kind")
-                    if kind not in ("entry", "exit"):
+                    if kind not in ("entry", "roundtrip", "exit"):
                         continue
                     if row.get("ok"):
                         self.quote_ok[kind] += 1
@@ -841,25 +859,40 @@ class StreamMigrateLane:
         entry_ts: int,
         entry_px: float,
     ) -> None:
-        row = await self._quote_entry(
-            pending.mint, entry_ts, self.config.notional_sol
-        )
+        """Retry the buy quote until the entry window closes.
+
+        A freshly migrated mint is often not indexed by Jupiter for a second or
+        two. The original print keeps the entry timestamp and price (PIT), while
+        the route is retried every 400 ms so a live order would not be dropped
+        on the first ``quote_not_ready``.
+        """
+        opened = False
+        for _ in range(8):
+            row = await self._quote_entry(
+                pending.mint, entry_ts, self.config.notional_sol
+            )
+            if row.get("ok"):
+                if self.pending.get(pending.mint) is pending:
+                    self._open(
+                        pending,
+                        entry_ts,
+                        entry_px,
+                        entry_quote=row,
+                    )
+                    opened = True
+                break
+            if self.pending.get(pending.mint) is not pending:
+                break
+            if int(time.time() * 1000) >= pending.expires_ts:
+                break
+            await asyncio.sleep(0.4)
         self.quote_inflight.discard(pending.mint)
-        if row.get("ok"):
-            if self.pending.get(pending.mint) is pending:
-                self._open(
-                    pending,
-                    entry_ts,
-                    entry_px,
-                    entry_quote=row,
-                )
-            return
-        self.skips["entry_quote_unavailable"] += 1
-        LOGGER.info(
-            "entry quote unavailable for %s (%s); will retry on the next print",
-            pending.mint,
-            row.get("error"),
-        )
+        if not opened and self.pending.get(pending.mint) is pending:
+            self.skips["entry_quote_unavailable"] += 1
+            LOGGER.info(
+                "entry quote unavailable for %s; the entry window closed",
+                pending.mint,
+            )
 
     def _open(
         self,
@@ -872,6 +905,7 @@ class StreamMigrateLane:
         if self.pending.get(pending.mint) is not pending:
             return
         del self.pending[pending.mint]
+        balance_before = self.balance_sol()
         position = Position(
             mint=pending.mint,
             trigger_ts=pending.trigger_ts,
@@ -885,9 +919,15 @@ class StreamMigrateLane:
             last_px=entry_px,
             last_ts=entry_ts,
             quote_mint=pending.quote_mint,
+            entry_out_amount=(
+                int(entry_quote["out_amount"])
+                if entry_quote and entry_quote.get("out_amount")
+                else None
+            ),
         )
         self.positions[position.mint] = position
         self.prints[position.mint].append((entry_ts, entry_px))
+        balance_after = self.balance_sol()
         self.persist_state()
         LOGGER.info(
             "entry %s pool=%s liq=%.1f delay=%dms px=%.9g",
@@ -897,16 +937,21 @@ class StreamMigrateLane:
             position.delay_ms,
             position.entry_px,
         )
-        if self.quotes is not None and entry_quote is None:
-            self._schedule_quote(
-                self._quote_entry(position.mint, entry_ts, self.config.notional_sol)
-            )
+        if self.quotes is not None:
+            if entry_quote is None:
+                self._schedule_quote(self._observe_entry_quote(position))
+            else:
+                self._schedule_quote(
+                    self._quote_roundtrip(position, entry_quote)
+                )
         self._notify(
             format_open_message(
                 position,
                 entry_quote,
                 open_count=len(self.positions),
                 max_open=self.config.max_open,
+                balance_before=balance_before,
+                balance_after=balance_after,
             )
         )
 
@@ -921,6 +966,7 @@ class StreamMigrateLane:
         exit_ts: int,
         reason: str,
     ) -> None:
+        balance_before = self.balance_sol()
         ret, pnl = trade_return(
             position.entry_px,
             exit_px,
@@ -946,6 +992,7 @@ class StreamMigrateLane:
         self._append_trade(trade)
         self.positions.pop(position.mint, None)
         self.prints.pop(position.mint, None)
+        balance_after = self.balance_sol()
         self.persist_state()
         LOGGER.info(
             "exit %s reason=%s ret=%.1f%% pnl=%.4f SOL",
@@ -961,6 +1008,8 @@ class StreamMigrateLane:
                 trade,
                 stats=self.stats(),
                 open_count=len(self.positions),
+                balance_before=balance_before,
+                balance_after=balance_after,
             )
         )
 
@@ -1021,23 +1070,43 @@ class StreamMigrateLane:
         self._append_quote(row)
         return row
 
-    async def _quote_exit(
-        self, position: Position, trade: dict[str, Any]
+    async def _observe_entry_quote(self, position: Position) -> None:
+        """Record the buy quote when the gate is in record-only mode."""
+        row = await self._quote_entry(
+            position.mint, position.entry_ts, self.config.notional_sol
+        )
+        if row.get("ok") and row.get("out_amount"):
+            position.entry_out_amount = int(row["out_amount"])
+            self.persist_state()
+        await self._quote_roundtrip(position, row)
+
+    async def _quote_roundtrip(
+        self, position: Position, entry_row: dict[str, Any] | None
     ) -> dict[str, Any]:
+        """Sell-quote the exact tokens the buy quote returned.
+
+        This is the live-parity check that a freshly bought position can be
+        sold at all. It is recorded, never used to move the paper PnL.
+        """
         row: dict[str, Any] = {
-            "kind": "exit",
+            "kind": "roundtrip",
             "mint": position.mint,
             "entry_ts": position.entry_ts,
-            "exit_reason": trade.get("exit_reason"),
+            "notional_sol": position.notional_sol,
             "quoted_at": int(time.time() * 1000),
         }
-        size_tokens = position.notional_sol / position.entry_px
+        amount_raw = entry_row.get("out_amount") if entry_row else None
+        if not amount_raw:
+            row.update({"ok": False, "error": "entry quote has no out_amount"})
+            self.quote_errors["roundtrip"] += 1
+            self._append_quote(row)
+            return row
         started = time.monotonic()
         try:
             assert self.quotes is not None
             quote = await asyncio.wait_for(
-                self.quotes.exit_quote(
-                    position.mint, size_tokens, position.entry_px
+                self.quotes.sell_quote_raw(
+                    position.mint, int(amount_raw), action="roundtrip"
                 ),
                 timeout=self.config.quote_timeout_s + 2.0,
             )
@@ -1050,12 +1119,98 @@ class StreamMigrateLane:
                     "ms": round((time.monotonic() - started) * 1000, 1),
                 }
             )
+            self.quote_errors["roundtrip"] += 1
+        else:
+            out_sol = (
+                quote.out_amount / 1_000_000_000
+                if quote.out_amount is not None
+                else None
+            )
+            row.update(
+                {
+                    "ok": True,
+                    "ms": round((time.monotonic() - started) * 1000, 1),
+                    "amount_raw": int(amount_raw),
+                    "out_sol": out_sol,
+                    "recovery_ratio": (
+                        out_sol / position.notional_sol
+                        if out_sol is not None and position.notional_sol
+                        else None
+                    ),
+                    "price_sol": quote.price_sol,
+                    "price_impact_pct": quote.price_impact_pct,
+                    "slippage_bps": quote.slippage_bps,
+                    "latency_ms": quote.latency_ms,
+                    "router": quote.router,
+                    "request_id": quote.request_id,
+                }
+            )
+            self.quote_ok["roundtrip"] += 1
+        self._append_quote(row)
+        return row
+
+    async def _quote_exit(
+        self, position: Position, trade: dict[str, Any]
+    ) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "kind": "exit",
+            "mint": position.mint,
+            "entry_ts": position.entry_ts,
+            "exit_reason": trade.get("exit_reason"),
+            "quoted_at": int(time.time() * 1000),
+        }
+        size_tokens = position.notional_sol / position.entry_px
+        amount_raw = position.entry_out_amount
+        started = time.monotonic()
+        quote = None
+        last_exc: Exception | None = None
+        attempts = 0
+        for attempt in range(3):
+            attempts = attempt + 1
+            try:
+                assert self.quotes is not None
+                if amount_raw:
+                    quote = await asyncio.wait_for(
+                        self.quotes.sell_quote_raw(
+                            position.mint, int(amount_raw), action="exit"
+                        ),
+                        timeout=self.config.quote_timeout_s + 2.0,
+                    )
+                else:
+                    quote = await asyncio.wait_for(
+                        self.quotes.exit_quote(
+                            position.mint, size_tokens, position.entry_px
+                        ),
+                        timeout=self.config.quote_timeout_s + 2.0,
+                    )
+            except Exception as exc:  # noqa: BLE001 - retry then record
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.5)
+            else:
+                break
+        if quote is None:
+            assert last_exc is not None
+            reason = getattr(last_exc, "reason", type(last_exc).__name__)
+            row.update(
+                {
+                    "ok": False,
+                    "error": f"{reason}: {last_exc}"
+                    if str(last_exc)
+                    else reason,
+                    "ms": round((time.monotonic() - started) * 1000, 1),
+                    "attempts": attempts,
+                    "amount_raw": int(amount_raw) if amount_raw else None,
+                }
+            )
             self.quote_errors["exit"] += 1
         else:
             row.update(
                 {
                     "ok": True,
                     "ms": round((time.monotonic() - started) * 1000, 1),
+                    "attempts": attempts,
+                    "amount_raw": int(amount_raw) if amount_raw else None,
                     "price_sol": quote.price_sol,
                     "in_amount": quote.in_amount,
                     "out_amount": quote.out_amount,
@@ -1153,6 +1308,8 @@ class StreamMigrateLane:
                 f"`{self.config.freshness_ms / 1000:g} s` freshness",
                 f"📦 **Size** · `{self.config.notional_sol:g} SOL` · "
                 f"fee `{self.config.fee * 100:g}%/side`",
+                f"💳 **Cash** · `{self.balance_sol():.4f} SOL` · "
+                f"start `{self.config.starting_sol:g} SOL`",
                 f"💱 **Jupiter quotes** · `{quote_mode}`",
                 f"♻️ **Resumed** · `{len(self.positions)} open · "
                 f"{len(self.trades)} closed`",
@@ -1176,12 +1333,16 @@ class StreamMigrateLane:
                 f"**Pending** `{stats['pending']}`",
                 "",
                 f"💰 **PnL** · `{stats['pnl_sol']:+.4f} SOL`",
-                f"🎯 **Win rate** · `{_pct(stats['win_rate'])}` · "
+                f"🎯 **Win rate** · `{_rate(stats['win_rate'])}` · "
                 f"**Median** `{_pct(stats['median_return'])}`",
                 f"💱 **Quotes** · entry `{self.quote_ok['entry']}/"
-                f"{self.quote_errors['entry']}` · exit "
+                f"{self.quote_errors['entry']}` · roundtrip "
+                f"`{self.quote_ok['roundtrip']}/"
+                f"{self.quote_errors['roundtrip']}` · exit "
                 f"`{self.quote_ok['exit']}/{self.quote_errors['exit']}` "
                 "_(ok/err)_",
+                f"💳 **Cash** · `{self.balance_sol():.4f} SOL` · "
+                f"start `{self.config.starting_sol:g} SOL`",
                 _DIVIDER,
                 "♻️ Open positions were persisted and will resume",
             ]
@@ -1210,6 +1371,12 @@ class StreamMigrateLane:
                 self._expire(pending)
 
     # -- stats ------------------------------------------------------------
+    def balance_sol(self) -> float:
+        """Cash balance: starting SOL, plus realised PnL, minus open notional."""
+        realised = sum(float(t["pnl_sol"]) for t in self.trades)
+        deployed = sum(p.notional_sol for p in self.positions.values())
+        return self.config.starting_sol + realised - deployed
+
     def stats(self) -> dict[str, Any]:
         pnls = [float(t["pnl_sol"]) for t in self.trades]
         rets = [float(t["return_pct"]) for t in self.trades]
@@ -1248,6 +1415,8 @@ class StreamMigrateLane:
                 self.recorder.cabalspy_calls if self.recorder else 0
             ),
             "paused": self.paused,
+            "starting_sol": self.config.starting_sol,
+            "balance_sol": self.balance_sol(),
             "quotes_ok": dict(self.quote_ok),
             "quotes_failed": dict(self.quote_errors),
             "started_at": self._started_at,
@@ -1398,6 +1567,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--entry-window-ms", type=int, default=5_000)
     parser.add_argument("--min-notional-sol", type=float, default=0.01)
     parser.add_argument("--notional-sol", type=float, default=0.1)
+    parser.add_argument(
+        "--starting-sol",
+        type=float,
+        default=10.0,
+        help="paper cash ledger opening balance",
+    )
     parser.add_argument("--fee", type=float, default=0.0125)
     parser.add_argument("--max-open", type=int, default=10)
     parser.add_argument("--max-seconds", type=float, default=0.0)
@@ -1448,6 +1623,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("only --mode paper is allowed")
     if not 0.0 <= args.cabalspy_sample <= 1.0:
         raise SystemExit("--cabalspy-sample must be between 0 and 1")
+    if args.starting_sol <= 0:
+        raise SystemExit("--starting-sol must be positive")
     if not 0 <= args.quote_slippage_bps <= args.quote_max_slippage_bps <= 10_000:
         raise SystemExit(
             "--quote-slippage-bps must be between 0 and "
@@ -1470,6 +1647,7 @@ def main(argv: list[str] | None = None) -> int:
         entry_window_ms=args.entry_window_ms,
         min_notional_sol=args.min_notional_sol,
         notional_sol=args.notional_sol,
+        starting_sol=args.starting_sol,
         fee=args.fee,
         max_open=args.max_open,
         max_seconds=args.max_seconds,

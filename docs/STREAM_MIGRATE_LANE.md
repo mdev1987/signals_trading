@@ -254,7 +254,18 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
 * Quote checks (default on): `--entry-quote-required` skips an entry when the
   Jupiter buy route cannot be built; `--no-entry-quote-required` only records
   the route. `--quote-slippage-bps 50 --quote-max-slippage-bps 1000` mirror the
-  live ladder. `summary.json` reports per-side `quotes_ok` / `quotes_failed`.
+  live ladder. A buy quote is retried every 400 ms while the entry window is
+  open, so a mint Jupiter has not indexed yet is not dropped on the first
+  `quote_not_ready`. Every entry is also **round-tripped**: the exact raw token
+  amount returned by the buy quote is sell-quoted immediately, which is the
+  live-parity check that a freshly bought position can be exited. Exits
+  sell-quote the same raw amount, falling back to a sized quote only when the
+  entry route never resolved. `summary.json` reports per-side `quotes_ok` /
+  `quotes_failed` for `entry`, `roundtrip` and `exit`.
+* The paper account is a cash ledger: `starting_sol` (default 10 SOL) plus
+  realised PnL minus the notional of open positions. Open/close cards show the
+  balance before and after the fill, and the startup/stop cards show the
+  current cash and starting balance.
 * Telegram notifications (default on) fire on start, pause/resume, open, close
   and stop. They use `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` and are
   best-effort: an outage never stops the lane. `--no-notify` disables them.
@@ -314,3 +325,23 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   `output/paper/stream_migrate_v2_quote_gate_20261202_quote_size_bug`
   (diagnostic, never pooled); the official v2 sample restarted empty after the
   fix.
+* **2026-12-02 12:07 UTC** — first read of the official v2 sample: **27 closed,
+  0 open**, 16 wins / 11 losses, **+0.1577 SOL**, win rate 59.3 %, median
+  +7.53 %, profit factor 4.39, no catastrophic exits. All 27 exits were
+  `horizon`; entry delay median 113 ms (max 2,742 ms) and liquidity 52.5–72.9
+  SOL. Entry quotes: 28 ok / 3 failed (all `quote_not_ready`, mints Jupiter had
+  not indexed yet); exit quotes 27/27 ok. The quote-gated sample is therefore
+  live-tradable in shape, but three changes shipped after this read: entry
+  quotes retry inside the 5 s window, every entry is sell-quoted with the exact
+  raw token amount (`roundtrip`), and the Telegram cards show a cash balance
+  before/after each fill. By the deploy 15 minutes later the sample had 32
+  closed, 0 open, **+0.1270 SOL** (56.3 % wins), still positive.
+* **Quote-price parity caveat (same read)** — the entry quote price matched the
+  feed print for most trades (median ratio 1.007, p90 1.042), but 6 of 27
+  quotes landed below 0.8× the feed print and one at 0.083×. Those are
+  fresh-migration moves or a mispriced route, so the paper PnL (feed print) and
+  the live fill (Jupiter route) can differ materially on individual trades.
+  Re-marking the same exits at the entry quote gave +1.59 SOL, but that number
+  is dominated by the 0.083× outlier and is **not** a live estimate. A
+  pre-registered price-deviation guard is the next decision before any live
+  sizing; it is not added to the frozen sample.
