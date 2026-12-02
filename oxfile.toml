@@ -134,6 +134,11 @@ version = 1
 
 [[apps]]
 name = "paper-bot"
+# Retired 2026-12-02: the channel strategy is parked and its lane is stopped.
+# The definition is kept for history; `disabled = true` stops an accidental
+# `oxmgr apply ./oxfile.toml` from starting it. The deployed bot is
+# `stream-migrate` in ./oxfile.stream.toml.
+disabled = true
 # The package lives under `src/`, so PYTHONPATH is set here instead of
 # installing the research repo as a wheel. `--no-sync` is unnecessary because
 # this runs the venv directly, so a restart never touches the network.

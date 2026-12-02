@@ -253,3 +253,11 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   `output/paper/stream_migrate_v1` with `quoteMint == WSOL` enforced. CabalSpy
   sampled out (`--cabalspy-sample 0`), RugCheck + Helius recorded on every
   migration.
+* **2026-12-02 07:53 UTC** — handed over to oxmgr. The lane is the managed app
+  `stream-migrate` (ID 37) from `oxfile.stream.toml`; the retired `paper-bot`
+  (ID 36) stays stopped and is `disabled = true` in `oxfile.toml`. Operate it
+  with `oxmgr status stream-migrate`, `oxmgr logs stream-migrate -f`,
+  `oxmgr restart stream-migrate`, and `oxmgr apply ./oxfile.stream.toml`
+  (idempotent). Logs go to `~/.local/share/oxmgr/logs/stream-migrate.log`.
+  The handover resumed 0 open positions and 4 closed trades, so the sample
+  continued without a forced close.
