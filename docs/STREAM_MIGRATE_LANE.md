@@ -235,7 +235,7 @@ RugCheck (keyless) and Helius are recorded on every migration.
 |---|---|---|
 | `stream_migrate_v1` | stream gate, no quote requirement | pre-quote prefix, 7 closed, never pooled |
 | `stream_migrate_v2_quote_gate` | + mandatory buy quote, retry in window, roundtrip audit | frozen at 33 closed, +0.1491 SOL |
-| `stream_migrate_v3_quote_guard` | v2 + impact ceiling and price-gap guard | **official sample from 2026-12-02 12:27 UTC** |
+| `stream_migrate_v3_quote_guard` | v2 + impact ceiling and price-gap guard | checkpoint at 50 closed, −0.0731 SOL, stopped 15:30 UTC |
 
 **v3 pre-registration (2026-12-02, before the first trade).** The signal,
 liquidity gate, entry window, size, fee, 60 s horizon, freshness rule and PnL
@@ -255,6 +255,21 @@ source are unchanged. Only quote acceptance is stricter:
    round-trip would add latency and change the timing).
 
 v2 remains the pre-guard reference. Its 33 trades are never pooled with v3.
+
+**v3 checkpoint (2026-12-02 15:30 UTC, 50 trades).** Stopped at the
+pre-registered size: **−0.0731 SOL**, 56.0 % wins, median +5.06 %, PF 0.86.
+The loss is entirely five trades at or below −40 % (sum −0.3510 SOL); the other
+45 trades are **+0.2778 SOL**. Quote-to-quote, the core cohort (quote/feed
+≥ 0.8, n=43) is **−0.2019 SOL**, while the seven low-ratio entries contribute
+**+0.7040 SOL** — a quote-delay dip, not a repeatable edge. Do not deploy live
+on this evidence.
+
+**Next: exit-tail study (report-only, not started).** The entry guard did not
+address the left tail, so the next question is whether an intra-horizon exit
+rule (for example, a PIT stop on the first print beyond a drawdown threshold)
+improves the distribution without cutting the right tail. It must be evaluated
+on the 10-day archive and pre-registered as **v4** before any deployment; no
+threshold is fixed here. v3 stays frozen at 50 and is never pooled with v2.
 
 ## 11. Running it
 
@@ -397,6 +412,14 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   recovered **0.9885×** of the 0.1 SOL notional. The 60 s exit used the same raw
   amount, quoted in 127 ms, and closed **+3.7 % / +0.0012 SOL**. v3 summary
   config shows `max_entry_price_impact_pct = 25`, `max_entry_price_gap = 3`.
+* **2026-12-02 15:30 UTC** — v3 stopped at its pre-registered 50-trade
+  checkpoint: **50 closed, 0 open, −0.0731 SOL**, 56.0 % wins, median +5.06 %,
+  PF 0.86. Five trades at or below −40 % sum to **−0.3510 SOL**; the other 45
+  are **+0.2778 SOL**. Quote-to-quote, core (quote/feed ≥ 0.8) is −0.2019 SOL
+  and the seven low-ratio entries are +0.7040 SOL (quote-delay dips). The
+  `NOTE.md` in the run directory records the verdict. **No live deployment on
+  this evidence.** The next step is the exit-tail study above, pre-registered
+  as v4 before it runs.
 * **2026-12-02 12:44 UTC** — the guard made its first rejection
   (`D7U1rvTb…`, `entry_quote_impact`) and dropped the candidate after one
   quote, so the retry loop no longer burns eight requests on a void route.

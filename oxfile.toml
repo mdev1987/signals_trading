@@ -20,11 +20,12 @@ version = 1
 # and TELEGRAM_CHAT_ID from the project .env. They are best-effort and never
 # stop the lane. `kill -USR1 <pid>` pauses/resumes new entries.
 #
-# The run directory is the official sample. It resumes from state.json after a
+# The run directory is a fixed sample. It resumes from state.json after a
 # restart and de-duplicates trades by (mint, entry_ts). Never point two
-# processes at the same run directory. The quote-guarded sample is v3; v2 (32
-# trades, pre-guard) and the 7-trade v1 prefix are diagnostic and never pooled
-# with it.
+# processes at the same run directory. v3 (`stream_migrate_v3_quote_guard`)
+# stopped at its 50-trade checkpoint on 2026-12-02; v2 (33 trades) and v1
+# (7 trades) are diagnostic and never pooled with it. No active sample until
+# the v4 exit-tail variant is pre-registered.
 #
 # The retired Telegram lane is `paper-bot` in ./oxfile.paper-bot.retired.toml
 # and stays stopped.
