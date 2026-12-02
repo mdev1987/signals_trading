@@ -236,7 +236,7 @@ RugCheck (keyless) and Helius are recorded on every migration.
 | `stream_migrate_v1` | stream gate, no quote requirement | pre-quote prefix, 7 closed, never pooled |
 | `stream_migrate_v2_quote_gate` | + mandatory buy quote, retry in window, roundtrip audit | frozen at 33 closed, +0.1491 SOL |
 | `stream_migrate_v3_quote_guard` | v2 + impact ceiling and price-gap guard | checkpoint at 50 closed, −0.0731 SOL, stopped 15:30 UTC |
-| `stream_migrate_v4_hold30` | v3 + 30 s hold instead of 60 s | pre-registered 2026-12-02, paper |
+| `stream_migrate_v4_hold30` | v3 + 30 s hold instead of 60 s | running since 2026-12-02 19:00 UTC, 300-trade checkpoint |
 
 **v3 pre-registration (2026-12-02, before the first trade).** The signal,
 liquidity gate, entry window, size, fee, 60 s horizon, freshness rule and PnL
@@ -468,3 +468,8 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   the buy quote priced the token 1.085× the feed print, so the same exit at the
   quote entry is about **−1.3 %** before fees. No threshold change; v3 keeps
   collecting the quote/feed ratio and roundtrip recovery.
+* **2026-12-02 19:00 UTC** — **v4 started in paper** in
+  `output/paper/stream_migrate_v4_hold30` (oxmgr app ID 41). Pre-registration
+  committed as `6526de0` before the first entry. `state.json` shows
+  `horizon_ms = 30000`, `freshness_ms = 60000`, the v3 entry guards, 10 SOL
+  ledger, 0 closed, 0 open. The checkpoint is 300 closed trades or 72 h.

@@ -12,13 +12,13 @@ The **stream migrate lane** (`src/stream_migrate_lane.py`, rule
 WSOL-quoted pump.fun migrations with `quoteInPool >= 30 SOL`, 60 s hold, and
 records RugCheck/Helius on every migration; CabalSpy is sampled out pending a
 credit budget. Every buy and sell is quoted through Jupiter, Telegram reports
-start/pause/open/close/stop, and the last sample was
-`output/paper/stream_migrate_v3_quote_guard` (stopped at its 50-trade
-checkpoint, −0.0731 SOL, with a `NOTE.md`). The v2 sample (33 trades,
-+0.1491 SOL) is frozen pre-guard reference; the pre-quote v1 run (7 closed
-trades at −0.0814 SOL) is never pooled. No sample is active until a v4 is
-pre-registered. The old channel lane is stopped (`oxmgr app 36`, status
-`stopped`), and no strategy is authorised for `--mode live`.
+start/pause/open/close/stop, and the active sample is
+`output/paper/stream_migrate_v4_hold30` — the pre-registered 30 s-hold variant,
+started 2026-12-02 19:00 UTC with a **300-trade checkpoint**. The v3 sample
+(50 trades, −0.0731 SOL, `NOTE.md`) and the v2 sample (33 trades, +0.1491 SOL)
+are frozen; the pre-quote v1 run (7 closed trades at −0.0814 SOL) is never
+pooled. The old channel lane is stopped (`oxmgr app 36`, status `stopped`), and
+no strategy is authorised for `--mode live`.
 
 ## Retired on evidence
 
