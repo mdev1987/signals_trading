@@ -293,9 +293,9 @@ The checkpoint and decision rule are fixed now:
 
 - **sample**: `output/paper/stream_migrate_v4_hold30`, 10 SOL paper ledger,
   default sizing. Same rule id, distinct run directory.
-- **checkpoint**: **300 closed trades**, or 72 h after the first entry if fewer
-  arrive first. At the v3 rate (16.3 trades/h) 300 is about 19 h. There is no
-  other stopping point.
+- **checkpoint**: **300 closed trades**, or 72 h after start if fewer arrive
+  first. At the v3 rate (16.3 trades/h) 300 is about 19 h. There is no other
+  stopping point.
 - **primary endpoint**: `tail40` — the share of closed trades with a net return
   at or below −40 %. Reference points: 16.9 % (archive lane), 15.8 % (archive
   first-buy), 12.4 % (v3's 50 trades).
@@ -472,4 +472,5 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   `output/paper/stream_migrate_v4_hold30` (oxmgr app ID 41). Pre-registration
   committed as `6526de0` before the first entry. `state.json` shows
   `horizon_ms = 30000`, `freshness_ms = 60000`, the v3 entry guards, 10 SOL
-  ledger, 0 closed, 0 open. The checkpoint is 300 closed trades or 72 h.
+  ledger, 0 closed, 0 open. The checkpoint is 300 closed trades or 72 h from
+  start (current deadline 2026-12-05 19:00 UTC).
