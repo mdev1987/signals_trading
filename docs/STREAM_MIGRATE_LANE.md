@@ -388,3 +388,9 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   (`--max-entry-price-gap 3`) pre-registered above. Same signal, gate, size,
   fee, horizon and PnL source; only quote acceptance changed. The v2 directory
   is kept in place with a `NOTE.md` and is never pooled with v3.
+* **2026-12-02 12:30 UTC** — first v3 trade (`7j1cwBLU…`). Entry quote passed
+  the guard at **−2.22 %** impact and 1.014× the feed print; the roundtrip
+  sell-quoted the exact **238,237,290,268 raw tokens** from the buy quote and
+  recovered **0.9885×** of the 0.1 SOL notional. The 60 s exit used the same raw
+  amount, quoted in 127 ms, and closed **+3.7 % / +0.0012 SOL**. v3 summary
+  config shows `max_entry_price_impact_pct = 25`, `max_entry_price_gap = 3`.
