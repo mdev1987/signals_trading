@@ -1012,6 +1012,7 @@ class StreamMigrateLane:
         self.paused = not self.paused
         state = "paused" if self.paused else "resumed"
         LOGGER.info("%s (%s)", state, reason)
+        self.write_summary(force=True)
         self._notify(
             f"⏸️ **PAPER LANE {state.upper()}**\n\n"
             f"Rule: `scanner_pumpfun_amm_migrate_liquidity_v1`\n"

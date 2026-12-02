@@ -80,8 +80,9 @@ never move the PnL, which remains the feed mark. Every attempt is appended to
 
 Because the buy-quote requirement can drop tokens live could not buy, this is a
 **new sample**: `output/paper/stream_migrate_v2_quote_gate`. The earlier
-`stream_migrate_v1` run (7 closed trades, −0.0814 SOL, pre-quote) is the
-pre-quote prefix and is never pooled with it.
+`stream_migrate_v1` run (7 closed trades, −0.0814 SOL, plus one position open at
+the handover that was persisted and never resumed) is the pre-quote prefix and
+is never pooled with it.
 
 ## 6. Exit
 
@@ -295,9 +296,11 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   buy quote and exits are sell-quoted, both recorded in `quotes.jsonl`; Telegram
   notifications cover start/pause/open/close/stop. The deployed sample moved to
   `output/paper/stream_migrate_v2_quote_gate` because the quote gate can drop
-  entries. The `stream_migrate_v1` run (7 closed trades, −0.0814 SOL, pre-quote)
-  is kept as the pre-quote prefix (diagnostic, never pooled). A 120 s local
-  smoke run connected cleanly and saw 6 migrations (5 below the gate, 1
-  non-WSOL); no candidate entry, so no quote rows were written. A direct
-  Jupiter check on two traded mints resolved both the buy and the sell route
-  at 50 bps.
+  entries. The `stream_migrate_v1` run (7 closed trades, −0.0814 SOL, plus one
+  position open at the handover that was persisted and never resumed) is kept as
+  the pre-quote prefix (diagnostic, never pooled). A 120 s local smoke run
+  connected cleanly and saw 6 migrations (5 below the gate, 1 non-WSOL); no
+  candidate entry, so no quote rows were written. A direct Jupiter check on two
+  traded mints resolved both the buy and the sell route at 50 bps. SIGUSR1 was
+  exercised on the deployed process: `paused`/`resumed` were logged and the
+  notification was queued.
