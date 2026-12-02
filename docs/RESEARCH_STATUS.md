@@ -1,15 +1,18 @@
 # Research status — 2026-12-02
 
-Status: **one new pre-registration open (stream migrate lane); no lane
-running.** The channel strategy remains parked. This page is the entry point
-for anyone reopening the project; it records what was tested, what failed, and
-what would have to be true to start again.
+Status: **stream migrate lane running in paper (deployed 2026-12-02); the
+channel strategy remains parked.** This page is the entry point for anyone
+reopening the project; it records what was tested, what failed, and what would
+have to be true to start again.
 
 ## What is deployed
 
-Nothing. The live/paper lane is stopped (`oxmgr app 36`, status `stopped`), no
-`paper_bot` or `debot_snapshot` process remains, and no strategy is authorised
-for `--mode live`.
+The **stream migrate lane** (`src/stream_migrate_lane.py`, rule
+`scanner_pumpfun_amm_migrate_liquidity_v1`) runs in paper on the VPS. It trades
+WSOL-quoted pump.fun migrations with `quoteInPool >= 30 SOL`, 60 s hold, and
+records RugCheck/Helius on every migration; CabalSpy is sampled out pending a
+credit budget. The old channel lane is stopped (`oxmgr app 36`, status
+`stopped`), and no strategy is authorised for `--mode live`.
 
 ## Retired on evidence
 
@@ -47,7 +50,8 @@ This is a 60 s post-migration pop, right-skewed (median +5 %, mean +12 %), not
 a hold. The external filters (RugCheck/Helius/CabalSpy) take 2–4 s and cannot
 gate the 60 s entry; a 4 s delay cuts the day-19 PnL from +6.17 to +0.58 SOL.
 They can gate a 300 s hold (PF 1.48 at 4 s delay) or be recorded alongside the
-fast lane. **No lane is running yet; the design fork is open.**
+fast lane. **The fast 60 s lane is deployed in paper; the design fork is
+closed.**
 
 ## Tested and negative — do not re-run as if new
 

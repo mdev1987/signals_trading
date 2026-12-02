@@ -1,6 +1,6 @@
 # Stream Migrate Lane — pre-registration
 
-Status: **confirmed on 5/5 days, not deployed.** Paper only.
+Status: **confirmed on 5/5 days; deployed in paper on 2026-12-02.** Paper only.
 
 The Telegram channel is retired. This lane takes its signal from the PumpAPI
 websocket instead: a token that **migrates** out of the pump.fun bonding curve
@@ -32,8 +32,12 @@ observable in the archive with no look-ahead.
 `action == "migrate"`, `quoteMint == WSOL`, `pool in {meteora-damm-v2,
 pump-amm}`.
 
-Observed rate: ~80 migrations/hour (~1.3/min), all WSOL-quoted. `create`
-events are **not** traded: ~34/min and 84.5 % have no print at 5 minutes.
+Observed rate: ~80 WSOL migrations/hour (~1.3/min). The archive also contains
+non-WSOL migrations — 55 of 2,105 on 2026-11-21 — quoted in another token.
+Their `quoteInPool` is denominated in that token, not SOL (values up to 221M),
+so a lane that skipped the quote check would read a 380k "SOL" pool as a
+30+ SOL candidate. The lane must reject them. `create` events are **not**
+traded: ~34/min and 84.5 % have no print at 5 minutes.
 
 ## 4. Gate (pre-registered)
 
@@ -192,6 +196,10 @@ Recommendation: **design 1 first** — it is the only design that both trades a
 confirmed edge and collects the data needed to justify the filters. Design 2
 is a separate pre-registration once the recorder shows a stable split.
 
+**Decision and deployment:** design 1 was chosen and is running in paper on the
+VPS (2026-12-02). CabalSpy is sampled out until a key/credit budget is set;
+RugCheck (keyless) and Helius are recorded on every migration.
+
 ## 10. Lane
 
 * Rule id: `scanner_pumpfun_amm_migrate_liquidity_v1`.
@@ -233,3 +241,15 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   +16.2 % (+0.0133 SOL), recording 6 RugCheck/Helius rows with CabalSpy
   sampled out.
 * The lane never signs or broadcasts.
+
+## 12. Deployment log
+
+* **2026-12-02 07:13 UTC** — first paper run on the VPS. It traded 8 times
+  before the WSOL-quote check was wired in; one of those (`Gwbg57Tz…`) was a
+  non-WSOL pool (quote `pump-amm` with a 380k `quoteInPool`). The prefix is
+  archived as `output/paper/stream_migrate_v1_20261202_prefix_bug` and is
+  **diagnostic only, never pooled** with the official sample.
+* **2026-12-02 07:40 UTC** — official sample restarted clean in
+  `output/paper/stream_migrate_v1` with `quoteMint == WSOL` enforced. CabalSpy
+  sampled out (`--cabalspy-sample 0`), RugCheck + Helius recorded on every
+  migration.
