@@ -397,3 +397,13 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   recovered **0.9885×** of the 0.1 SOL notional. The 60 s exit used the same raw
   amount, quoted in 127 ms, and closed **+3.7 % / +0.0012 SOL**. v3 summary
   config shows `max_entry_price_impact_pct = 25`, `max_entry_price_gap = 3`.
+* **2026-12-02 12:44 UTC** — the guard made its first rejection
+  (`D7U1rvTb…`, `entry_quote_impact`) and dropped the candidate after one
+  quote, so the retry loop no longer burns eight requests on a void route.
+  `entry_out_amount` is now persisted on closed trades: `9cR9ZDLU…` recorded
+  **219,319,259,275** raw tokens, and both its `roundtrip` and `exit` rows
+  quoted that exact amount. That trade also shows the parity cost v3 exists to
+  measure: it passed at **−18.2 %** impact, the feed mark was **+7.1 %**, but
+  the buy quote priced the token 1.085× the feed print, so the same exit at the
+  quote entry is about **−1.3 %** before fees. No threshold change; v3 keeps
+  collecting the quote/feed ratio and roundtrip recovery.
