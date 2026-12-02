@@ -12,10 +12,12 @@ The **stream migrate lane** (`src/stream_migrate_lane.py`, rule
 WSOL-quoted pump.fun migrations with `quoteInPool >= 30 SOL`, 60 s hold, and
 records RugCheck/Helius on every migration; CabalSpy is sampled out pending a
 credit budget. Every buy and sell is quoted through Jupiter, Telegram reports
-start/pause/open/close/stop, and the current sample is
-`output/paper/stream_migrate_v2_quote_gate` (the pre-quote v1 run, 7 closed
-trades at −0.0814 SOL plus one position still open at the handover, is never
-pooled). The old channel lane is stopped (`oxmgr app 36`, status
+start/pause/open/close/stop, and the last sample was
+`output/paper/stream_migrate_v3_quote_guard` (stopped at its 50-trade
+checkpoint, −0.0731 SOL, with a `NOTE.md`). The v2 sample (33 trades,
++0.1491 SOL) is frozen pre-guard reference; the pre-quote v1 run (7 closed
+trades at −0.0814 SOL) is never pooled. No sample is active until a v4 is
+pre-registered. The old channel lane is stopped (`oxmgr app 36`, status
 `stopped`), and no strategy is authorised for `--mode live`.
 
 ## Retired on evidence
@@ -57,6 +59,18 @@ They can gate a 300 s hold (PF 1.48 at 4 s delay) or be recorded alongside the
 fast lane. **The fast 60 s lane is deployed in paper; the design fork is
 closed.**
 
+**Exit-tail study (2026-12-02, `MIGRATE_EXIT_STUDY.md`, report-only).** Absolute
+stops do not work on this lane: every level from 10 % to 50 % reduced PnL, and
+the first print beyond the level gaps through it (a 20 % stop fills at a median
+`−34.8 %`, a 30 % stop at `−61.7 %`). A **30 s hold** is the only exit variant
+that helped: PnL statistically unchanged, PF 1.23 → 1.38 (lane entry) or
+1.53 → 1.80 (first-buy entry), both tail rates down ~35–38 % on **5/5 days**
+under both entry rules, and `tail40` down 9.4 → 5.3 % on **5/5 out-of-window
+days** (a weaker regime: `+7.78 SOL` baseline on 4,167 trades). It is
+**in-sample** (chosen from a 15/30/45 grid) and is not deployed; a forward test
+would be `v4 = same lane, 30 s hold`, in its own sample, never pooled with
+v2/v3.
+
 ## Tested and negative — do not re-run as if new
 
 1. **Exit overlays** (`EXIT_POLICY_STUDY.md`, cliff addendum in
@@ -85,6 +99,12 @@ closed.**
    baseline and trend reach 200 trades; both are negative at every horizon and
    the best adequately sampled gross is +0.130 %, far below the round trip.
    **Kill.**
+6. **Absolute stops on the migrate lane** (`MIGRATE_EXIT_STUDY.md`). On 4,332
+   replay trades over five days, every stop from 10 % to 50 % reduced PnL
+   (baseline `+18.96 SOL`, best stop `+16.08`); 10–30 % also broke the 5/5
+   day consistency. The first print beyond the level gaps through it: a 20 %
+   stop fills at a median `−34.8 %`, a 30 % stop at `−61.7 %`. The left tail is
+   an execution-liquidity property, not a threshold problem. **Rejected.**
 
 ## What the negative results say
 

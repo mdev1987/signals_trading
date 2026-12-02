@@ -264,12 +264,16 @@ The loss is entirely five trades at or below −40 % (sum −0.3510 SOL); the ot
 **+0.7040 SOL** — a quote-delay dip, not a repeatable edge. Do not deploy live
 on this evidence.
 
-**Next: exit-tail study (report-only, not started).** The entry guard did not
-address the left tail, so the next question is whether an intra-horizon exit
-rule (for example, a PIT stop on the first print beyond a drawdown threshold)
-improves the distribution without cutting the right tail. It must be evaluated
-on the 10-day archive and pre-registered as **v4** before any deployment; no
-threshold is fixed here. v3 stays frozen at 50 and is never pooled with v2.
+**Exit-tail study (done 2026-12-02, report-only).** The entry guard did not
+address the left tail, so the follow-up tested intra-horizon exits on the
+five-day archive — see [`MIGRATE_EXIT_STUDY.md`](MIGRATE_EXIT_STUDY.md). Result:
+**no absolute stop helps** (every level reduced PnL; a 20 % stop fills at a
+median −34.8 %, a 30 % stop at −61.7 %), so **v4 must not be a stop**. A **30 s
+hold** is the only variant that helped: PnL statistically unchanged, both tail
+rates down ~35–38 % on 5/5 days under both entry rules, and `tail40` down on
+5/5 out-of-window days. It is in-sample; a
+forward test would be `v4 = same lane, 30 s hold`, pre-registered separately and
+never pooled with v2 or v3. No threshold is fixed here.
 
 ## 11. Running it
 
@@ -418,8 +422,9 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   are **+0.2778 SOL**. Quote-to-quote, core (quote/feed ≥ 0.8) is −0.2019 SOL
   and the seven low-ratio entries are +0.7040 SOL (quote-delay dips). The
   `NOTE.md` in the run directory records the verdict. **No live deployment on
-  this evidence.** The next step is the exit-tail study above, pre-registered
-  as v4 before it runs.
+  this evidence.** The exit-tail study is now done (`MIGRATE_EXIT_STUDY.md`):
+  no stop is worth a v4; a 30 s hold is the only surviving candidate and would
+  need its own pre-registration.
 * **2026-12-02 12:44 UTC** — the guard made its first rejection
   (`D7U1rvTb…`, `entry_quote_impact`) and dropped the candidate after one
   quote, so the retry loop no longer burns eight requests on a void route.
