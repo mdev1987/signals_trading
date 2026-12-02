@@ -200,3 +200,27 @@ is a separate pre-registration once the recorder shows a stable split.
   quote-guard, V2, Stage A or `pumpfun_jupiter_compound_v1`.
 * Live would require `--mode live` **and** `LIVE_TRADING_ENABLED=1`, and the
   operator runs `--execute`; the assistant never signs or broadcasts.
+
+## 11. Running it
+
+The CLI refuses any mode other than `paper`.
+
+```bash
+env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
+  --run-dir output/paper/stream_migrate_v1 \
+  --min-liquidity-sol 30 --horizon-s 60 --notional-sol 0.1 --fee 0.0125
+```
+
+* `--record-filters` (default on) snapshots RugCheck/Helius/CabalSpy for every
+  migration **before** the gate. CabalSpy bills per request (the free test key
+  is 1000 requests), so raise `--record-min-liquidity-sol` (for example 30) or
+  pass `--no-record-filters` to control cost. Recording only liq ≥ 30 selects
+  the sample; record all migrations if the budget allows.
+* Output in the run directory: `trades.jsonl`, `filters.jsonl`, `state.json`,
+  `summary.json`.
+* A restart resumes open positions from `state.json` and de-duplicates trades
+  by `(mint, entry_ts)`.
+* `--max-seconds 120` is a bounded smoke test. A 90 s smoke run on 2026-12-02
+  connected, survived a keepalive reconnect and shut down cleanly; that window
+  happened to contain zero migrations, so it produced no trades.
+* The lane never signs or broadcasts.

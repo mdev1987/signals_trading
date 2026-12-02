@@ -1,0 +1,905 @@
+"""Paper-only stream migrate lane with a PIT filter recorder.
+
+Signal
+    A PumpAPI ``migrate`` event (pump.fun bonding curve -> AMM pool) whose
+    ``quoteInPool`` is at least ``--min-liquidity-sol``.
+
+Entry
+    The first ``buy`` print for that mint inside ``--entry-window-ms`` with a
+    canonical notional of at least ``--min-notional-sol``. Entry price is that
+    print's ``priceSol``. This mirrors ``docs/STREAM_MIGRATE_LANE.md``.
+
+Exit
+    ``--horizon-s`` after entry, at the last print at or before the deadline.
+    If the last print is older than ``--freshness-ms`` the remainder is a
+    -100 % write-off, exactly like the exit study.
+
+Costs
+    ``--fee`` per side (default 1.25 %) and ``--notional-sol`` (default 0.1).
+    ``pnl = notional * ((1 + ret) * (1 - fee) / (1 + fee) - 1)``, the same
+    formula as ``exit_policy_study.net``.
+
+The lane never signs or broadcasts and refuses any mode other than ``paper``.
+RugCheck, Helius and CabalSpy snapshots are recorded for migrations before the
+liquidity gate; they are research data, never entry gates. The APIs are too
+slow (2-4 s) to gate a 60 s entry, which is why the lane trades the stream gate
+alone and records the rest.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import signal
+import sys
+import time
+from collections import defaultdict, deque
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+import httpx
+import websockets
+
+try:  # the repo already depends on orjson; keep a stdlib fallback for tests
+    import orjson
+
+    def _loads(payload: bytes | str) -> Any:
+        return orjson.loads(payload)
+
+    def _dumps(value: Any) -> str:
+        return orjson.dumps(value).decode("utf-8")
+
+except ImportError:  # pragma: no cover - exercised only without orjson
+
+    def _loads(payload: bytes | str) -> Any:
+        return json.loads(payload)
+
+    def _dumps(value: Any) -> str:
+        return json.dumps(value, separators=(",", ":"), default=str)
+
+WSOL_MINT = "So11111111111111111111111111111111111111112"
+DEFAULT_URL = "wss://stream.pumpapi.io/"
+DEFAULT_POOLS = frozenset({"meteora-damm-v2", "pump-amm"})
+RETURN_CAP = 9.99
+MAX_PRINT_HISTORY = 240
+
+LOGGER = logging.getLogger("stream_migrate")
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers (unit-tested)
+# ---------------------------------------------------------------------------
+def to_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if result != result or result in (float("inf"), float("-inf")):
+        return None
+    return result
+
+
+def canonical_notional_sol(event: dict[str, Any]) -> float | None:
+    """SOL notional of one trade, using the project's canonical rule.
+
+    ``quoteAmount`` is in the event's quote mint. SOL-quoted events scale 1:1;
+    a non-SOL quote is converted with ``quotePriceSol``. Falling back to
+    ``tokenAmount * priceSol`` matches ``paper_bot.models``.
+    """
+    quote_amount = to_float(event.get("quoteAmount"))
+    quote_mint = event.get("quoteMint")
+    quote_price = to_float(event.get("quotePriceSol"))
+    if quote_amount is not None and quote_amount > 0:
+        if quote_mint == WSOL_MINT:
+            return quote_amount
+        if quote_price is not None and quote_price > 0:
+            return quote_amount * quote_price
+    token_amount = to_float(event.get("tokenAmount"))
+    price_sol = to_float(event.get("priceSol"))
+    if token_amount and price_sol:
+        return token_amount * price_sol
+    return None
+
+
+def trade_return(
+    entry_px: float,
+    exit_px: float | None,
+    *,
+    fee: float,
+    notional_sol: float,
+) -> tuple[float, float]:
+    """Return ``(return_fraction, pnl_sol)`` for one closed trade.
+
+    ``exit_px is None`` is a write-off: the trade returns -1 and loses the
+    whole notional. The return is capped at +999 %, like the exit study.
+    """
+    if entry_px <= 0:
+        raise ValueError("entry_px must be positive")
+    if exit_px is None or exit_px <= 0:
+        return -1.0, -notional_sol
+    ret = min(exit_px / entry_px - 1.0, RETURN_CAP)
+    pnl = notional_sol * ((1.0 + ret) * (1.0 - fee) / (1.0 + fee) - 1.0)
+    return ret, pnl
+
+
+def is_liquidity_candidate(
+    liquidity_sol: float | None,
+    pool: str | None,
+    *,
+    min_liquidity_sol: float,
+    allowed_pools: Iterable[str] = DEFAULT_POOLS,
+) -> bool:
+    return (
+        liquidity_sol is not None
+        and liquidity_sol >= min_liquidity_sol
+        and (pool or "") in allowed_pools
+    )
+
+
+def pick_exit_price(
+    prints: Iterable[tuple[int, float]],
+    deadline_ms: int,
+    *,
+    freshness_ms: int,
+) -> float | None:
+    """Last print at/before the deadline, or ``None`` if it is too stale."""
+    best: tuple[int, float] | None = None
+    for ts, px in prints:
+        if ts <= deadline_ms and (best is None or ts >= best[0]):
+            best = (ts, px)
+    if best is None or deadline_ms - best[0] > freshness_ms:
+        return None
+    return best[1]
+
+
+# ---------------------------------------------------------------------------
+# State
+# ---------------------------------------------------------------------------
+@dataclass(slots=True)
+class LaneConfig:
+    run_dir: Path
+    url: str = DEFAULT_URL
+    min_liquidity_sol: float = 30.0
+    horizon_ms: int = 60_000
+    freshness_ms: int = 60_000
+    entry_window_ms: int = 5_000
+    min_notional_sol: float = 0.01
+    notional_sol: float = 0.1
+    fee: float = 0.0125
+    max_open: int = 10
+    max_seconds: float = 0.0
+    record_filters: bool = True
+    record_min_liquidity_sol: float = 0.0
+    filter_concurrency: int = 4
+    filter_timeout_s: float = 12.0
+    allowed_pools: frozenset[str] = DEFAULT_POOLS
+    tick_ms: int = 250
+
+
+@dataclass(slots=True)
+class PendingEntry:
+    mint: str
+    trigger_ts: int
+    expires_ts: int
+    liquidity_sol: float
+    pool: str
+    mcap_sol: float | None
+
+
+@dataclass(slots=True)
+class Position:
+    mint: str
+    trigger_ts: int
+    entry_ts: int
+    entry_px: float
+    notional_sol: float
+    liquidity_sol: float
+    pool: str
+    mcap_sol: float | None
+    delay_ms: int
+    last_px: float
+    last_ts: int
+
+
+# ---------------------------------------------------------------------------
+# Filter recorder
+# ---------------------------------------------------------------------------
+class FilterRecorder:
+    """PIT snapshot of RugCheck, Helius and CabalSpy for one migration.
+
+    Runs off the critical path, never gates an entry, and records an error
+    string per source instead of failing the lane.
+    """
+
+    def __init__(self, config: LaneConfig, env: dict[str, str]) -> None:
+        self.config = config
+        self.env = env
+        self.semaphore = asyncio.Semaphore(max(1, config.filter_concurrency))
+        self.path = config.run_dir / "filters.jsonl"
+        self.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(config.filter_timeout_s)
+        )
+        self.tasks: set[asyncio.Task[None]] = set()
+
+    def schedule(
+        self, mint: str, trigger_ts: int, liquidity_sol: float, pool: str
+    ) -> None:
+        if len(self.tasks) >= 256:
+            LOGGER.warning("filter recorder backlog full; dropping %s", mint)
+            return
+        task = asyncio.create_task(
+            self._run(mint, trigger_ts, liquidity_sol, pool)
+        )
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _run(
+        self, mint: str, trigger_ts: int, liquidity_sol: float, pool: str
+    ) -> None:
+        async with self.semaphore:
+            started = time.monotonic()
+            rug, hel, cab = await asyncio.gather(
+                self._rugcheck(mint),
+                self._helius(mint),
+                self._cabalspy(mint),
+                return_exceptions=True,
+            )
+            row = {
+                "mint": mint,
+                "trigger_ts": trigger_ts,
+                "liquidity_sol": liquidity_sol,
+                "pool": pool,
+                "recorded_at": int(time.time() * 1000),
+                "total_ms": round((time.monotonic() - started) * 1000, 1),
+                "rugcheck": _result(rug),
+                "helius": _result(hel),
+                "cabalspy": _result(cab),
+            }
+            self._append(row)
+
+    def _append(self, row: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(_dumps(row) + "\n")
+
+    async def _rugcheck(self, mint: str) -> dict[str, Any]:
+        key = self.env.get("RUG_CHECK_API_KEY", "")
+        started = time.monotonic()
+        response = await self.client.get(
+            f"https://api.rugcheck.xyz/v1/tokens/{mint}/report",
+            headers={"X-API-KEY": key, "Accept": "application/json"},
+        )
+        response.raise_for_status()
+        data = response.json()
+        holders = data.get("topHolders") or []
+        pcts = [to_float(h.get("pct")) for h in holders if isinstance(h, dict)]
+        pcts = [p for p in pcts if p is not None]
+        risks = data.get("risks") or []
+        return {
+            "ms": round((time.monotonic() - started) * 1000, 1),
+            "score": data.get("score"),
+            "score_normalised": data.get("score_normalised"),
+            "lp_locked_pct": data.get("lpLockedPct"),
+            "total_holders": data.get("totalHolders"),
+            "top_holder_pct": pcts[0] if pcts else None,
+            "top10_holder_pct": round(sum(pcts[:10]), 4) if pcts else None,
+            "risk_levels": [r.get("level") for r in risks if isinstance(r, dict)],
+            "risk_names": [r.get("name") for r in risks if isinstance(r, dict)],
+        }
+
+    async def _helius(self, mint: str) -> dict[str, Any]:
+        key = self.env.get("HELIUS_API_KEY", "")
+        started = time.monotonic()
+        response = await self.client.post(
+            f"https://mainnet.helius-rpc.com/?api-key={key}",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getAsset",
+                "params": {"id": mint},
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("error"):
+            raise RuntimeError(str(payload["error"]))
+        data = payload.get("result") or {}
+        info = data.get("token_info") or {}
+        metadata = (data.get("content") or {}).get("metadata") or {}
+        return {
+            "ms": round((time.monotonic() - started) * 1000, 1),
+            "mutable": data.get("mutable"),
+            "burnt": data.get("burnt"),
+            "authorities": data.get("authorities"),
+            "mint_authority": info.get("mint_authority"),
+            "freeze_authority": info.get("freeze_authority"),
+            "supply": info.get("supply"),
+            "decimals": info.get("decimals"),
+            "symbol": metadata.get("symbol"),
+            "name": metadata.get("name"),
+        }
+
+    async def _cabalspy(self, mint: str) -> dict[str, Any]:
+        key = self.env.get("CABALSPY_API_KEY", "")
+        started = time.monotonic()
+        response = await self.client.get(
+            "https://api.cabalspy.xyz/v1/tokens/stats",
+            params={"blockchain": "solana", "mint": mint, "api_key": key},
+            headers={"Accept": "application/json"},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        data = payload.get("data") or {}
+        holders = data.get("total_holders") or {}
+        holdings = data.get("total_holdings") or {}
+        stats = data.get("total_statistics") or {}
+        traders = data.get("traders") or []
+        types: dict[str, int] = defaultdict(int)
+        for trader in traders:
+            profile = trader.get("profile") or {}
+            types[str(profile.get("type") or "unknown")] += 1
+        return {
+            "ms": round((time.monotonic() - started) * 1000, 1),
+            "kol_count": holders.get("kol_count"),
+            "smart_count": holders.get("smart_count"),
+            "whale_count": holders.get("whale_count"),
+            "still_holding_count": holders.get("still_holding_count"),
+            "supply_pct": holdings.get("supply_pct"),
+            "net_flow": stats.get("net_flow"),
+            "buying_pressure": stats.get("buying_pressure"),
+            "trader_count": len(traders),
+            "trader_types": dict(types),
+            "market_cap": (data.get("token") or {}).get("market_cap"),
+        }
+
+    async def aclose(self) -> None:
+        if self.tasks:
+            for task in list(self.tasks):
+                task.cancel()
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+        await self.client.aclose()
+
+
+def _result(value: Any) -> dict[str, Any]:
+    if isinstance(value, BaseException):
+        return {"error": f"{type(value).__name__}: {value}"}
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Lane
+# ---------------------------------------------------------------------------
+class StreamMigrateLane:
+    def __init__(self, config: LaneConfig, env: dict[str, str]) -> None:
+        self.config = config
+        self.env = env
+        self.pending: dict[str, PendingEntry] = {}
+        self.positions: dict[str, Position] = {}
+        self.prints: dict[str, deque[tuple[int, float]]] = defaultdict(
+            lambda: deque(maxlen=MAX_PRINT_HISTORY)
+        )
+        self.trades: list[dict[str, Any]] = []
+        self.seen_trades: set[tuple[str, int]] = set()
+        self.skips: dict[str, int] = defaultdict(int)
+        self.recorder = (
+            FilterRecorder(config, env) if config.record_filters else None
+        )
+        self._stop = asyncio.Event()
+        self._tick_task: asyncio.Task[None] | None = None
+        self._stats_dirty = True
+        self._last_summary = 0.0
+        self._started_at = int(time.time() * 1000)
+
+    # -- persistence ------------------------------------------------------
+    @property
+    def state_path(self) -> Path:
+        return self.config.run_dir / "state.json"
+
+    @property
+    def trades_path(self) -> Path:
+        return self.config.run_dir / "trades.jsonl"
+
+    @property
+    def summary_path(self) -> Path:
+        return self.config.run_dir / "summary.json"
+
+    def load_state(self, now_ms: int | None = None) -> None:
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        if self.trades_path.exists():
+            with self.trades_path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        trade = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    self.trades.append(trade)
+                    self.seen_trades.add(
+                        (trade.get("mint", ""), int(trade.get("entry_ts", 0)))
+                    )
+        if not self.state_path.exists():
+            return
+        try:
+            payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            LOGGER.warning("state.json unreadable, starting fresh: %s", exc)
+            return
+        now = int(time.time() * 1000) if now_ms is None else now_ms
+        for raw in payload.get("positions", []):
+            try:
+                position = Position(**raw)
+            except TypeError:
+                continue
+            self.positions[position.mint] = position
+            self.prints[position.mint].append(
+                (position.last_ts, position.last_px)
+            )
+            if position.entry_ts + self.config.horizon_ms <= now:
+                # A restarted process cannot replay the missed window; close at
+                # the last known print, or write off if it is stale.
+                deadline = position.entry_ts + self.config.horizon_ms
+                exit_px = pick_exit_price(
+                    self.prints[position.mint],
+                    deadline,
+                    freshness_ms=self.config.freshness_ms,
+                )
+                self._close(position, exit_px, deadline, "resume_expired")
+        LOGGER.info(
+            "resumed %d open positions, %d closed trades",
+            len(self.positions),
+            len(self.trades),
+        )
+
+    def persist_state(self) -> None:
+        payload = {
+            "version": 1,
+            "updated_at": int(time.time() * 1000),
+            "config": {
+                "min_liquidity_sol": self.config.min_liquidity_sol,
+                "horizon_ms": self.config.horizon_ms,
+                "freshness_ms": self.config.freshness_ms,
+                "entry_window_ms": self.config.entry_window_ms,
+                "min_notional_sol": self.config.min_notional_sol,
+                "notional_sol": self.config.notional_sol,
+                "fee": self.config.fee,
+            },
+            "positions": [asdict(p) for p in self.positions.values()],
+            "stats": self.stats(),
+        }
+        tmp = self.state_path.with_suffix(".json.tmp")
+        tmp.write_text(_dumps(payload), encoding="utf-8")
+        tmp.replace(self.state_path)
+
+    def _append_trade(self, trade: dict[str, Any]) -> None:
+        key = (trade["mint"], int(trade["entry_ts"]))
+        if key in self.seen_trades:
+            return
+        self.seen_trades.add(key)
+        self.trades.append(trade)
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        with self.trades_path.open("a", encoding="utf-8") as handle:
+            handle.write(_dumps(trade) + "\n")
+
+    # -- event handling ---------------------------------------------------
+    def handle_raw(self, raw: bytes | str) -> None:
+        try:
+            event = _loads(raw)
+        except Exception:
+            return
+        if not isinstance(event, dict):
+            return
+        action = event.get("action")
+        if action == "migrate":
+            self._on_migrate(event)
+        elif action in ("buy", "sell"):
+            self._on_trade(event)
+
+    def _on_migrate(self, event: dict[str, Any]) -> None:
+        mint = event.get("mint")
+        trigger_ts = event.get("timestamp")
+        if not mint or not isinstance(trigger_ts, int):
+            return
+        liquidity = to_float(event.get("quoteInPool"))
+        pool = str(event.get("pool") or "")
+        mcap = to_float(event.get("marketCapSol"))
+
+        if (
+            self.recorder is not None
+            and liquidity is not None
+            and liquidity >= self.config.record_min_liquidity_sol
+        ):
+            self.recorder.schedule(mint, trigger_ts, liquidity, pool)
+
+        if not is_liquidity_candidate(
+            liquidity,
+            pool,
+            min_liquidity_sol=self.config.min_liquidity_sol,
+            allowed_pools=self.config.allowed_pools,
+        ):
+            self.skips["liquidity_or_pool"] += 1
+            return
+        if mint in self.positions or mint in self.pending:
+            self.skips["already_open"] += 1
+            return
+        if len(self.positions) + len(self.pending) >= self.config.max_open:
+            self.skips["max_open"] += 1
+            return
+
+        pending = PendingEntry(
+            mint=mint,
+            trigger_ts=trigger_ts,
+            expires_ts=trigger_ts + self.config.entry_window_ms,
+            liquidity_sol=liquidity,
+            pool=pool,
+            mcap_sol=mcap,
+        )
+        self.pending[mint] = pending
+
+    def _on_trade(self, event: dict[str, Any]) -> None:
+        mint = event.get("mint")
+        ts = event.get("timestamp")
+        px = to_float(event.get("priceSol"))
+        if not mint or not isinstance(ts, int) or px is None or px <= 0:
+            return
+
+        position = self.positions.get(mint)
+        if position is not None:
+            # Only open positions need a print history; keeping one deque per
+            # mint in the whole firehose would leak memory.
+            self.prints[mint].append((ts, px))
+            if ts >= position.last_ts:
+                position.last_px = px
+                position.last_ts = ts
+
+        if event.get("action") != "buy":
+            return
+        notional = canonical_notional_sol(event)
+        if notional is None:
+            return
+        pending = self.pending.get(mint)
+        if pending is None:
+            return
+        if ts > pending.expires_ts:
+            self._expire(pending)
+            return
+        if notional >= self.config.min_notional_sol:
+            self._open(pending, ts, px, notional)
+
+    def _open(
+        self,
+        pending: PendingEntry,
+        entry_ts: int,
+        entry_px: float,
+        entry_notional: float,
+    ) -> None:
+        if self.pending.get(pending.mint) is not pending:
+            return
+        del self.pending[pending.mint]
+        position = Position(
+            mint=pending.mint,
+            trigger_ts=pending.trigger_ts,
+            entry_ts=entry_ts,
+            entry_px=entry_px,
+            notional_sol=self.config.notional_sol,
+            liquidity_sol=pending.liquidity_sol,
+            pool=pending.pool,
+            mcap_sol=pending.mcap_sol,
+            delay_ms=entry_ts - pending.trigger_ts,
+            last_px=entry_px,
+            last_ts=entry_ts,
+        )
+        self.positions[position.mint] = position
+        self.prints[position.mint].append((entry_ts, entry_px))
+        self.persist_state()
+        LOGGER.info(
+            "entry %s pool=%s liq=%.1f delay=%dms px=%.9g",
+            position.mint,
+            position.pool,
+            position.liquidity_sol,
+            position.delay_ms,
+            position.entry_px,
+        )
+
+    def _expire(self, pending: PendingEntry) -> None:
+        if self.pending.pop(pending.mint, None) is not None:
+            self.skips["entry_window_expired"] += 1
+
+    def _close(
+        self,
+        position: Position,
+        exit_px: float | None,
+        exit_ts: int,
+        reason: str,
+    ) -> None:
+        ret, pnl = trade_return(
+            position.entry_px,
+            exit_px,
+            fee=self.config.fee,
+            notional_sol=position.notional_sol,
+        )
+        trade = {
+            "mint": position.mint,
+            "trigger_ts": position.trigger_ts,
+            "entry_ts": position.entry_ts,
+            "entry_px": position.entry_px,
+            "exit_ts": exit_ts,
+            "exit_px": exit_px,
+            "return_pct": ret,
+            "pnl_sol": pnl,
+            "liquidity_sol": position.liquidity_sol,
+            "pool": position.pool,
+            "mcap_sol": position.mcap_sol,
+            "delay_ms": position.delay_ms,
+            "exit_reason": reason,
+        }
+        self._append_trade(trade)
+        self.positions.pop(position.mint, None)
+        self.prints.pop(position.mint, None)
+        self.persist_state()
+        LOGGER.info(
+            "exit %s reason=%s ret=%.1f%% pnl=%.4f SOL",
+            position.mint,
+            reason,
+            ret * 100.0,
+            pnl,
+        )
+
+    def close_due(self, now_ms: int) -> None:
+        for position in list(self.positions.values()):
+            deadline = position.entry_ts + self.config.horizon_ms
+            if now_ms < deadline:
+                continue
+            exit_px = pick_exit_price(
+                self.prints.get(position.mint, ()),
+                deadline,
+                freshness_ms=self.config.freshness_ms,
+            )
+            self._close(
+                position,
+                exit_px,
+                deadline,
+                "horizon" if exit_px is not None else "write_off",
+            )
+
+    def expire_pending(self, now_ms: int) -> None:
+        for pending in list(self.pending.values()):
+            if now_ms > pending.expires_ts:
+                self._expire(pending)
+
+    # -- stats ------------------------------------------------------------
+    def stats(self) -> dict[str, Any]:
+        pnls = [float(t["pnl_sol"]) for t in self.trades]
+        rets = [float(t["return_pct"]) for t in self.trades]
+        wins = sum(1 for value in pnls if value > 0)
+        gains = sum(value for value in pnls if value > 0)
+        losses = -sum(value for value in pnls if value < 0)
+        ordered = sorted(rets)
+
+        def percentile(q: float) -> float | None:
+            if not ordered:
+                return None
+            index = min(len(ordered) - 1, int(q * len(ordered)))
+            return ordered[index]
+
+        return {
+            "closed": len(pnls),
+            "open": len(self.positions),
+            "pending": len(self.pending),
+            "win_rate": (wins / len(pnls)) if pnls else None,
+            "pnl_sol": sum(pnls) if pnls else 0.0,
+            "profit_factor": (gains / losses) if losses else None,
+            "mean_return": (sum(rets) / len(rets)) if rets else None,
+            "median_return": percentile(0.5),
+            "p10_return": percentile(0.10),
+            "p90_return": percentile(0.90),
+            "catastrophic": (
+                sum(1 for value in rets if value <= -0.99) / len(rets)
+                if rets
+                else None
+            ),
+            "skips": dict(self.skips),
+            "started_at": self._started_at,
+        }
+
+    def write_summary(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_summary < 15.0:
+            return
+        self._last_summary = now
+        if self.positions:
+            # Save the latest marks so a restart does not treat a live
+            # position as stale and write it off.
+            self.persist_state()
+        payload = {
+            "rule": "scanner_pumpfun_amm_migrate_liquidity_v1",
+            "mode": "paper",
+            "config": {
+                "min_liquidity_sol": self.config.min_liquidity_sol,
+                "horizon_ms": self.config.horizon_ms,
+                "freshness_ms": self.config.freshness_ms,
+                "entry_window_ms": self.config.entry_window_ms,
+                "min_notional_sol": self.config.min_notional_sol,
+                "notional_sol": self.config.notional_sol,
+                "fee": self.config.fee,
+                "record_filters": self.config.record_filters,
+            },
+            "stats": self.stats(),
+            "updated_at": int(time.time() * 1000),
+        }
+        self.summary_path.write_text(_dumps(payload), encoding="utf-8")
+
+    # -- lifecycle --------------------------------------------------------
+    def request_stop(self) -> None:
+        self._stop.set()
+
+    async def tick_loop(self) -> None:
+        interval = max(0.05, self.config.tick_ms / 1000.0)
+        while not self._stop.is_set():
+            now = int(time.time() * 1000)
+            self.expire_pending(now)
+            self.close_due(now)
+            self.write_summary()
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                pass
+
+    async def run(self) -> None:
+        self.load_state()
+        self.persist_state()
+        self._tick_task = asyncio.create_task(self.tick_loop())
+        started = time.monotonic()
+        backoff = 1.0
+        try:
+            while not self._stop.is_set():
+                if self.config.max_seconds and (
+                    time.monotonic() - started >= self.config.max_seconds
+                ):
+                    break
+                try:
+                    async with websockets.connect(
+                        self.config.url,
+                        ping_interval=20,
+                        ping_timeout=20,
+                        max_size=2**24,
+                    ) as websocket:
+                        LOGGER.info("connected to %s", self.config.url)
+                        backoff = 1.0
+                        async for raw in websocket:
+                            self.handle_raw(raw)
+                            if self._stop.is_set():
+                                break
+                            if self.config.max_seconds and (
+                                time.monotonic() - started
+                                >= self.config.max_seconds
+                            ):
+                                self._stop.set()
+                                break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # network/protocol errors are expected
+                    LOGGER.warning("stream error: %s", exc)
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 30.0)
+        finally:
+            await self.shutdown()
+
+    async def shutdown(self) -> None:
+        self._stop.set()
+        now = int(time.time() * 1000)
+        for position in list(self.positions.values()):
+            exit_px = pick_exit_price(
+                self.prints.get(position.mint, ()),
+                min(now, position.entry_ts + self.config.horizon_ms),
+                freshness_ms=self.config.freshness_ms,
+            )
+            self._close(position, exit_px, now, "shutdown")
+        self.persist_state()
+        self.write_summary(force=True)
+        if self._tick_task is not None:
+            self._tick_task.cancel()
+            await asyncio.gather(self._tick_task, return_exceptions=True)
+        if self.recorder is not None:
+            await self.recorder.aclose()
+        LOGGER.info("stopped: %s", _dumps(self.stats()))
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def load_env(path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            env[key.strip()] = value.strip()
+    env.update(os.environ)
+    return env
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", default="paper", choices=("paper",))
+    parser.add_argument(
+        "--run-dir",
+        type=Path,
+        default=Path("output/paper/stream_migrate_v1"),
+    )
+    parser.add_argument("--env-file", type=Path, default=Path(".env"))
+    parser.add_argument("--url", default=DEFAULT_URL)
+    parser.add_argument("--min-liquidity-sol", type=float, default=30.0)
+    parser.add_argument("--horizon-s", type=float, default=60.0)
+    parser.add_argument("--freshness-ms", type=int, default=60_000)
+    parser.add_argument("--entry-window-ms", type=int, default=5_000)
+    parser.add_argument("--min-notional-sol", type=float, default=0.01)
+    parser.add_argument("--notional-sol", type=float, default=0.1)
+    parser.add_argument("--fee", type=float, default=0.0125)
+    parser.add_argument("--max-open", type=int, default=10)
+    parser.add_argument("--max-seconds", type=float, default=0.0)
+    parser.add_argument(
+        "--record-filters",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument(
+        "--record-min-liquidity-sol", type=float, default=0.0
+    )
+    parser.add_argument("--filter-concurrency", type=int, default=4)
+    parser.add_argument("--filter-timeout-s", type=float, default=12.0)
+    parser.add_argument("--log-level", default="INFO")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.mode != "paper":
+        raise SystemExit("only --mode paper is allowed")
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    config = LaneConfig(
+        run_dir=args.run_dir,
+        url=args.url,
+        min_liquidity_sol=args.min_liquidity_sol,
+        horizon_ms=int(args.horizon_s * 1000),
+        freshness_ms=args.freshness_ms,
+        entry_window_ms=args.entry_window_ms,
+        min_notional_sol=args.min_notional_sol,
+        notional_sol=args.notional_sol,
+        fee=args.fee,
+        max_open=args.max_open,
+        max_seconds=args.max_seconds,
+        record_filters=args.record_filters,
+        record_min_liquidity_sol=args.record_min_liquidity_sol,
+        filter_concurrency=args.filter_concurrency,
+        filter_timeout_s=args.filter_timeout_s,
+    )
+    env = load_env(args.env_file)
+    lane = StreamMigrateLane(config, env)
+
+    async def runner() -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(sig, lane.request_stop)
+        await lane.run()
+
+    asyncio.run(runner())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
