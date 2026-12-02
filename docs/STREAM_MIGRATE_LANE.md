@@ -1,6 +1,8 @@
 # Stream Migrate Lane — pre-registration
 
 Status: **confirmed on 5/5 days; deployed in paper on 2026-12-02.** Paper only.
+The current deployed sample is `stream_migrate_v2_quote_gate` (Jupiter
+buy/sell quotes + Telegram lifecycle notifications).
 
 The Telegram channel is retired. This lane takes its signal from the PumpAPI
 websocket instead: a token that **migrates** out of the pump.fun bonding curve
@@ -63,6 +65,23 @@ separately.
 Realism check on 2026-11-21: every liquidity-qualified migration printed its
 first buy within **219 ms** (median 70 ms), and the migrate→first-buy price
 jump was median **0.00 %** (p90 +0.23 %). The entry is not a timing artifact.
+
+### 5.1 Live-parity quote check (2026-12-02)
+
+The deployed lane calls Jupiter's `/order` endpoints on **every buy and every
+sell** — the same requests live trading would make — so a missing route is found
+in paper, not in live. `--entry-quote-required` means the position is only
+counted when the buy quote resolves inside the 5 s entry window (the entry
+price and timestamp stay the feed print's, so the result is still PIT). A route
+that is not indexed yet is skipped as `entry_quote_unavailable` and retried on a
+later print in the same window. Exit quotes are recorded after the 60 s mark but
+never move the PnL, which remains the feed mark. Every attempt is appended to
+`quotes.jsonl`.
+
+Because the buy-quote requirement can drop tokens live could not buy, this is a
+**new sample**: `output/paper/stream_migrate_v2_quote_gate`. The earlier
+4-trade `stream_migrate_v1` run is the pre-quote prefix and is never pooled with
+it.
 
 ## 6. Exit
 
@@ -229,8 +248,18 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
 * Only **WSOL-quoted** migrations pass the gate. A non-WSOL `quoteInPool` is
   not a SOL amount, so it is recorded for research but skipped as
   `non_wsol_quote`; it can never enter.
-* Output in the run directory: `trades.jsonl`, `filters.jsonl`, `state.json`,
-  `summary.json`.
+* Output in the run directory: `trades.jsonl`, `filters.jsonl`, `quotes.jsonl`,
+  `state.json`, `summary.json`.
+* Quote checks (default on): `--entry-quote-required` skips an entry when the
+  Jupiter buy route cannot be built; `--no-entry-quote-required` only records
+  the route. `--quote-slippage-bps 50 --quote-max-slippage-bps 1000` mirror the
+  live ladder. `summary.json` reports per-side `quotes_ok` / `quotes_failed`.
+* Telegram notifications (default on) fire on start, pause/resume, open, close
+  and stop. They use `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` and are
+  best-effort: an outage never stops the lane. `--no-notify` disables them.
+* `SIGUSR1` pauses/resumes **new entries** (open positions still mark and
+  close) and sends a notification. `SIGTERM` stops cleanly and persists open
+  positions.
 * A restart resumes open positions from `state.json` and de-duplicates trades
   by `(mint, entry_ts)`. A clean stop does **not** force-close open positions —
   a shutdown is not a market event — so they resume on the next start.
@@ -262,3 +291,12 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   (idempotent). Logs go to `~/.local/share/oxmgr/logs/stream-migrate.log`.
   The handover resumed 0 open positions and 4 closed trades, so the sample
   continued without a forced close.
+* **2026-12-02 11:55 UTC** — live-parity update. Entries now require a Jupiter
+  buy quote and exits are sell-quoted, both recorded in `quotes.jsonl`; Telegram
+  notifications cover start/pause/open/close/stop. The deployed sample moved to
+  `output/paper/stream_migrate_v2_quote_gate` because the quote gate can drop
+  entries. The 4-trade `stream_migrate_v1` run is kept as the pre-quote prefix
+  (diagnostic, never pooled). A 120 s local smoke run connected cleanly and saw
+  6 migrations (5 below the gate, 1 non-WSOL); no candidate entry, so no quote
+  rows were written. A direct Jupiter check on two traded mints resolved both
+  the buy and the sell route at 50 bps.

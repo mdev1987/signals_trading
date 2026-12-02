@@ -24,10 +24,14 @@ from stream_migrate_lane import (  # noqa: E402
     LaneConfig,
     StreamMigrateLane,
     canonical_notional_sol,
+    format_close_message,
+    format_open_message,
     is_liquidity_candidate,
     pick_exit_price,
     trade_return,
 )
+from paper_bot.models import FillQuote  # noqa: E402
+from paper_bot.quotes import QuoteError  # noqa: E402
 
 
 def migrate(**overrides):
@@ -230,6 +234,140 @@ class LaneTests(unittest.TestCase):
         restored = StreamMigrateLane(self.config, {})
         restored.load_state(now_ms=1_000_200)
         self.assertIn("MINT", restored.positions)
+
+
+class QuoteGateTests(unittest.TestCase):
+    """The lane must exercise the same Jupiter endpoints live trading uses."""
+
+    def _lane(self, tmp: str, *, quotes) -> StreamMigrateLane:
+        config = LaneConfig(
+            run_dir=Path(tmp),
+            record_filters=False,
+            quote_checks=True,
+            entry_quote_required=True,
+            quote_timeout_s=0.2,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.quotes = quotes  # type: ignore[assignment]
+        return lane
+
+    def test_entry_is_skipped_when_the_buy_route_is_missing(self) -> None:
+        class NoRoute:
+            async def entry_quote(self, *args, **kwargs):
+                raise QuoteError("quote_no_route", "not indexed")
+
+            async def exit_quote(self, *args, **kwargs):
+                raise QuoteError("quote_no_route", "not indexed")
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=NoRoute())
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            await asyncio.sleep(0.05)
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(lane.skips["entry_quote_unavailable"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            self.assertEqual(rows[0]["kind"], "entry")
+            self.assertFalse(rows[0]["ok"])
+            self.assertIn("quote_no_route", rows[0]["error"])
+
+    def test_entry_opens_at_the_print_after_the_quote_succeeds(self) -> None:
+        class Routed:
+            async def entry_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                )
+
+            async def exit_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=1,
+                    out_amount=1,
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Routed())
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.2e-6)))
+            await asyncio.sleep(0.05)
+            self.assertIn("MINT", lane.positions)
+            self.assertEqual(lane.positions["MINT"].entry_ts, 1_000_100)
+            self.assertAlmostEqual(lane.positions["MINT"].entry_px, 1.2e-6)
+
+            lane.handle_raw(json.dumps(buy(1_030_000, 2.4e-6)))
+            lane.close_due(1_060_100)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(lane.trades), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            self.assertEqual([row["kind"] for row in rows], ["entry", "exit"])
+            self.assertTrue(all(row["ok"] for row in rows))
+
+    def test_pause_blocks_new_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = LaneConfig(run_dir=Path(tmp), record_filters=False)
+            lane = StreamMigrateLane(config, {})
+            lane.paused = True
+            lane.handle_raw(json.dumps(migrate()))
+            self.assertNotIn("MINT", lane.pending)
+            self.assertEqual(lane.skips["paused"], 1)
+
+
+class NotificationFormatTests(unittest.TestCase):
+    def test_open_and_close_messages_carry_the_quote_status(self) -> None:
+        position = type(
+            "P",
+            (),
+            {
+                "mint": "MINT",
+                "pool": "pump-amm",
+                "liquidity_sol": 40.0,
+                "entry_px": 1.23e-6,
+                "delay_ms": 120,
+                "notional_sol": 0.1,
+            },
+        )()
+        opened = format_open_message(
+            position,
+            {"ok": True, "ms": 210.0, "price_impact_pct": 0.4},
+            open_count=1,
+            max_open=10,
+        )
+        self.assertIn("PAPER OPEN", opened)
+        self.assertIn("ok (210.0 ms", opened)
+
+        trade = {
+            "mint": "MINT",
+            "exit_reason": "horizon",
+            "return_pct": 0.25,
+            "pnl_sol": 0.02,
+            "entry_ts": 1_000_000,
+            "exit_ts": 1_060_000,
+            "liquidity_sol": 40.0,
+        }
+        stats = {"closed": 1, "pnl_sol": 0.02, "win_rate": 1.0}
+        closed = format_close_message(trade, stats=stats, open_count=0)
+        self.assertIn("PAPER CLOSE", closed)
+        self.assertIn("+25.0%", closed)
 
 
 class RecorderSamplingTests(unittest.TestCase):

@@ -39,12 +39,15 @@ import signal
 import sys
 import time
 from collections import defaultdict, deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
 import httpx
 import websockets
+
+from paper_bot.notifier import TelegramReporter
+from paper_bot.quotes import JupiterQuoteProvider
 
 try:  # the repo already depends on orjson; keep a stdlib fallback for tests
     import orjson
@@ -188,6 +191,16 @@ class LaneConfig:
     filter_timeout_s: float = 12.0
     allowed_pools: frozenset[str] = DEFAULT_POOLS
     tick_ms: int = 250
+    # Jupiter route checks. ``quote_checks`` exercises the exact buy/sell
+    # endpoints live trading uses; ``entry_quote_required`` turns a missing
+    # entry route into a skipped trade instead of a paper-only fill.
+    quote_checks: bool = False
+    entry_quote_required: bool = False
+    quote_slippage_bps: int = 50
+    quote_max_slippage_bps: int = 1000
+    quote_timeout_s: float = 8.0
+    # Telegram lifecycle notifications (start/pause/open/close/stop).
+    notify: bool = False
 
 
 @dataclass(slots=True)
@@ -215,6 +228,65 @@ class Position:
     last_px: float
     last_ts: int
     quote_mint: str = ""
+
+
+def _pct(value: float | None, digits: int = 1) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value * 100:+.{digits}f}%"
+
+
+def _quote_status(row: dict[str, Any] | None) -> str:
+    if row is None:
+        return "not recorded"
+    if row.get("ok"):
+        detail = f"{row.get('ms')} ms"
+        impact = row.get("price_impact_pct")
+        if impact is not None:
+            detail += f", impact {impact:.2f}%"
+        return f"ok ({detail})"
+    return f"FAILED `{row.get('error')}`"
+
+
+def format_open_message(
+    position: Position,
+    quote_row: dict[str, Any] | None,
+    *,
+    open_count: int,
+    max_open: int,
+) -> str:
+    return (
+        "🟢 **PAPER OPEN**\n"
+        "\n"
+        f"Mint: `{position.mint}`\n"
+        f"Pool: `{position.pool}`  Liq: `{position.liquidity_sol:.1f} SOL`\n"
+        f"Entry: `{position.entry_px:.9g} SOL`  "
+        f"Delay: `{position.delay_ms} ms`\n"
+        f"Size: `{position.notional_sol:g} SOL`\n"
+        f"Jupiter buy quote: {_quote_status(quote_row)}\n"
+        f"Open: `{open_count}/{max_open}`"
+    )
+
+
+def format_close_message(
+    trade: dict[str, Any],
+    *,
+    stats: dict[str, Any],
+    open_count: int,
+) -> str:
+    icon = "🟢" if trade["pnl_sol"] > 0 else "🔴"
+    return (
+        f"{icon} **PAPER CLOSE** (`{trade['exit_reason']}`)\n"
+        "\n"
+        f"Mint: `{trade['mint']}`\n"
+        f"Return: `{_pct(trade['return_pct'])}`  "
+        f"PnL: `{trade['pnl_sol']:+.4f} SOL`\n"
+        f"Hold: `{(trade['exit_ts'] - trade['entry_ts']) / 1000:g} s`  "
+        f"Liq: `{trade['liquidity_sol']:.1f} SOL`\n"
+        f"Session: `{stats['closed']}` trades, `{stats['pnl_sol']:+.4f} SOL`, "
+        f"win `{_pct(stats['win_rate'])}`\n"
+        f"Open: `{open_count}`"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +502,32 @@ class StreamMigrateLane:
         self.recorder = (
             FilterRecorder(config, env) if config.record_filters else None
         )
+        self.notifier = (
+            TelegramReporter.from_env(
+                env, commands=False, daily_summary=False
+            )
+            if config.notify
+            else None
+        )
+        self.quotes = (
+            JupiterQuoteProvider(
+                api_key=env.get("JUPITER_API_KEY") or None,
+                timeout_s=config.quote_timeout_s,
+                slippage_bps=config.quote_slippage_bps,
+                max_slippage_bps=config.quote_max_slippage_bps,
+            )
+            if config.quote_checks
+            else None
+        )
+        self.quote_tasks: set[asyncio.Task[None]] = set()
+        self.quote_inflight: set[str] = set()
+        self.quote_last_attempt: dict[str, int] = {}
+        self.quote_errors: dict[str, int] = defaultdict(int)
+        self.quote_ok: dict[str, int] = defaultdict(int)
+        self.paused = False
         self._stop = asyncio.Event()
+        self._stop_reason = "signal"
+        self._notifier_ready = False
         self._tick_task: asyncio.Task[None] | None = None
         self._stats_dirty = True
         self._last_summary = 0.0
@@ -448,6 +545,10 @@ class StreamMigrateLane:
     @property
     def summary_path(self) -> Path:
         return self.config.run_dir / "summary.json"
+
+    @property
+    def quotes_path(self) -> Path:
+        return self.config.run_dir / "quotes.jsonl"
 
     def load_state(self, now_ms: int | None = None) -> None:
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
@@ -561,6 +662,10 @@ class StreamMigrateLane:
                 mint, trigger_ts, liquidity, pool, quote_mint
             )
 
+        if self.paused:
+            self.skips["paused"] += 1
+            return
+
         # The study only priced WSOL-quoted migrations; a non-WSOL
         # ``quoteInPool`` is not a SOL amount and must never pass the gate.
         if quote_mint != WSOL_MINT:
@@ -621,7 +726,66 @@ class StreamMigrateLane:
             self._expire(pending)
             return
         if notional >= self.config.min_notional_sol:
-            self._open(pending, ts, px, notional)
+            if self.quotes is not None and self.config.entry_quote_required:
+                self._begin_quoted_open(pending, ts, px, notional)
+            else:
+                self._open(pending, ts, px, notional)
+
+    def _begin_quoted_open(
+        self,
+        pending: PendingEntry,
+        entry_ts: int,
+        entry_px: float,
+        entry_notional: float,
+    ) -> None:
+        """Quote the buy before counting the position.
+
+        The entry timestamp and price stay the feed print's values, so the
+        result remains PIT. If the route is missing the pending entry is kept
+        (not re-armed at a new timestamp) and a later print inside the window
+        retries; the next print after the window expires is dropped.
+        """
+        mint = pending.mint
+        if mint in self.quote_inflight:
+            return
+        last = self.quote_last_attempt.get(mint)
+        if last is not None and entry_ts - last < 250:
+            return
+        self.quote_inflight.add(mint)
+        self.quote_last_attempt[mint] = entry_ts
+        task = asyncio.create_task(
+            self._quoted_open(pending, entry_ts, entry_px, entry_notional)
+        )
+        self.quote_tasks.add(task)
+        task.add_done_callback(self.quote_tasks.discard)
+
+    async def _quoted_open(
+        self,
+        pending: PendingEntry,
+        entry_ts: int,
+        entry_px: float,
+        entry_notional: float,
+    ) -> None:
+        row = await self._quote_entry(
+            pending.mint, entry_ts, entry_notional
+        )
+        self.quote_inflight.discard(pending.mint)
+        if row.get("ok"):
+            if self.pending.get(pending.mint) is pending:
+                self._open(
+                    pending,
+                    entry_ts,
+                    entry_px,
+                    entry_notional,
+                    entry_quote=row,
+                )
+            return
+        self.skips["entry_quote_unavailable"] += 1
+        LOGGER.info(
+            "entry quote unavailable for %s (%s); will retry on the next print",
+            pending.mint,
+            row.get("error"),
+        )
 
     def _open(
         self,
@@ -629,6 +793,8 @@ class StreamMigrateLane:
         entry_ts: int,
         entry_px: float,
         entry_notional: float,
+        *,
+        entry_quote: dict[str, Any] | None = None,
     ) -> None:
         if self.pending.get(pending.mint) is not pending:
             return
@@ -657,6 +823,18 @@ class StreamMigrateLane:
             position.liquidity_sol,
             position.delay_ms,
             position.entry_px,
+        )
+        if self.quotes is not None and entry_quote is None:
+            self._schedule_quote(
+                self._quote_entry(position.mint, entry_ts, self.config.notional_sol)
+            )
+        self._notify(
+            format_open_message(
+                position,
+                entry_quote,
+                open_count=len(self.positions),
+                max_open=self.config.max_open,
+            )
         )
 
     def _expire(self, pending: PendingEntry) -> None:
@@ -702,6 +880,212 @@ class StreamMigrateLane:
             reason,
             ret * 100.0,
             pnl,
+        )
+        if self.quotes is not None:
+            self._schedule_quote(self._quote_exit(position, trade))
+        self._notify(
+            format_close_message(
+                trade,
+                stats=self.stats(),
+                open_count=len(self.positions),
+            )
+        )
+
+    # -- Jupiter route checks ---------------------------------------------
+    def _schedule_quote(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self.quote_tasks.add(task)
+        task.add_done_callback(self.quote_tasks.discard)
+
+    def _append_quote(self, row: dict[str, Any]) -> None:
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        with self.quotes_path.open("a", encoding="utf-8") as handle:
+            handle.write(_dumps(row) + "\n")
+
+    async def _quote_entry(
+        self, mint: str, entry_ts: int, notional_sol: float
+    ) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "kind": "entry",
+            "mint": mint,
+            "entry_ts": entry_ts,
+            "notional_sol": notional_sol,
+            "quoted_at": int(time.time() * 1000),
+        }
+        started = time.monotonic()
+        try:
+            assert self.quotes is not None
+            quote = await asyncio.wait_for(
+                self.quotes.entry_quote(mint, notional_sol, None),
+                timeout=self.config.quote_timeout_s + 2.0,
+            )
+        except Exception as exc:  # noqa: BLE001 - a failed quote is a record
+            reason = getattr(exc, "reason", type(exc).__name__)
+            row.update(
+                {
+                    "ok": False,
+                    "error": f"{reason}: {exc}" if str(exc) else reason,
+                    "ms": round((time.monotonic() - started) * 1000, 1),
+                }
+            )
+            self.quote_errors["entry"] += 1
+        else:
+            row.update(
+                {
+                    "ok": True,
+                    "ms": round((time.monotonic() - started) * 1000, 1),
+                    "price_sol": quote.price_sol,
+                    "in_amount": quote.in_amount,
+                    "out_amount": quote.out_amount,
+                    "price_impact_pct": quote.price_impact_pct,
+                    "slippage_bps": quote.slippage_bps,
+                    "latency_ms": quote.latency_ms,
+                    "router": quote.router,
+                    "request_id": quote.request_id,
+                }
+            )
+            self.quote_ok["entry"] += 1
+        self._append_quote(row)
+        return row
+
+    async def _quote_exit(
+        self, position: Position, trade: dict[str, Any]
+    ) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "kind": "exit",
+            "mint": position.mint,
+            "entry_ts": position.entry_ts,
+            "exit_reason": trade.get("exit_reason"),
+            "quoted_at": int(time.time() * 1000),
+        }
+        size_tokens = position.notional_sol / position.entry_px
+        started = time.monotonic()
+        try:
+            assert self.quotes is not None
+            quote = await asyncio.wait_for(
+                self.quotes.exit_quote(
+                    position.mint, size_tokens, position.entry_px
+                ),
+                timeout=self.config.quote_timeout_s + 2.0,
+            )
+        except Exception as exc:  # noqa: BLE001 - a failed quote is a record
+            reason = getattr(exc, "reason", type(exc).__name__)
+            row.update(
+                {
+                    "ok": False,
+                    "error": f"{reason}: {exc}" if str(exc) else reason,
+                    "ms": round((time.monotonic() - started) * 1000, 1),
+                }
+            )
+            self.quote_errors["exit"] += 1
+        else:
+            row.update(
+                {
+                    "ok": True,
+                    "ms": round((time.monotonic() - started) * 1000, 1),
+                    "price_sol": quote.price_sol,
+                    "in_amount": quote.in_amount,
+                    "out_amount": quote.out_amount,
+                    "price_impact_pct": quote.price_impact_pct,
+                    "slippage_bps": quote.slippage_bps,
+                    "latency_ms": quote.latency_ms,
+                    "router": quote.router,
+                    "request_id": quote.request_id,
+                }
+            )
+            self.quote_ok["exit"] += 1
+        self._append_quote(row)
+        return row
+
+    # -- notifications ----------------------------------------------------
+    def _notify(self, text: str, *, silent: bool = False) -> None:
+        if (
+            self.notifier is not None
+            and self._notifier_ready
+            and self.notifier.enabled
+        ):
+            self.notifier.schedule(
+                self.notifier.send_markdown(text, silent=silent)
+            )
+
+    def toggle_pause(self, reason: str = "operator") -> None:
+        self.paused = not self.paused
+        state = "paused" if self.paused else "resumed"
+        LOGGER.info("%s (%s)", state, reason)
+        self._notify(
+            f"⏸️ **PAPER LANE {state.upper()}**\n\n"
+            f"Rule: `scanner_pumpfun_amm_migrate_liquidity_v1`\n"
+            f"Reason: `{reason}`\n"
+            f"Open positions: `{len(self.positions)}`\n"
+            f"Closed trades: `{len(self.trades)}`"
+        )
+
+    async def start_notifier(self) -> None:
+        if self.notifier is None:
+            return
+        if not self.notifier.enabled:
+            LOGGER.warning(
+                "notifications requested but TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID "
+                "are not configured; continuing without Telegram"
+            )
+            return
+        if await self.notifier.start():
+            self._notifier_ready = True
+            await self.notifier.send_markdown(self._startup_message())
+        else:
+            LOGGER.warning("Telegram reporter failed to start")
+
+    async def stop_notifier(self, reason: str) -> None:
+        if self.notifier is None or not self._notifier_ready:
+            return
+        try:
+            await self.notifier.send_markdown(
+                self._shutdown_message(reason), silent=True
+            )
+            await self.notifier.flush()
+        finally:
+            self._notifier_ready = False
+            await self.notifier.stop()
+
+    def _startup_message(self) -> str:
+        quote_mode = (
+            "required"
+            if self.config.entry_quote_required
+            else ("recorded" if self.quotes is not None else "off")
+        )
+        return (
+            "🚀 **PAPER LANE STARTED**\n"
+            "\n"
+            "Rule: `scanner_pumpfun_amm_migrate_liquidity_v1`\n"
+            f"Run dir: `{self.config.run_dir}`\n"
+            f"Trigger: migration, WSOL quote, `>= {self.config.min_liquidity_sol:g} SOL`\n"
+            f"Entry: first BUY in `{self.config.entry_window_ms / 1000:g} s`, "
+            f"`>= {self.config.min_notional_sol:g} SOL`\n"
+            f"Exit: `{self.config.horizon_ms / 1000:g} s` mark, "
+            f"freshness `{self.config.freshness_ms / 1000:g} s`\n"
+            f"Size: `{self.config.notional_sol:g} SOL`, fee `{self.config.fee * 100:g}%/side`\n"
+            f"Jupiter quote: `{quote_mode}`\n"
+            f"Resumed: `{len(self.positions)}` open, `{len(self.trades)}` closed\n"
+            "\n"
+            "_Paper only. SIGUSR1 pauses/resumes entries._"
+        )
+
+    def _shutdown_message(self, reason: str) -> str:
+        stats = self.stats()
+        pnl = stats["pnl_sol"]
+        return (
+            "🔌 **PAPER LANE STOPPED**\n"
+            "\n"
+            f"Reason: `{reason}`\n"
+            f"Closed: `{stats['closed']}`  Open: `{stats['open']}`  "
+            f"Pending: `{stats['pending']}`\n"
+            f"PnL: `{pnl:+.4f} SOL`\n"
+            f"Win rate: `{_pct(stats['win_rate'])}`  "
+            f"Median: `{_pct(stats['median_return'])}`\n"
+            f"Quotes: entry `{self.quote_ok['entry']}/{self.quote_errors['entry']}` ok/err, "
+            f"exit `{self.quote_ok['exit']}/{self.quote_errors['exit']}` ok/err\n"
+            "\n"
+            "_Open positions were persisted and will resume._"
         )
 
     def close_due(self, now_ms: int) -> None:
@@ -764,6 +1148,9 @@ class StreamMigrateLane:
             "cabalspy_calls": (
                 self.recorder.cabalspy_calls if self.recorder else 0
             ),
+            "paused": self.paused,
+            "quotes_ok": dict(self.quote_ok),
+            "quotes_failed": dict(self.quote_errors),
             "started_at": self._started_at,
         }
 
@@ -789,6 +1176,8 @@ class StreamMigrateLane:
                 "fee": self.config.fee,
                 "record_filters": self.config.record_filters,
                 "cabalspy_sample": self.config.cabalspy_sample,
+                "quote_checks": self.config.quote_checks,
+                "entry_quote_required": self.config.entry_quote_required,
             },
             "stats": self.stats(),
             "updated_at": int(time.time() * 1000),
@@ -814,6 +1203,7 @@ class StreamMigrateLane:
     async def run(self) -> None:
         self.load_state()
         self.persist_state()
+        await self.start_notifier()
         self._tick_task = asyncio.create_task(self.tick_loop())
         started = time.monotonic()
         backoff = 1.0
@@ -822,6 +1212,7 @@ class StreamMigrateLane:
                 if self.config.max_seconds and (
                     time.monotonic() - started >= self.config.max_seconds
                 ):
+                    self._stop_reason = "max_seconds"
                     break
                 try:
                     async with websockets.connect(
@@ -840,6 +1231,7 @@ class StreamMigrateLane:
                                 time.monotonic() - started
                                 >= self.config.max_seconds
                             ):
+                                self._stop_reason = "max_seconds"
                                 self._stop.set()
                                 break
                 except asyncio.CancelledError:
@@ -861,9 +1253,16 @@ class StreamMigrateLane:
         if self._tick_task is not None:
             self._tick_task.cancel()
             await asyncio.gather(self._tick_task, return_exceptions=True)
+        if self.quote_tasks:
+            for task in list(self.quote_tasks):
+                task.cancel()
+            await asyncio.gather(*self.quote_tasks, return_exceptions=True)
         if self.recorder is not None:
             await self.recorder.aclose()
+        if self.quotes is not None:
+            await self.quotes.close()
         LOGGER.info("stopped: %s", _dumps(self.stats()))
+        await self.stop_notifier(self._stop_reason)
 
 
 # ---------------------------------------------------------------------------
@@ -917,6 +1316,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--filter-concurrency", type=int, default=4)
     parser.add_argument("--filter-timeout-s", type=float, default=12.0)
+    parser.add_argument(
+        "--quote-checks",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="quote every entry buy and exit sell through Jupiter",
+    )
+    parser.add_argument(
+        "--entry-quote-required",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="skip an entry when Jupiter cannot quote the buy",
+    )
+    parser.add_argument("--quote-slippage-bps", type=int, default=50)
+    parser.add_argument("--quote-max-slippage-bps", type=int, default=1000)
+    parser.add_argument("--quote-timeout-s", type=float, default=8.0)
+    parser.add_argument(
+        "--notify",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Telegram notifications on start/pause/open/close/stop",
+    )
     parser.add_argument("--log-level", default="INFO")
     return parser
 
@@ -927,6 +1347,11 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("only --mode paper is allowed")
     if not 0.0 <= args.cabalspy_sample <= 1.0:
         raise SystemExit("--cabalspy-sample must be between 0 and 1")
+    if not 0 <= args.quote_slippage_bps <= args.quote_max_slippage_bps <= 10_000:
+        raise SystemExit(
+            "--quote-slippage-bps must be between 0 and "
+            "--quote-max-slippage-bps, and the maximum at most 10000"
+        )
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -952,6 +1377,12 @@ def main(argv: list[str] | None = None) -> int:
         cabalspy_sample=args.cabalspy_sample,
         filter_concurrency=args.filter_concurrency,
         filter_timeout_s=args.filter_timeout_s,
+        quote_checks=args.quote_checks,
+        entry_quote_required=args.entry_quote_required,
+        quote_slippage_bps=args.quote_slippage_bps,
+        quote_max_slippage_bps=args.quote_max_slippage_bps,
+        quote_timeout_s=args.quote_timeout_s,
+        notify=args.notify,
     )
     env = load_env(args.env_file)
     lane = StreamMigrateLane(config, env)
@@ -961,6 +1392,8 @@ def main(argv: list[str] | None = None) -> int:
         for sig in (signal.SIGINT, signal.SIGTERM):
             with contextlib.suppress(NotImplementedError):
                 loop.add_signal_handler(sig, lane.request_stop)
+        with contextlib.suppress(NotImplementedError, AttributeError):
+            loop.add_signal_handler(signal.SIGUSR1, lane.toggle_pause)
         await lane.run()
 
     asyncio.run(runner())

@@ -11,7 +11,10 @@ The **stream migrate lane** (`src/stream_migrate_lane.py`, rule
 `scanner_pumpfun_amm_migrate_liquidity_v1`) runs in paper on the VPS. It trades
 WSOL-quoted pump.fun migrations with `quoteInPool >= 30 SOL`, 60 s hold, and
 records RugCheck/Helius on every migration; CabalSpy is sampled out pending a
-credit budget. The old channel lane is stopped (`oxmgr app 36`, status
+credit budget. Every buy and sell is quoted through Jupiter, Telegram reports
+start/pause/open/close/stop, and the current sample is
+`output/paper/stream_migrate_v2_quote_gate` (the 4-trade v1 run is the pre-quote
+prefix, never pooled). The old channel lane is stopped (`oxmgr app 36`, status
 `stopped`), and no strategy is authorised for `--mode live`.
 
 ## Retired on evidence
