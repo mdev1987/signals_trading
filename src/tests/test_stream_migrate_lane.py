@@ -197,6 +197,17 @@ class LaneTests(unittest.TestCase):
         self.assertIn("MINT", restored.positions)
         self.assertEqual(restored.positions["MINT"].entry_ts, 1_000_100)
 
+    def test_shutdown_does_not_force_close(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6))
+
+        asyncio.run(self.lane.shutdown())
+
+        self.assertEqual(self.lane.trades, [])
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_000_200)
+        self.assertIn("MINT", restored.positions)
+
 
 class RecorderSamplingTests(unittest.TestCase):
     """CabalSpy bills per call, so sampling must actually skip the request."""

@@ -221,7 +221,8 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
 * Output in the run directory: `trades.jsonl`, `filters.jsonl`, `state.json`,
   `summary.json`.
 * A restart resumes open positions from `state.json` and de-duplicates trades
-  by `(mint, entry_ts)`.
+  by `(mint, entry_ts)`. A clean stop does **not** force-close open positions —
+  a shutdown is not a market event — so they resume on the next start.
 * `--max-seconds 120` is a bounded smoke test. A 90 s smoke run on 2026-12-02
   connected, survived a keepalive reconnect and shut down cleanly; that window
   happened to contain zero migrations. A 240 s run the same day saw 6

@@ -825,14 +825,9 @@ class StreamMigrateLane:
 
     async def shutdown(self) -> None:
         self._stop.set()
-        now = int(time.time() * 1000)
-        for position in list(self.positions.values()):
-            exit_px = pick_exit_price(
-                self.prints.get(position.mint, ()),
-                min(now, position.entry_ts + self.config.horizon_ms),
-                freshness_ms=self.config.freshness_ms,
-            )
-            self._close(position, exit_px, now, "shutdown")
+        # A shutdown is not a market event, so open positions are persisted and
+        # resumed on the next start. If the window already passed while the
+        # lane was down, ``load_state`` closes them as ``resume_expired``.
         self.persist_state()
         self.write_summary(force=True)
         if self._tick_task is not None:
@@ -908,6 +903,10 @@ def main(argv: list[str] | None = None) -> int:
         level=getattr(logging, args.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # httpx logs full request URLs at INFO; the Helius key travels in the query
+    # string, so keep that logger quiet regardless of --log-level.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     config = LaneConfig(
         run_dir=args.run_dir,
         url=args.url,
