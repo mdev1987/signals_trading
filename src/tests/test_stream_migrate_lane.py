@@ -358,10 +358,11 @@ class NotificationFormatTests(unittest.TestCase):
             "P",
             (),
             {
-                "mint": "MINT",
+                "mint": "MINTxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
                 "pool": "pump-amm",
                 "liquidity_sol": 40.0,
                 "entry_px": 1.23e-6,
+                "entry_ts": 1_000_100,
                 "delay_ms": 120,
                 "notional_sol": 0.1,
             },
@@ -372,11 +373,13 @@ class NotificationFormatTests(unittest.TestCase):
             open_count=1,
             max_open=10,
         )
-        self.assertIn("PAPER OPEN", opened)
-        self.assertIn("ok (210.0 ms", opened)
+        self.assertIn("POSITION OPENED", opened)
+        self.assertIn("✅ routed · 210 ms", opened)
+        self.assertIn("solscan.io/token/MINT", opened)
 
         trade = {
-            "mint": "MINT",
+            "mint": "MINTxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "pool": "pump-amm",
             "exit_reason": "horizon",
             "return_pct": 0.25,
             "pnl_sol": 0.02,
@@ -386,7 +389,8 @@ class NotificationFormatTests(unittest.TestCase):
         }
         stats = {"closed": 1, "pnl_sol": 0.02, "win_rate": 1.0}
         closed = format_close_message(trade, stats=stats, open_count=0)
-        self.assertIn("PAPER CLOSE", closed)
+        self.assertIn("POSITION CLOSED", closed)
+        self.assertIn("Horizon mark", closed)
         self.assertIn("+25.0%", closed)
 
 

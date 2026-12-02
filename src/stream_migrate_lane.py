@@ -230,22 +230,63 @@ class Position:
     quote_mint: str = ""
 
 
+_DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
+_REASON_LABELS = {
+    "horizon": ("⏰", "Horizon mark"),
+    "write_off": ("⚠️", "Stale mark · write-off"),
+    "resume_expired": ("♻️", "Resumed · window expired"),
+    "shutdown": ("🔌", "Shutdown"),
+}
+
+
 def _pct(value: float | None, digits: int = 1) -> str:
     if value is None:
         return "n/a"
     return f"{value * 100:+.{digits}f}%"
 
 
+def _price(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    if value != 0 and abs(value) < 1e-4:
+        return f"{value:.4e}"
+    return f"{value:.8f}".rstrip("0").rstrip(".")
+
+
+def _mint_short(mint: str) -> str:
+    return f"{mint[:6]}…{mint[-4:]}" if len(mint) > 12 else mint
+
+
+def _utc(ms: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(ms / 1000))
+
+
+def _duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
 def _quote_status(row: dict[str, Any] | None) -> str:
     if row is None:
-        return "not recorded"
+        return "➖ not recorded"
     if row.get("ok"):
-        detail = f"{row.get('ms')} ms"
-        impact = row.get("price_impact_pct")
-        if impact is not None:
-            detail += f", impact {impact:.2f}%"
-        return f"ok ({detail})"
-    return f"FAILED `{row.get('error')}`"
+        parts = ["✅ routed"]
+        if row.get("ms") is not None:
+            parts.append(f"{row['ms']:.0f} ms")
+        if row.get("router"):
+            parts.append(str(row["router"]))
+        if row.get("slippage_bps") is not None:
+            parts.append(f"{row['slippage_bps']} bps")
+        if row.get("price_impact_pct") is not None:
+            parts.append(f"impact {row['price_impact_pct']:+.2f}%")
+        return " · ".join(parts)
+    return f"❌ failed · `{row.get('error')}`"
 
 
 def format_open_message(
@@ -255,16 +296,23 @@ def format_open_message(
     open_count: int,
     max_open: int,
 ) -> str:
-    return (
-        "🟢 **PAPER OPEN**\n"
-        "\n"
-        f"Mint: `{position.mint}`\n"
-        f"Pool: `{position.pool}`  Liq: `{position.liquidity_sol:.1f} SOL`\n"
-        f"Entry: `{position.entry_px:.9g} SOL`  "
-        f"Delay: `{position.delay_ms} ms`\n"
-        f"Size: `{position.notional_sol:g} SOL`\n"
-        f"Jupiter buy quote: {_quote_status(quote_row)}\n"
-        f"Open: `{open_count}/{max_open}`"
+    return "\n".join(
+        [
+            "🟢 **POSITION OPENED**",
+            _DIVIDER,
+            f"🪙 **Token** · `{_mint_short(position.mint)}`",
+            f"🏊 **Pool** · `{position.pool}`",
+            f"💧 **Liquidity** · `{position.liquidity_sol:.1f} SOL`",
+            "",
+            f"💵 **Entry** · `{_price(position.entry_px)} SOL`",
+            f"⏱️ **Entry delay** · `{position.delay_ms} ms`",
+            f"📦 **Size** · `{position.notional_sol:g} SOL`",
+            f"💱 **Buy quote** · {_quote_status(quote_row)}",
+            _DIVIDER,
+            f"📊 **Open positions** · `{open_count}/{max_open}`",
+            f"🕒 **Opened** · `{_utc(position.entry_ts)}`",
+            f"🔗 [Solscan](https://solscan.io/token/{position.mint})",
+        ]
     )
 
 
@@ -274,18 +322,32 @@ def format_close_message(
     stats: dict[str, Any],
     open_count: int,
 ) -> str:
-    icon = "🟢" if trade["pnl_sol"] > 0 else "🔴"
-    return (
-        f"{icon} **PAPER CLOSE** (`{trade['exit_reason']}`)\n"
-        "\n"
-        f"Mint: `{trade['mint']}`\n"
-        f"Return: `{_pct(trade['return_pct'])}`  "
-        f"PnL: `{trade['pnl_sol']:+.4f} SOL`\n"
-        f"Hold: `{(trade['exit_ts'] - trade['entry_ts']) / 1000:g} s`  "
-        f"Liq: `{trade['liquidity_sol']:.1f} SOL`\n"
-        f"Session: `{stats['closed']}` trades, `{stats['pnl_sol']:+.4f} SOL`, "
-        f"win `{_pct(stats['win_rate'])}`\n"
-        f"Open: `{open_count}`"
+    pnl = float(trade["pnl_sol"])
+    won = pnl > 0
+    icon = "🟢" if won else "🔴"
+    reason_icon, reason_label = _REASON_LABELS.get(
+        str(trade["exit_reason"]), ("ℹ️", str(trade["exit_reason"]))
+    )
+    hold_s = (trade["exit_ts"] - trade["entry_ts"]) / 1000
+    return "\n".join(
+        [
+            f"{icon} **POSITION CLOSED** · {reason_icon} {reason_label}",
+            _DIVIDER,
+            f"🪙 **Token** · `{_mint_short(trade['mint'])}`",
+            f"🏊 **Pool** · `{trade.get('pool', 'n/a')}`",
+            f"💧 **Liquidity** · `{trade['liquidity_sol']:.1f} SOL`",
+            "",
+            f"{'📈' if won else '📉'} **Return** · `{_pct(trade['return_pct'])}`",
+            f"💰 **PnL** · `{pnl:+.4f} SOL`",
+            f"⏱️ **Hold** · `{_duration(hold_s)}`",
+            _DIVIDER,
+            f"📊 **Session** · `{stats['closed']} trades · "
+            f"{stats['pnl_sol']:+.4f} SOL`",
+            f"🎯 **Win rate** · `{_pct(stats['win_rate'])}` · "
+            f"**Median** `{_pct(stats.get('median_return'))}`",
+            f"📂 **Open positions** · `{open_count}`",
+            f"🔗 [Solscan](https://solscan.io/token/{trade['mint']})",
+        ]
     )
 
 
@@ -528,6 +590,7 @@ class StreamMigrateLane:
         self._stop = asyncio.Event()
         self._stop_reason = "signal"
         self._notifier_ready = False
+        self._started_mono = time.monotonic()
         self._tick_task: asyncio.Task[None] | None = None
         self._stats_dirty = True
         self._last_summary = 0.0
@@ -1023,12 +1086,23 @@ class StreamMigrateLane:
         state = "paused" if self.paused else "resumed"
         LOGGER.info("%s (%s)", state, reason)
         self.write_summary(force=True)
+        stats = self.stats()
+        icon = "⏸️" if self.paused else "▶️"
+        title = "ENTRIES PAUSED" if self.paused else "ENTRIES RESUMED"
         self._notify(
-            f"⏸️ **PAPER LANE {state.upper()}**\n\n"
-            f"Rule: `scanner_pumpfun_amm_migrate_liquidity_v1`\n"
-            f"Reason: `{reason}`\n"
-            f"Open positions: `{len(self.positions)}`\n"
-            f"Closed trades: `{len(self.trades)}`"
+            "\n".join(
+                [
+                    f"{icon} **{title}**",
+                    _DIVIDER,
+                    f"📝 **Reason** · `{reason}`",
+                    "🧠 **Rule** · `scanner_pumpfun_amm_migrate_liquidity_v1`",
+                    f"📊 **Open positions** · `{len(self.positions)}`",
+                    f"📈 **Session** · `{stats['closed']} trades · "
+                    f"{stats['pnl_sol']:+.4f} SOL`",
+                    _DIVIDER,
+                    "🧪 Paper only · `SIGUSR1` toggles entries",
+                ]
+            )
         )
 
     async def start_notifier(self) -> None:
@@ -1064,39 +1138,53 @@ class StreamMigrateLane:
             if self.config.entry_quote_required
             else ("recorded" if self.quotes is not None else "off")
         )
-        return (
-            "🚀 **PAPER LANE STARTED**\n"
-            "\n"
-            "Rule: `scanner_pumpfun_amm_migrate_liquidity_v1`\n"
-            f"Run dir: `{self.config.run_dir}`\n"
-            f"Trigger: migration, WSOL quote, `>= {self.config.min_liquidity_sol:g} SOL`\n"
-            f"Entry: first BUY in `{self.config.entry_window_ms / 1000:g} s`, "
-            f"`>= {self.config.min_notional_sol:g} SOL`\n"
-            f"Exit: `{self.config.horizon_ms / 1000:g} s` mark, "
-            f"freshness `{self.config.freshness_ms / 1000:g} s`\n"
-            f"Size: `{self.config.notional_sol:g} SOL`, fee `{self.config.fee * 100:g}%/side`\n"
-            f"Jupiter quote: `{quote_mode}`\n"
-            f"Resumed: `{len(self.positions)}` open, `{len(self.trades)}` closed\n"
-            "\n"
-            "_Paper only. SIGUSR1 pauses/resumes entries._"
+        return "\n".join(
+            [
+                "🚀 **PAPER LANE ONLINE**",
+                _DIVIDER,
+                "🧠 **Rule** · `scanner_pumpfun_amm_migrate_liquidity_v1`",
+                f"📁 **Sample** · `{self.config.run_dir.name}`",
+                "📡 **Source** · PumpAPI websocket",
+                f"🎯 **Trigger** · Migration · WSOL · "
+                f"≥`{self.config.min_liquidity_sol:g} SOL`",
+                f"⚡ **Entry** · First BUY ≤`{self.config.entry_window_ms / 1000:g} s` · "
+                f"≥`{self.config.min_notional_sol:g} SOL`",
+                f"⏳ **Exit** · `{self.config.horizon_ms / 1000:g} s` mark · "
+                f"`{self.config.freshness_ms / 1000:g} s` freshness",
+                f"📦 **Size** · `{self.config.notional_sol:g} SOL` · "
+                f"fee `{self.config.fee * 100:g}%/side`",
+                f"💱 **Jupiter quotes** · `{quote_mode}`",
+                f"♻️ **Resumed** · `{len(self.positions)} open · "
+                f"{len(self.trades)} closed`",
+                _DIVIDER,
+                f"🕒 **Started** · `{_utc(self._started_at)}`",
+                "🧪 Paper only · `SIGUSR1` pauses/resumes entries",
+            ]
         )
 
     def _shutdown_message(self, reason: str) -> str:
         stats = self.stats()
-        pnl = stats["pnl_sol"]
-        return (
-            "🔌 **PAPER LANE STOPPED**\n"
-            "\n"
-            f"Reason: `{reason}`\n"
-            f"Closed: `{stats['closed']}`  Open: `{stats['open']}`  "
-            f"Pending: `{stats['pending']}`\n"
-            f"PnL: `{pnl:+.4f} SOL`\n"
-            f"Win rate: `{_pct(stats['win_rate'])}`  "
-            f"Median: `{_pct(stats['median_return'])}`\n"
-            f"Quotes: entry `{self.quote_ok['entry']}/{self.quote_errors['entry']}` ok/err, "
-            f"exit `{self.quote_ok['exit']}/{self.quote_errors['exit']}` ok/err\n"
-            "\n"
-            "_Open positions were persisted and will resume._"
+        runtime = _duration(time.monotonic() - self._started_mono)
+        return "\n".join(
+            [
+                "🛑 **PAPER LANE STOPPED**",
+                _DIVIDER,
+                f"📝 **Reason** · `{reason}`",
+                f"⏱️ **Runtime** · `{runtime}`",
+                f"📊 **Closed** · `{stats['closed']}` · "
+                f"**Open** `{stats['open']}` · "
+                f"**Pending** `{stats['pending']}`",
+                "",
+                f"💰 **PnL** · `{stats['pnl_sol']:+.4f} SOL`",
+                f"🎯 **Win rate** · `{_pct(stats['win_rate'])}` · "
+                f"**Median** `{_pct(stats['median_return'])}`",
+                f"💱 **Quotes** · entry `{self.quote_ok['entry']}/"
+                f"{self.quote_errors['entry']}` · exit "
+                f"`{self.quote_ok['exit']}/{self.quote_errors['exit']}` "
+                "_(ok/err)_",
+                _DIVIDER,
+                "♻️ Open positions were persisted and will resume",
+            ]
         )
 
     def close_due(self, now_ms: int) -> None:
@@ -1212,6 +1300,8 @@ class StreamMigrateLane:
                 pass
 
     async def run(self) -> None:
+        self._started_mono = time.monotonic()
+        self._started_at = int(time.time() * 1000)
         self.load_state()
         self.persist_state()
         await self.start_notifier()
