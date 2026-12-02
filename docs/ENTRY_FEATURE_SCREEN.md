@@ -103,7 +103,8 @@ add a filter to `scanner_pumpfun_amm`. In particular:
 - an on-chain new-pool trigger is the same market segment;
 - a signal on **established** tokens (where a 15 s collapse to dust is
   structurally rarer) is a different hypothesis and needs its own data and
-  pre-registration.
+  pre-registration. The short-horizon version of that hypothesis was tested on
+  2026-12-02 and killed; see `docs/ESTABLISHED_FEASIBILITY.md`.
 
 Any candidate from this note is hypothesis-generating only. Nothing here is a
 result to trade.
