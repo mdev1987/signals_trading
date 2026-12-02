@@ -151,7 +151,8 @@ src/            source modules, the Telegram bot, and the on-chain feature packa
 src/tests/      pytest/unittest suite
 docs/           method and experiment documentation
 pyproject.toml  project metadata, test paths, and lint config
-oxfile.toml     oxmgr deployment for the Telegram listener
+oxfile.toml     oxmgr deployment for the stream migrate lane
+oxfile.paper-bot.retired.toml  retired Telegram listener (stopped, archival)
 ```
 
 Runtime inputs are not committed: `messages/`, `output/`, `.env`, `config.ini`,
