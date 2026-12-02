@@ -1,7 +1,9 @@
 # `scanner_pumpfun_amm_tp50_quote_guard_070_5s`: pre-registered exit-side variant
 
-Status: **frozen 2026-12-01 (UTC), before any `0.70×` / 5 s trade is
-collected.** Paper only, experiment. Not deployed. This is a **new**
+Status: **closed without a sample, 2026-12-02.** Frozen 2026-12-01 (UTC)
+before any `0.70×` / 5 s trade was collected; never deployed. The strategy was
+retired on the exit-path replay (see the addendum below), so this
+pre-registration has no dataset. Paper only, experiment. This is a **new**
 pre-registration, not a retune of `scanner_pumpfun_amm_tp50_quote_guard` (V2).
 Its sample is never pooled with V2, `scanner_pumpfun_amm_tp50`,
 `scanner_pumpfun_amm_quote50`, `scanner_pumpfun_amm`, or the Stage A

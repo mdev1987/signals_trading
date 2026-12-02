@@ -5,8 +5,9 @@ review brief. This document covers **Stage A only**. Stage B (the gated
 control/treatment paper books) remains blocked until the Stage A dataset and
 report are complete and reviewed.
 
-Status: **implemented, not yet run.** The running
-`scanner_pumpfun_amm_tp50_quote_guard` process was not restarted or modified.
+Status: **implemented and run; closed early 2026-12-02.** The lane ran as the
+sole app from 2026-11-30 22:23 UTC to 2026-12-02 03:56 UTC and was stopped at
+322 observations over 3 UTC days (target 500 / 5 days). See "Result" below.
 
 ## What Stage A answers
 
@@ -185,6 +186,31 @@ Illustrative shape (synthetic, not a result):
 - Paired valid-quote coverage: 100.00% (target 95.00%)
 - UTC days: 1 (target 5)
 ```
+
+## Result (early stop, 2026-12-02)
+
+| metric | value |
+| --- | ---: |
+| started / observation / outcome | 322 / 322 / 322 |
+| incomplete | 0 |
+| paired valid-quote coverage | 100.00 % |
+| PASS | 322 (100 %) |
+| `would_reject` | 0 |
+| exitability ratio median / min | 0.9917 / 0.9074 |
+| dust (`<= 0.01`) | 0 |
+| UTC days | 3 |
+
+The report status is `INCOMPLETE` (322/500 observations, 3/5 days). This is a
+declared **early stop**, not a completed Stage A and not a gate pass. The
+question is answered: entry-time exitability does not separate the eventual
+catastrophes, so Stage B would reject nothing.
+
+The lane's frozen trades closed at **-1.154 SOL** (322 trades, 68.0 % win rate,
+catastrophic 31.4 %, write-offs 0.93 %, integrity `VALID`). The strategy was
+retired on the separate V2 exit-path replay: the sample is approximately flat
+before the 1.25 %/side cost model, and 94 % of catastrophic collapses complete
+inside one 15 s quote interval, so no reactive exit can catch them. Archive:
+`output/paper/stage_a_entry_exitability_final_20261202/` on the VPS.
 
 ## Stage A exit criteria
 
