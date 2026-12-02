@@ -1,0 +1,61 @@
+"""Pin the deployed lane definition in ``oxfile.toml``.
+
+The pre-registration in ``docs/STREAM_MIGRATE_LANE.md`` says v4 changes only
+the exit horizon (60 s -> 30 s) and keeps every v3 entry guard. This test fails
+if the tracked app definition drifts from that contract.
+"""
+
+from __future__ import annotations
+
+import shlex
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _app() -> dict:
+    with (ROOT / "oxfile.toml").open("rb") as handle:
+        payload = tomllib.load(handle)
+    apps = [app for app in payload["apps"] if app["name"] == "stream-migrate"]
+    if len(apps) != 1:
+        raise AssertionError("expected exactly one stream-migrate app")
+    return apps[0]
+
+
+def _flags(app: dict) -> dict[str, str]:
+    argv = shlex.split(app["command"])
+    flags: dict[str, str] = {}
+    for index, token in enumerate(argv[:-1]):
+        if token.startswith("--"):
+            flags[token] = argv[index + 1]
+    return flags
+
+
+class OxfileLaneTests(unittest.TestCase):
+    def test_v4_holds_for_thirty_seconds(self) -> None:
+        flags = _flags(_app())
+        self.assertEqual(flags["--horizon-s"], "30")
+
+    def test_v4_uses_its_own_run_directory(self) -> None:
+        flags = _flags(_app())
+        self.assertTrue(flags["--run-dir"].endswith("stream_migrate_v4_hold30"))
+
+    def test_v4_keeps_the_v3_entry_guards_and_costs(self) -> None:
+        flags = _flags(_app())
+        self.assertEqual(flags["--max-entry-price-impact-pct"], "25")
+        self.assertEqual(flags["--max-entry-price-gap"], "3")
+        self.assertEqual(flags["--min-liquidity-sol"], "30")
+        self.assertEqual(flags["--notional-sol"], "0.1")
+        self.assertEqual(flags["--fee"], "0.0125")
+        self.assertEqual(flags["--entry-window-ms"], "5000")
+        self.assertEqual(flags["--min-notional-sol"], "0.01")
+        self.assertEqual(flags["--freshness-ms"], "60000")
+
+    def test_lane_is_paper_only(self) -> None:
+        self.assertNotIn("--mode", _flags(_app()))
+
+
+if __name__ == "__main__":
+    unittest.main()

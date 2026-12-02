@@ -5,10 +5,11 @@ version = 1
 # Trigger: a WSOL-quoted pump.fun migration (meteora-damm-v2 / pump-amm) with
 # quoteInPool >= 30 SOL. Entry: the first BUY within 5 s, notional >= 0.01 SOL,
 # backed by a Jupiter buy quote that passes the v3 impact/price guards. Exit: a
-# 60 s mark at the last print; a stale print is a -100 % write-off, and the sell
+# 30 s mark at the last print; a stale print is a -100 % write-off, and the sell
 # route is quoted for the live-parity audit. Size 0.1 SOL, fee 1.25 %/side.
 #
-# Pre-registration and evidence: docs/STREAM_MIGRATE_LANE.md.
+# v4 changes only the exit horizon (60 s -> 30 s). Everything else is v3.
+# Pre-registration, checkpoint and decision rule: docs/STREAM_MIGRATE_LANE.md.
 # Paper only: the CLI refuses any mode other than `paper`; it never signs or
 # broadcasts.
 #
@@ -22,17 +23,16 @@ version = 1
 #
 # The run directory is a fixed sample. It resumes from state.json after a
 # restart and de-duplicates trades by (mint, entry_ts). Never point two
-# processes at the same run directory. v3 (`stream_migrate_v3_quote_guard`)
-# stopped at its 50-trade checkpoint on 2026-12-02; v2 (33 trades) and v1
-# (7 trades) are diagnostic and never pooled with it. No active sample until
-# the v4 exit-tail variant is pre-registered.
+# processes at the same run directory. v4 (`stream_migrate_v4_hold30`) is the
+# active 30 s-hold sample, pre-registered 2026-12-02. v3 (50 trades), v2 (33)
+# and v1 (7) are frozen and never pooled with it.
 #
 # The retired Telegram lane is `paper-bot` in ./oxfile.paper-bot.retired.toml
 # and stays stopped.
 
 [[apps]]
 name = "stream-migrate"
-command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v3_quote_guard --min-liquidity-sol 30 --horizon-s 60 --freshness-ms 60000 --entry-window-ms 5000 --min-notional-sol 0.01 --notional-sol 0.1 --fee 0.0125 --max-open 10 --cabalspy-sample 0 --record-min-liquidity-sol 0 --quote-checks --entry-quote-required --quote-slippage-bps 50 --quote-max-slippage-bps 1000 --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --notify"
+command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v4_hold30 --min-liquidity-sol 30 --horizon-s 30 --freshness-ms 60000 --entry-window-ms 5000 --min-notional-sol 0.01 --notional-sol 0.1 --fee 0.0125 --max-open 10 --cabalspy-sample 0 --record-min-liquidity-sol 0 --quote-checks --entry-quote-required --quote-slippage-bps 50 --quote-max-slippage-bps 1000 --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --notify"
 cwd = "/home/mdev/Programming/signals_trading"
 restart_policy = "always"
 max_restarts = 100

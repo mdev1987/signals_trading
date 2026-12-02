@@ -236,6 +236,7 @@ RugCheck (keyless) and Helius are recorded on every migration.
 | `stream_migrate_v1` | stream gate, no quote requirement | pre-quote prefix, 7 closed, never pooled |
 | `stream_migrate_v2_quote_gate` | + mandatory buy quote, retry in window, roundtrip audit | frozen at 33 closed, +0.1491 SOL |
 | `stream_migrate_v3_quote_guard` | v2 + impact ceiling and price-gap guard | checkpoint at 50 closed, −0.0731 SOL, stopped 15:30 UTC |
+| `stream_migrate_v4_hold30` | v3 + 30 s hold instead of 60 s | pre-registered 2026-12-02, paper |
 
 **v3 pre-registration (2026-12-02, before the first trade).** The signal,
 liquidity gate, entry window, size, fee, 60 s horizon, freshness rule and PnL
@@ -274,6 +275,38 @@ rates down ~35–38 % on 5/5 days under both entry rules, and `tail40` down on
 5/5 out-of-window days. It is in-sample; a
 forward test would be `v4 = same lane, 30 s hold`, pre-registered separately and
 never pooled with v2 or v3. No threshold is fixed here.
+
+**v4 pre-registration (2026-12-02, before the first trade).** Everything from v3
+is unchanged — signal, liquidity gate, entry window, `0.01 SOL` minimum entry
+notional, `0.1 SOL` size, `1.25 %`/side fee, `60 s` freshness rule, mandatory buy
+quote with the `25 %` impact ceiling and `3x` price-gap guard, observational
+roundtrip, `--max-open 10`, PnL source. **The only change is the exit horizon:
+30 s instead of 60 s** (`--horizon-s 30`). The mark is still the last print at or
+before `entry + 30 s`; a print older than the freshness rule is a write-off; the
+sell is still quoted for the parity audit; nothing is force-closed.
+
+The point of the sample is the tail, not the mean: the archive found the 30 s
+hold leaves PnL within noise of 60 s but cuts `tail40` by ~35–45 %. The 30 s
+point was chosen in-sample, so this is the forward test.
+
+The checkpoint and decision rule are fixed now:
+
+- **sample**: `output/paper/stream_migrate_v4_hold30`, 10 SOL paper ledger,
+  default sizing. Same rule id, distinct run directory.
+- **checkpoint**: **300 closed trades**, or 72 h after the first entry if fewer
+  arrive first. At the v3 rate (16.3 trades/h) 300 is about 19 h. There is no
+  other stopping point.
+- **primary endpoint**: `tail40` — the share of closed trades with a net return
+  at or below −40 %. Reference points: 16.9 % (archive lane), 15.8 % (archive
+  first-buy), 12.4 % (v3's 50 trades).
+- **promote to a live-readiness review only if** `tail40 <= 12.0 %` **and**
+  PnL > 0 **and** PF ≥ 1.20.
+- **reject if** `tail40 >= 17.0 %` **or** PnL < 0 at the checkpoint.
+- **extend once, to 600 trades**, only if `12.0 % < tail40 < 17.0 %` and
+  PnL ≥ 0. No further extension.
+- `cat`, win rate, median and PF are reported but only `tail40`/PnL/PF decide.
+  Progress messages from the lane are descriptive, not decision points.
+- v4 is never pooled with v1, v2, v3 or the archive. v3 stays frozen at 50.
 
 ## 11. Running it
 
