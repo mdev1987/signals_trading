@@ -234,8 +234,8 @@ RugCheck (keyless) and Helius are recorded on every migration.
 | Run directory | Entry rule | Status |
 |---|---|---|
 | `stream_migrate_v1` | stream gate, no quote requirement | pre-quote prefix, 7 closed, never pooled |
-| `stream_migrate_v2_quote_gate` | + mandatory buy quote, retry in window, roundtrip audit | frozen at 32 closed, +0.1270 SOL |
-| `stream_migrate_v3_quote_guard` | v2 + impact ceiling and price-gap guard | **official sample from 2026-12-02 12:30 UTC** |
+| `stream_migrate_v2_quote_gate` | + mandatory buy quote, retry in window, roundtrip audit | frozen at 33 closed, +0.1491 SOL |
+| `stream_migrate_v3_quote_guard` | v2 + impact ceiling and price-gap guard | **official sample from 2026-12-02 12:27 UTC** |
 
 **v3 pre-registration (2026-12-02, before the first trade).** The signal,
 liquidity gate, entry window, size, fee, 60 s horizon, freshness rule and PnL
@@ -254,7 +254,7 @@ source are unchanged. Only quote acceptance is stricter:
    quote is sell-quoted at entry, but it never gates the entry (a second
    round-trip would add latency and change the timing).
 
-v2 remains the pre-guard reference. Its 32 trades are never pooled with v3.
+v2 remains the pre-guard reference. Its 33 trades are never pooled with v3.
 
 ## 11. Running it
 
@@ -381,8 +381,8 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   lane accepted, so an impact ceiling is part of the same v3 decision. The new
   `roundtrip` row sell-quotes every entry and makes such an unsellable route
   visible without changing the paper PnL.
-* **2026-12-02 12:25 UTC** — v2 frozen at **32 closed, 0 open, +0.1270 SOL**
-  (56.3 % wins, PF 2.26) and archived as the pre-guard reference. v3
+* **2026-12-02 12:27 UTC** — v2 frozen at **33 closed, 0 open, +0.1491 SOL**
+  (57.6 % wins, PF 2.48) and archived as the pre-guard reference. v3
   (`stream_migrate_v3_quote_guard`) starts from zero with the impact ceiling
   (`--max-entry-price-impact-pct 25`) and price-gap guard
   (`--max-entry-price-gap 3`) pre-registered above. Same signal, gate, size,
