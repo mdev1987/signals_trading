@@ -200,6 +200,11 @@ class LaneConfig:
     quote_slippage_bps: int = 50
     quote_max_slippage_bps: int = 1000
     quote_timeout_s: float = 8.0
+    # v3 live-parity guards. 0 disables each guard, which is the v2 behaviour.
+    # Reject a buy route whose own impact estimate is economically void, or one
+    # that prices a different market from the feed print we signalled.
+    max_entry_price_impact_pct: float = 0.0
+    max_entry_price_gap: float = 0.0
     # Telegram lifecycle notifications (start/pause/open/close/stop).
     notify: bool = False
 
@@ -867,20 +872,25 @@ class StreamMigrateLane:
         on the first ``quote_not_ready``.
         """
         opened = False
+        rejection: str | None = None
         for _ in range(8):
             row = await self._quote_entry(
                 pending.mint, entry_ts, self.config.notional_sol
             )
             if row.get("ok"):
-                if self.pending.get(pending.mint) is pending:
-                    self._open(
-                        pending,
-                        entry_ts,
-                        entry_px,
-                        entry_quote=row,
-                    )
-                    opened = True
-                break
+                rejection = self._entry_quote_rejection(row, entry_px)
+                if rejection is None:
+                    if self.pending.get(pending.mint) is pending:
+                        self._open(
+                            pending,
+                            entry_ts,
+                            entry_px,
+                            entry_quote=row,
+                        )
+                        opened = True
+                    break
+            else:
+                rejection = "entry_quote_unavailable"
             if self.pending.get(pending.mint) is not pending:
                 break
             if int(time.time() * 1000) >= pending.expires_ts:
@@ -888,11 +898,34 @@ class StreamMigrateLane:
             await asyncio.sleep(0.4)
         self.quote_inflight.discard(pending.mint)
         if not opened and self.pending.get(pending.mint) is pending:
-            self.skips["entry_quote_unavailable"] += 1
+            reason = rejection or "entry_quote_unavailable"
+            self.skips[reason] += 1
             LOGGER.info(
-                "entry quote unavailable for %s; the entry window closed",
+                "entry quote rejected for %s (%s); the entry window closed",
                 pending.mint,
+                reason,
             )
+
+    def _entry_quote_rejection(
+        self, row: dict[str, Any], entry_px: float
+    ) -> str | None:
+        """Return the v3 guard that rejects a buy route, if any.
+
+        The guards are data-integrity checks, not return filters: a 0.1 SOL
+        order in a >= 30 SOL pool should not show a double-digit impact, and a
+        route should price the market the feed print belongs to.
+        """
+        ceiling = self.config.max_entry_price_impact_pct
+        impact = row.get("price_impact_pct")
+        if ceiling > 0 and impact is not None and impact <= -ceiling:
+            return "entry_quote_impact"
+        gap = self.config.max_entry_price_gap
+        quote_px = row.get("price_sol")
+        if gap > 0 and quote_px and entry_px > 0:
+            ratio = quote_px / entry_px
+            if ratio > gap or ratio * gap < 1.0:
+                return "entry_quote_price_gap"
+        return None
 
     def _open(
         self,
@@ -1446,6 +1479,10 @@ class StreamMigrateLane:
                 "cabalspy_sample": self.config.cabalspy_sample,
                 "quote_checks": self.config.quote_checks,
                 "entry_quote_required": self.config.entry_quote_required,
+                "max_entry_price_impact_pct": (
+                    self.config.max_entry_price_impact_pct
+                ),
+                "max_entry_price_gap": self.config.max_entry_price_gap,
             },
             "stats": self.stats(),
             "updated_at": int(time.time() * 1000),
@@ -1608,6 +1645,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quote-max-slippage-bps", type=int, default=1000)
     parser.add_argument("--quote-timeout-s", type=float, default=8.0)
     parser.add_argument(
+        "--max-entry-price-impact-pct",
+        type=float,
+        default=0.0,
+        help="reject a buy route at or beyond this negative impact (0 = off)",
+    )
+    parser.add_argument(
+        "--max-entry-price-gap",
+        type=float,
+        default=0.0,
+        help="reject a buy quote this many times away from the feed price "
+        "(0 = off)",
+    )
+    parser.add_argument(
         "--notify",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1625,6 +1675,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--cabalspy-sample must be between 0 and 1")
     if args.starting_sol <= 0:
         raise SystemExit("--starting-sol must be positive")
+    if not 0.0 <= args.max_entry_price_impact_pct <= 100.0:
+        raise SystemExit("--max-entry-price-impact-pct must be 0..100")
+    if args.max_entry_price_gap < 0:
+        raise SystemExit("--max-entry-price-gap must be >= 0")
     if not 0 <= args.quote_slippage_bps <= args.quote_max_slippage_bps <= 10_000:
         raise SystemExit(
             "--quote-slippage-bps must be between 0 and "
@@ -1661,6 +1715,8 @@ def main(argv: list[str] | None = None) -> int:
         quote_slippage_bps=args.quote_slippage_bps,
         quote_max_slippage_bps=args.quote_max_slippage_bps,
         quote_timeout_s=args.quote_timeout_s,
+        max_entry_price_impact_pct=args.max_entry_price_impact_pct,
+        max_entry_price_gap=args.max_entry_price_gap,
         notify=args.notify,
     )
     env = load_env(args.env_file)

@@ -229,6 +229,33 @@ RugCheck (keyless) and Helius are recorded on every migration.
 * Live would require `--mode live` **and** `LIVE_TRADING_ENABLED=1`, and the
   operator runs `--execute`; the assistant never signs or broadcasts.
 
+### Samples
+
+| Run directory | Entry rule | Status |
+|---|---|---|
+| `stream_migrate_v1` | stream gate, no quote requirement | pre-quote prefix, 7 closed, never pooled |
+| `stream_migrate_v2_quote_gate` | + mandatory buy quote, retry in window, roundtrip audit | frozen at 32 closed, +0.1270 SOL |
+| `stream_migrate_v3_quote_guard` | v2 + impact ceiling and price-gap guard | **official sample from 2026-12-02 12:30 UTC** |
+
+**v3 pre-registration (2026-12-02, before the first trade).** The signal,
+liquidity gate, entry window, size, fee, 60 s horizon, freshness rule and PnL
+source are unchanged. Only quote acceptance is stricter:
+
+1. **Impact ceiling** — reject when the buy quote's own
+   `price_impact_pct <= -25`. A 0.1 SOL order in a ≥ 30 SOL pool should not
+   show double-digit impact; `-100 %` means the route is economically void.
+2. **Price sanity** — reject when the buy quote price is more than `3x` or less
+   than `1/3x` the feed print. This catches a route to a stale or different
+   market; it is not a return filter.
+3. **Retry** — a rejected or unavailable route is retried every 400 ms inside
+   the 5 s window. Rejections are counted separately as `entry_quote_impact`
+   and `entry_quote_price_gap`.
+4. **Roundtrip stays observational** — the exact raw token amount from the buy
+   quote is sell-quoted at entry, but it never gates the entry (a second
+   round-trip would add latency and change the timing).
+
+v2 remains the pre-guard reference. Its 32 trades are never pooled with v3.
+
 ## 11. Running it
 
 The CLI refuses any mode other than `paper`.
@@ -262,6 +289,11 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   sell-quote the same raw amount, falling back to a sized quote only when the
   entry route never resolved. `summary.json` reports per-side `quotes_ok` /
   `quotes_failed` for `entry`, `roundtrip` and `exit`.
+* v3 guards (off by default so old samples replay unchanged):
+  `--max-entry-price-impact-pct 25` rejects a buy route at or beyond −25 %
+  impact, and `--max-entry-price-gap 3` rejects a quote more than 3× away from
+  the feed print. Rejections increment `entry_quote_impact` /
+  `entry_quote_price_gap` and never open a position.
 * The paper account is a cash ledger: `starting_sol` (default 10 SOL) plus
   realised PnL minus the notional of open positions. Open/close cards show the
   balance before and after the fill, and the startup/stop cards show the
@@ -349,3 +381,10 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   lane accepted, so an impact ceiling is part of the same v3 decision. The new
   `roundtrip` row sell-quotes every entry and makes such an unsellable route
   visible without changing the paper PnL.
+* **2026-12-02 12:25 UTC** — v2 frozen at **32 closed, 0 open, +0.1270 SOL**
+  (56.3 % wins, PF 2.26) and archived as the pre-guard reference. v3
+  (`stream_migrate_v3_quote_guard`) starts from zero with the impact ceiling
+  (`--max-entry-price-impact-pct 25`) and price-gap guard
+  (`--max-entry-price-gap 3`) pre-registered above. Same signal, gate, size,
+  fee, horizon and PnL source; only quote acceptance changed. The v2 directory
+  is kept in place with a `NOTE.md` and is never pooled with v3.

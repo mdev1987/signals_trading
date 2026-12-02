@@ -22,6 +22,7 @@ from stream_migrate_lane import (  # noqa: E402
     WSOL_MINT,
     FilterRecorder,
     LaneConfig,
+    PendingEntry,
     StreamMigrateLane,
     canonical_notional_sol,
     format_close_message,
@@ -360,6 +361,81 @@ class QuoteGateTests(unittest.TestCase):
             lane.handle_raw(json.dumps(migrate()))
             self.assertNotIn("MINT", lane.pending)
             self.assertEqual(lane.skips["paused"], 1)
+
+
+class QuoteGuardTests(unittest.TestCase):
+    """v3 rejects void or off-market buy routes before they can fill."""
+
+    def _lane(self, tmp: str, quotes, **overrides) -> StreamMigrateLane:
+        config = LaneConfig(
+            run_dir=Path(tmp),
+            record_filters=False,
+            quote_checks=True,
+            entry_quote_required=True,
+            quote_timeout_s=0.2,
+            max_entry_price_impact_pct=25.0,
+            max_entry_price_gap=3.0,
+            **overrides,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.quotes = quotes  # type: ignore[assignment]
+        return lane
+
+    @staticmethod
+    def _pending() -> PendingEntry:
+        return PendingEntry(
+            mint="MINT",
+            trigger_ts=1_000_000,
+            expires_ts=1_000_000,
+            liquidity_sol=40.0,
+            pool="pump-amm",
+            mcap_sol=None,
+        )
+
+    def _reject(self, **quote_overrides) -> str | None:
+        row = {"ok": True, "price_sol": 1e-6, "price_impact_pct": -1.0}
+        row.update(quote_overrides)
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = self._lane(tmp, None)
+            return lane._entry_quote_rejection(row, 1e-6)
+
+    def test_void_impact_is_rejected(self) -> None:
+        self.assertEqual(
+            self._reject(price_impact_pct=-100.0), "entry_quote_impact"
+        )
+
+    def test_impact_below_the_ceiling_passes(self) -> None:
+        self.assertIsNone(self._reject(price_impact_pct=-11.0))
+
+    def test_off_market_quote_is_rejected_both_ways(self) -> None:
+        self.assertEqual(
+            self._reject(price_sol=10e-6), "entry_quote_price_gap"
+        )
+        self.assertEqual(
+            self._reject(price_sol=0.01e-6), "entry_quote_price_gap"
+        )
+
+    def test_guarded_entry_does_not_open_and_is_counted(self) -> None:
+        class VoidRoute:
+            async def entry_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=1_000_000,
+                    price_impact_pct=-100.0,
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, VoidRoute())
+            pending = self._pending()
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open(pending, 1_000_000, 1e-6)
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(lane.skips["entry_quote_impact"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
 
 
 class NotificationFormatTests(unittest.TestCase):
