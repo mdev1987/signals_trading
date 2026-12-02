@@ -136,7 +136,10 @@ def is_liquidity_candidate(
     *,
     min_liquidity_sol: float,
     allowed_pools: Iterable[str] = DEFAULT_POOLS,
+    quote_mint: str | None = None,
 ) -> bool:
+    if quote_mint is not None and quote_mint != WSOL_MINT:
+        return False
     return (
         liquidity_sol is not None
         and liquidity_sol >= min_liquidity_sol
@@ -195,6 +198,7 @@ class PendingEntry:
     liquidity_sol: float
     pool: str
     mcap_sol: float | None
+    quote_mint: str = ""
 
 
 @dataclass(slots=True)
@@ -210,6 +214,7 @@ class Position:
     delay_ms: int
     last_px: float
     last_ts: int
+    quote_mint: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -235,19 +240,29 @@ class FilterRecorder:
         self.cabalspy_calls = 0
 
     def schedule(
-        self, mint: str, trigger_ts: int, liquidity_sol: float, pool: str
+        self,
+        mint: str,
+        trigger_ts: int,
+        liquidity_sol: float,
+        pool: str,
+        quote_mint: str | None = None,
     ) -> None:
         if len(self.tasks) >= 256:
             LOGGER.warning("filter recorder backlog full; dropping %s", mint)
             return
         task = asyncio.create_task(
-            self._run(mint, trigger_ts, liquidity_sol, pool)
+            self._run(mint, trigger_ts, liquidity_sol, pool, quote_mint)
         )
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
     async def _run(
-        self, mint: str, trigger_ts: int, liquidity_sol: float, pool: str
+        self,
+        mint: str,
+        trigger_ts: int,
+        liquidity_sol: float,
+        pool: str,
+        quote_mint: str | None = None,
     ) -> None:
         async with self.semaphore:
             started = time.monotonic()
@@ -269,6 +284,7 @@ class FilterRecorder:
                 "trigger_ts": trigger_ts,
                 "liquidity_sol": liquidity_sol,
                 "pool": pool,
+                "quote_mint": quote_mint,
                 "recorded_at": int(time.time() * 1000),
                 "total_ms": round((time.monotonic() - started) * 1000, 1),
                 "rugcheck": _result(rug),
@@ -533,6 +549,7 @@ class StreamMigrateLane:
             return
         liquidity = to_float(event.get("quoteInPool"))
         pool = str(event.get("pool") or "")
+        quote_mint = event.get("quoteMint")
         mcap = to_float(event.get("marketCapSol"))
 
         if (
@@ -540,13 +557,21 @@ class StreamMigrateLane:
             and liquidity is not None
             and liquidity >= self.config.record_min_liquidity_sol
         ):
-            self.recorder.schedule(mint, trigger_ts, liquidity, pool)
+            self.recorder.schedule(
+                mint, trigger_ts, liquidity, pool, quote_mint
+            )
 
+        # The study only priced WSOL-quoted migrations; a non-WSOL
+        # ``quoteInPool`` is not a SOL amount and must never pass the gate.
+        if quote_mint != WSOL_MINT:
+            self.skips["non_wsol_quote"] += 1
+            return
         if not is_liquidity_candidate(
             liquidity,
             pool,
             min_liquidity_sol=self.config.min_liquidity_sol,
             allowed_pools=self.config.allowed_pools,
+            quote_mint=quote_mint,
         ):
             self.skips["liquidity_or_pool"] += 1
             return
@@ -564,6 +589,7 @@ class StreamMigrateLane:
             liquidity_sol=liquidity,
             pool=pool,
             mcap_sol=mcap,
+            quote_mint=str(quote_mint),
         )
         self.pending[mint] = pending
 
@@ -619,6 +645,7 @@ class StreamMigrateLane:
             delay_ms=entry_ts - pending.trigger_ts,
             last_px=entry_px,
             last_ts=entry_ts,
+            quote_mint=pending.quote_mint,
         )
         self.positions[position.mint] = position
         self.prints[position.mint].append((entry_ts, entry_px))
@@ -660,6 +687,7 @@ class StreamMigrateLane:
             "pnl_sol": pnl,
             "liquidity_sol": position.liquidity_sol,
             "pool": position.pool,
+            "quote_mint": position.quote_mint,
             "mcap_sol": position.mcap_sol,
             "delay_ms": position.delay_ms,
             "exit_reason": reason,

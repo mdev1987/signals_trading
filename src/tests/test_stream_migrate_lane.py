@@ -36,6 +36,7 @@ def migrate(**overrides):
         "mint": "MINT",
         "timestamp": 1_000_000,
         "quoteInPool": 40.0,
+        "quoteMint": WSOL_MINT,
         "pool": "pump-amm",
         "priceSol": 1e-6,
         "marketCapSol": 200.0,
@@ -107,6 +108,22 @@ class PrimitiveTests(unittest.TestCase):
         self.assertFalse(
             is_liquidity_candidate(None, "pump-amm", min_liquidity_sol=30.0)
         )
+        self.assertFalse(
+            is_liquidity_candidate(
+                40.0,
+                "pump-amm",
+                min_liquidity_sol=30.0,
+                quote_mint="USDC",
+            )
+        )
+        self.assertTrue(
+            is_liquidity_candidate(
+                40.0,
+                "pump-amm",
+                min_liquidity_sol=30.0,
+                quote_mint=WSOL_MINT,
+            )
+        )
 
     def test_pick_exit_price_honours_freshness(self) -> None:
         prints = [(0, 1.0), (5_000, 2.0)]
@@ -158,6 +175,12 @@ class LaneTests(unittest.TestCase):
         self.feed(migrate(quoteInPool=20.0))
         self.assertNotIn("MINT", self.lane.pending)
         self.assertEqual(self.lane.skips["liquidity_or_pool"], 1)
+
+    def test_non_wsol_quote_is_rejected(self) -> None:
+        # A huge quoteInPool in a non-SOL quote is not 439k SOL of liquidity.
+        self.feed(migrate(quoteMint="USDC", quoteInPool=439_155.0))
+        self.assertNotIn("MINT", self.lane.pending)
+        self.assertEqual(self.lane.skips["non_wsol_quote"], 1)
 
     def test_no_buy_in_window_expires(self) -> None:
         self.feed(migrate())

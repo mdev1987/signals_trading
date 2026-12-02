@@ -218,6 +218,9 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   `--record-min-liquidity-sol` (for example 30) narrows the whole sample, and
   `--no-record-filters` turns recording off entirely. `summary.json` reports
   `filter_credits_spent` and `cabalspy_calls` so spend is auditable.
+* Only **WSOL-quoted** migrations pass the gate. A non-WSOL `quoteInPool` is
+  not a SOL amount, so it is recorded for research but skipped as
+  `non_wsol_quote`; it can never enter.
 * Output in the run directory: `trades.jsonl`, `filters.jsonl`, `state.json`,
   `summary.json`.
 * A restart resumes open positions from `state.json` and de-duplicates trades
