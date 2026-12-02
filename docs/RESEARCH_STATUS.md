@@ -13,8 +13,8 @@ WSOL-quoted pump.fun migrations with `quoteInPool >= 30 SOL`, 60 s hold, and
 records RugCheck/Helius on every migration; CabalSpy is sampled out pending a
 credit budget. Every buy and sell is quoted through Jupiter, Telegram reports
 start/pause/open/close/stop, and the current sample is
-`output/paper/stream_migrate_v2_quote_gate` (the 4-trade v1 run is the pre-quote
-prefix, never pooled). The old channel lane is stopped (`oxmgr app 36`, status
+`output/paper/stream_migrate_v2_quote_gate` (the pre-quote v1 run, 7 trades at
+−0.0814 SOL, is never pooled). The old channel lane is stopped (`oxmgr app 36`, status
 `stopped`), and no strategy is authorised for `--mode live`.
 
 ## Retired on evidence
