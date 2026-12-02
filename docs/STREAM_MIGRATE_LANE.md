@@ -292,7 +292,7 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   (idempotent). Logs go to `~/.local/share/oxmgr/logs/stream-migrate.log`.
   The handover resumed 0 open positions and 4 closed trades, so the sample
   continued without a forced close.
-* **2026-12-02 11:55 UTC** — live-parity update. Entries now require a Jupiter
+* **2026-12-02 08:28 UTC** — live-parity update. Entries now require a Jupiter
   buy quote and exits are sell-quoted, both recorded in `quotes.jsonl`; Telegram
   notifications cover start/pause/open/close/stop. The deployed sample moved to
   `output/paper/stream_migrate_v2_quote_gate` because the quote gate can drop
