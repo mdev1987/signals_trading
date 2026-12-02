@@ -1,8 +1,9 @@
-# Research status — parked 2026-12-02
+# Research status — 2026-12-02
 
-Status: **parked. No lane is running. No new pre-registration is open.**
-This page is the entry point for anyone reopening the project; it records what
-was tested, what failed, and what would have to be true to start again.
+Status: **one new pre-registration open (stream migrate lane); no lane
+running.** The channel strategy remains parked. This page is the entry point
+for anyone reopening the project; it records what was tested, what failed, and
+what would have to be true to start again.
 
 ## What is deployed
 
@@ -22,6 +23,31 @@ Evidence: `SCANNER_EVIDENCE.md`, `ENTRY_EXITABILITY_IMPL.md`,
 `ENTRY_EXITABILITY_STAGE_A.md`, `QUOTE_GUARD_070_5S.md`, `EXIT_POLICY_STUDY.md`.
 Final archive: `output/paper/stage_a_entry_exitability_final_20261202/` on the
 VPS (13 MB: reports, trades/entries/skips/signals, recovery DB, Debot data).
+
+## Positive result — stream migrate lane (`STREAM_MIGRATE_LANE.md`)
+
+New signal source: the PumpAPI websocket, not the Telegram channel. Trigger is
+a **migration** out of the pump.fun bonding curve, gated on
+`quoteInPool >= 30 SOL`, held **60 s**, fees 1.25 %/side, 0.1 SOL.
+
+| day | n | median | win | cat | PF | PnL SOL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 11-18 | 652 | +3.3 % | 58.4 % | 7.4 % | 1.94 | +8.70 |
+| 11-19 | 814 | +6.4 % | 64.9 % | 10.4 % | 1.97 | +11.10 |
+| 11-20 | 791 | +4.0 % | 58.3 % | 18.8 % | 1.18 | +1.59 |
+| 11-21 | 724 | +7.7 % | 64.2 % | 12.3 % | 1.76 | +7.40 |
+| 11-22 | 645 | +5.2 % | 61.1 % | 13.0 % | 1.40 | +3.40 |
+
+**5/5 days positive, +32.19 SOL on 3,626 trades.** The threshold was fixed on
+11-21/22 and confirmed on 11-18/19/20. `create` events are not traded (84.5 %
+have no print at 5 min). The `init_buy >= 1` filter looked strong on one day
+and failed to replicate, so it is not used.
+
+This is a 60 s post-migration pop, right-skewed (median +5 %, mean +12 %), not
+a hold. The external filters (RugCheck/Helius/CabalSpy) take 2–4 s and cannot
+gate the 60 s entry; a 4 s delay cuts the day-19 PnL from +6.17 to +0.58 SOL.
+They can gate a 300 s hold (PF 1.48 at 4 s delay) or be recorded alongside the
+fast lane. **No lane is running yet; the design fork is open.**
 
 ## Tested and negative — do not re-run as if new
 

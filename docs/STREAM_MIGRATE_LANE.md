@@ -1,0 +1,202 @@
+# Stream Migrate Lane — pre-registration
+
+Status: **confirmed on 5/5 days, not deployed.** Paper only.
+
+The Telegram channel is retired. This lane takes its signal from the PumpAPI
+websocket instead: a token that **migrates** out of the pump.fun bonding curve
+into an AMM pool. The three enrichment APIs the operator asked for (RugCheck,
+Helius, CabalSpy) have **no historical state**, so they cannot be backtested;
+they are captured forward by a PIT recorder and are not entry gates until they
+show separation.
+
+## 1. Why a new source
+
+The channel lane was anchored on a card timestamp and measured negative on
+every exit family (`EXIT_POLICY_STUDY.md`). The stream is a different event:
+the migration itself, which happens earlier in the token's life and is
+observable in the archive with no look-ahead.
+
+## 2. Data and PIT rules
+
+* Archive: `/mnt/HDD/PumpAPI_Replay_Zst/<day>/<hour>.jsonl.zst`, 10 days.
+* The stream is time-ordered, so a trigger and its forward trades are read in
+  one pass; no event after the trigger is used to decide the entry.
+* Discovery days: **2026-11-21, 2026-11-22**.
+* Confirmation days (out-of-sample for the threshold): **2026-11-18, 11-19,
+  11-20**.
+* Triggers in the last 16 minutes of an hour file are dropped, because the
+  15-minute forward window would be truncated.
+
+## 3. Trigger
+
+`action == "migrate"`, `quoteMint == WSOL`, `pool in {meteora-damm-v2,
+pump-amm}`.
+
+Observed rate: ~80 migrations/hour (~1.3/min), all WSOL-quoted. `create`
+events are **not** traded: ~34/min and 84.5 % have no print at 5 minutes.
+
+## 4. Gate (pre-registered)
+
+`quoteInPool >= 30 SOL` at the migrate event.
+
+This is the only stream field that separates outcomes. The other stream safety
+fields are non-discriminating on migrations:
+
+* `mintAuthority` / `freezeAuthority` are `null` for every migration.
+* `tokenExtensions` is present for ~94 % of migrations; the no-extension
+  subset is small and is not pre-registered as a gate.
+* `tradersInvolved` is a single constant address (the migration router).
+
+`mcapSol >= 100` is nearly collinear with the liquidity gate and is not added
+separately.
+
+## 5. Entry
+
+* First `buy` print at or after the migrate timestamp, within **5 s**.
+* Canonical notional `>= 0.01 SOL` (`canonical_quote_notional_sol`).
+* Entry price = that print's `priceSol`.
+
+Realism check on 2026-11-21: every liquidity-qualified migration printed its
+first buy within **219 ms** (median 70 ms), and the migrate→first-buy price
+jump was median **0.00 %** (p90 +0.23 %). The entry is not a timing artifact.
+
+## 6. Exit
+
+* Horizon **60 s** from entry.
+* Mark = last trade at/before entry + 60 s, freshness **60 s**.
+* No fresh print = **−100 %** write-off.
+* Return capped at **+999 %**.
+* Costs: **1.25 %/side**, notional **0.1 SOL** (same overlay as the exit
+  study).
+
+The 60 s horizon is the most robust. 300 s and 900 s are positive in aggregate
+but median-negative and tail-driven; the effect is a short post-migration pop,
+not a hold. In the tables, **cat** counts returns ≤ −99 % (a catastrophic
+collapse, not a missing print — the entry print is always inside the 60 s
+window).
+
+## 7. Results
+
+### Discovery (2026-11-21 / 2026-11-22), migrate, 60 s
+
+| day | gate | n | median | win | cat | PF | PnL SOL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 11-21 | liq ≥ 30 | 724 | +7.7 % | 64.2 % | 12.3 % | 1.76 | **+7.40** |
+| 11-21 | liq < 30 | 743 | +6.9 % | 61.9 % | 10.2 % | 1.00 | −1.92 |
+| 11-22 | liq ≥ 30 | 645 | +5.2 % | 61.1 % | 13.0 % | 1.40 | **+3.40** |
+| 11-22 | liq < 30 | 927 | +9.0 % | 62.9 % | 10.0 % | 1.08 | −0.06 |
+
+`init_buy >= 1` looked strong on 11-21 (PF 9.98, 69 trades) but **failed to
+replicate** on 11-22 (PF 1.11, 41 trades). It is not used. This is the reason
+the confirmation days matter.
+
+### Confirmation (2026-11-18 / 11-19 / 11-20)
+
+| day | n | median | win | cat | PF | PnL SOL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 11-18 | 652 | +3.3 % | 58.4 % | 7.4 % | 1.94 | +8.70 |
+| 11-19 | 814 | +6.4 % | 64.9 % | 10.4 % | 1.97 | +11.10 |
+| 11-20 | 791 | +4.0 % | 58.3 % | 18.8 % | 1.18 | +1.59 |
+| **3-day** | **2257** | **+5.1 %** | **60.7 %** | **12.5 %** | **1.62** | **+21.39** |
+
+**All five days are positive** at 60 s: +8.70, +11.10, +1.59, +7.40, +3.40
+SOL, **+32.19 SOL total on 3,626 trades**. The threshold was fixed on
+11-21/22 and the confirmation days were read once, so this is a genuine
+out-of-sample check, not a re-fit.
+
+Caveat: the PnL is right-skewed (median +5.1 %, mean +12.2 %). It is a
+60 s post-migration pop, not a hold. The 300 s and 900 s cells are positive in
+aggregate but median-negative and tail-driven.
+
+### Latency grid (2026-11-19, liq ≥ 30)
+
+Entry at the first BUY at/after `trigger + delay` (within delay + 1 s), exit
+as above. This prices the cost of running RugCheck/Helius/CabalSpy before the
+fill.
+
+| delay | 60 s PF | 60 s PnL | 300 s PF | 300 s PnL |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 ms | 1.53 | +6.17 | 1.78 | +20.31 |
+| 2 s | 1.33 | +2.74 | 1.65 | +14.54 |
+| 4 s | 1.23 | +0.58 | 1.48 | +4.85 |
+
+A 4 s enrichment delay nearly erases the 60 s scalp (+6.17 → +0.58 SOL) but a
+300 s hold still clears costs (PF 1.48). The sample shrinks with delay
+(953 → 420) because the test requires a print inside a 1 s window; live would
+take the next quote, so the count would be higher and the price similar.
+
+## 8. External filters — forward recorder
+
+RugCheck, Helius and CabalSpy expose only current state. There is no way to
+reconstruct their values at a past migration, so a backtest of these filters
+would be look-ahead. The recorder is the only honest evaluation.
+
+At every migrate trigger (before the gate, so the sample is not selected), the
+recorder captures:
+
+| source | fields |
+| --- | --- |
+| RugCheck `/v1/tokens/{mint}/report` | `score`, `score_normalised`, `lpLockedPct`, `totalHolders`, `topHolders` concentration, `risks[].level` |
+| Helius RPC | `getAsset` authorities/mutable, `getTokenLargestAccounts` concentration |
+| CabalSpy `/v1/tokens/{mint}/stats` | smart/KOL/whale holder count, net flow, bundle flag |
+
+Each record is written as one JSONL row with `mint`, `trigger_ts`, the
+snapshot, per-source latency, and an `error` field. The forward return is
+joined from the same stream pass. The recorder never trades and never gates.
+
+Once a filter shows a stable split on the recorded sample, it becomes a
+separate pre-registration, not a silent edit to this gate.
+
+### Latency constraint
+
+Measured on 2026-12-02 against a live mint:
+
+| source | call | latency |
+| --- | --- | ---: |
+| Helius | `getAsset` | ~460 ms |
+| Helius | `getTokenLargestAccounts` | ~1.4 s (sometimes overloaded) |
+| RugCheck | `/v1/tokens/{mint}/report` | 0.45–2.2 s |
+| CabalSpy | `/v1/tokens/stats` | ~4.3 s |
+
+The 60 s edge needs the fill ~70 ms after the migration. A sequential
+enrichment costs 4–6 s, which pushes the entry past the pop. So the external
+APIs **cannot gate the 60 s entry**. They can only (a) be recorded alongside
+the trade, or (b) gate a longer horizon where a few seconds of latency is a
+small fraction of the hold. Any filter that must run before entry needs a
+separate pre-registration with its own latency budget.
+
+This is the main open question for the operator: keep the fast stream gate and
+use the APIs as a research overlay, or move to a longer hold so the APIs can
+act as a real gate. The archive can price the first; only the forward recorder
+can price the second.
+
+## 9. Verdict and design fork
+
+The stream gate is the **first positive, replicating cell in the project**:
+5/5 days, 3,626 trades, PF 1.18–1.97 (≥ 1.40 on four of five days),
++32.19 SOL net.
+
+But the operator's request — gate the entry on RugCheck/Helius/CabalSpy —
+collides with the edge's timing. The 60 s scalp needs the fill within
+milliseconds; the APIs take 2–4 s. Two honest designs:
+
+1. **Fast 60 s lane, APIs recorded.** Enter on the stream gate alone; snapshot
+   the three APIs on every candidate (including rejects) for later analysis.
+   This trades the validated edge and builds the filter dataset.
+2. **Filtered 5 min lane.** Fire the APIs at the trigger, enter ~4 s later if
+   they pass, hold 300 s. Backtested at a 4 s delay: PF 1.48, +4.85 SOL on
+   11-19. Weaker evidence, and the filters themselves are still unvalidated,
+   so they must be recorded before they gate.
+
+Recommendation: **design 1 first** — it is the only design that both trades a
+confirmed edge and collects the data needed to justify the filters. Design 2
+is a separate pre-registration once the recorder shows a stable split.
+
+## 10. Lane
+
+* Rule id: `scanner_pumpfun_amm_migrate_liquidity_v1`.
+* Paper only. No signing, no broadcast.
+* Own recovery snapshot and sample. Never pooled with the frozen lane, TP50,
+  quote-guard, V2, Stage A or `pumpfun_jupiter_compound_v1`.
+* Live would require `--mode live` **and** `LIVE_TRADING_ENABLED=1`, and the
+  operator runs `--execute`; the assistant never signs or broadcasts.
