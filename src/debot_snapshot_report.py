@@ -40,7 +40,7 @@ from typing import Any
 from debot_snapshot import HEATMAP_FILE, RANK_FILE, SNAPSHOTS_FILE
 
 CATASTROPHIC_RETURN = -0.90
-MIN_GROUP = 5
+MIN_GROUP = 10
 
 NUMERIC_FEATURES = (
     "liquidity",
@@ -64,7 +64,6 @@ NUMERIC_FEATURES = (
 BOOLEAN_FEATURES = (
     "is_launched",
     "dev_position_clear",
-    "is_mint_abandoned",
     "has_twitter",
 )
 
@@ -307,8 +306,8 @@ def build_report(
         "features": compare_features(pit_rows, catastrophic),
         "feeds": feed_overlap(
             entry_mints,
-            load_jsonl(rank_path or Path(RANK_FILE)),
-            load_jsonl(heatmap_path or Path(HEATMAP_FILE)),
+            load_jsonl(rank_path or (snapshots_path.parent / RANK_FILE)),
+            load_jsonl(heatmap_path or (snapshots_path.parent / HEATMAP_FILE)),
         ),
         "notes": [
             "Descriptive only: no gate, threshold or bot behaviour changes.",

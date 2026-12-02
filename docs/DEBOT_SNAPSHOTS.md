@@ -39,6 +39,16 @@ is ahead of ours. Treat a negative value as a clock-skew indicator, not as
 proof that the row is fresh; the raw timestamps are in the record so the
 comparison can be redone.
 
+Field caveats observed in the first 163 captures:
+
+- For a token younger than a window, Debot returns the same `percent` for 1m,
+  5m, 1h and 24h (observed identical to full precision). They are one feature,
+  not four.
+- `top10_position` is `0` and `top10_holders` empty for most fresh launches, so
+  concentration carries no information at entry in this sample.
+- `is_mint_abandoned` is a constant `-1`/`1` here; it is excluded from the
+  report's flag comparison because a constant renders as a misleading 100 %.
+
 ## Point-in-time rules
 
 - Append-only JSONL, one record per attempt; a failure is an `error` record,

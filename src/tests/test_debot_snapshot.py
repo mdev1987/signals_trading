@@ -299,3 +299,22 @@ def test_report_coverage_and_split(tmp_path) -> None:
     assert "PIT share" in markdown
     assert "insufficient" not in markdown  # the column says yes/no
     assert "catastrophic" in markdown
+
+
+def test_report_defaults_feed_paths_next_to_snapshots(tmp_path) -> None:
+    run = tmp_path / "run"
+    _write_jsonl(run / "entries.jsonl", [{"mint": "A", "entry_ts_ms": 1_000}])
+    debot_dir = tmp_path / "debot"
+    snapshots = debot_dir / "snapshots.jsonl"
+    _write_jsonl(
+        snapshots,
+        [{"record_type": "snapshot", "mint": "A", "pit": True, "lag_ms": 500}],
+    )
+    _write_jsonl(
+        debot_dir / "rank.jsonl",
+        [{"record_type": "rank", "rows": [{"mint": "A"}, {"mint": "B"}]}],
+    )
+    report = debot_snapshot_report.build_report(run, snapshots)
+    assert report["feeds"]["rank_latest"]["universe"] == 2
+    assert report["feeds"]["rank_latest"]["overlap"] == 1
+    assert report["feeds"]["heatmap"]["universe"] == 0
