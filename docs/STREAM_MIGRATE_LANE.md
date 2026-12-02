@@ -212,15 +212,20 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
 ```
 
 * `--record-filters` (default on) snapshots RugCheck/Helius/CabalSpy for every
-  migration **before** the gate. CabalSpy bills per request (the free test key
-  is 1000 requests), so raise `--record-min-liquidity-sol` (for example 30) or
-  pass `--no-record-filters` to control cost. Recording only liq ≥ 30 selects
-  the sample; record all migrations if the budget allows.
+  migration **before** the gate. CabalSpy bills **10 credits per token call**
+  (`x-credits-charged`), so `--cabalspy-sample 0.1` records it on 10 % of
+  migrations while RugCheck and Helius (free) are recorded on all of them.
+  `--record-min-liquidity-sol` (for example 30) narrows the whole sample, and
+  `--no-record-filters` turns recording off entirely. `summary.json` reports
+  `filter_credits_spent` and `cabalspy_calls` so spend is auditable.
 * Output in the run directory: `trades.jsonl`, `filters.jsonl`, `state.json`,
   `summary.json`.
 * A restart resumes open positions from `state.json` and de-duplicates trades
   by `(mint, entry_ts)`.
 * `--max-seconds 120` is a bounded smoke test. A 90 s smoke run on 2026-12-02
   connected, survived a keepalive reconnect and shut down cleanly; that window
-  happened to contain zero migrations, so it produced no trades.
+  happened to contain zero migrations. A 240 s run the same day saw 6
+  migrations, took 1 entry (liq 67.4 SOL, 476 ms delay) and closed it at
+  +16.2 % (+0.0133 SOL), recording 6 RugCheck/Helius rows with CabalSpy
+  sampled out.
 * The lane never signs or broadcasts.

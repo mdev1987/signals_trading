@@ -34,6 +34,7 @@ import contextlib
 import json
 import logging
 import os
+import random
 import signal
 import sys
 import time
@@ -177,6 +178,9 @@ class LaneConfig:
     max_seconds: float = 0.0
     record_filters: bool = True
     record_min_liquidity_sol: float = 0.0
+    # CabalSpy bills 10 credits per token call. Sample it to stretch a limited
+    # key; RugCheck and Helius are always recorded when the recorder runs.
+    cabalspy_sample: float = 1.0
     filter_concurrency: int = 4
     filter_timeout_s: float = 12.0
     allowed_pools: frozenset[str] = DEFAULT_POOLS
@@ -227,6 +231,8 @@ class FilterRecorder:
             timeout=httpx.Timeout(config.filter_timeout_s)
         )
         self.tasks: set[asyncio.Task[None]] = set()
+        self.credits_spent = 0.0
+        self.cabalspy_calls = 0
 
     def schedule(
         self, mint: str, trigger_ts: int, liquidity_sol: float, pool: str
@@ -245,10 +251,17 @@ class FilterRecorder:
     ) -> None:
         async with self.semaphore:
             started = time.monotonic()
+            record_cabal = (
+                self.config.cabalspy_sample >= 1.0
+                or random.random() < self.config.cabalspy_sample
+            )
+            cab_coro = (
+                self._cabalspy(mint) if record_cabal else _sampled_out()
+            )
             rug, hel, cab = await asyncio.gather(
                 self._rugcheck(mint),
                 self._helius(mint),
-                self._cabalspy(mint),
+                cab_coro,
                 return_exceptions=True,
             )
             row = {
@@ -335,6 +348,10 @@ class FilterRecorder:
             headers={"Accept": "application/json"},
         )
         response.raise_for_status()
+        credits = to_float(response.headers.get("x-credits-charged"))
+        if credits is not None:
+            self.credits_spent += credits
+            self.cabalspy_calls += 1
         payload = response.json()
         data = payload.get("data") or {}
         holders = data.get("total_holders") or {}
@@ -357,6 +374,7 @@ class FilterRecorder:
             "trader_count": len(traders),
             "trader_types": dict(types),
             "market_cap": (data.get("token") or {}).get("market_cap"),
+            "credits": credits,
         }
 
     async def aclose(self) -> None:
@@ -371,6 +389,11 @@ def _result(value: Any) -> dict[str, Any]:
     if isinstance(value, BaseException):
         return {"error": f"{type(value).__name__}: {value}"}
     return value
+
+
+async def _sampled_out() -> dict[str, Any]:
+    """Placeholder for a CabalSpy call skipped by sampling."""
+    return {"skipped": "sampled_out"}
 
 
 # ---------------------------------------------------------------------------
@@ -707,6 +730,12 @@ class StreamMigrateLane:
                 else None
             ),
             "skips": dict(self.skips),
+            "filter_credits_spent": (
+                self.recorder.credits_spent if self.recorder else 0.0
+            ),
+            "cabalspy_calls": (
+                self.recorder.cabalspy_calls if self.recorder else 0
+            ),
             "started_at": self._started_at,
         }
 
@@ -731,6 +760,7 @@ class StreamMigrateLane:
                 "notional_sol": self.config.notional_sol,
                 "fee": self.config.fee,
                 "record_filters": self.config.record_filters,
+                "cabalspy_sample": self.config.cabalspy_sample,
             },
             "stats": self.stats(),
             "updated_at": int(time.time() * 1000),
@@ -856,6 +886,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--record-min-liquidity-sol", type=float, default=0.0
     )
+    parser.add_argument(
+        "--cabalspy-sample",
+        type=float,
+        default=1.0,
+        help="fraction of migrations to snapshot on CabalSpy (10 credits each)",
+    )
     parser.add_argument("--filter-concurrency", type=int, default=4)
     parser.add_argument("--filter-timeout-s", type=float, default=12.0)
     parser.add_argument("--log-level", default="INFO")
@@ -866,6 +902,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.mode != "paper":
         raise SystemExit("only --mode paper is allowed")
+    if not 0.0 <= args.cabalspy_sample <= 1.0:
+        raise SystemExit("--cabalspy-sample must be between 0 and 1")
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -884,6 +922,7 @@ def main(argv: list[str] | None = None) -> int:
         max_seconds=args.max_seconds,
         record_filters=args.record_filters,
         record_min_liquidity_sol=args.record_min_liquidity_sol,
+        cabalspy_sample=args.cabalspy_sample,
         filter_concurrency=args.filter_concurrency,
         filter_timeout_s=args.filter_timeout_s,
     )

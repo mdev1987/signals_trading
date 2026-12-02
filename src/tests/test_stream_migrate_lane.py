@@ -7,6 +7,7 @@ write-off when stale, and the PnL uses the same formula as the exit study.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import tempfile
@@ -19,6 +20,7 @@ if str(SRC_DIR) not in sys.path:
 
 from stream_migrate_lane import (  # noqa: E402
     WSOL_MINT,
+    FilterRecorder,
     LaneConfig,
     StreamMigrateLane,
     canonical_notional_sol,
@@ -194,6 +196,53 @@ class LaneTests(unittest.TestCase):
         restored.load_state(now_ms=1_000_200)
         self.assertIn("MINT", restored.positions)
         self.assertEqual(restored.positions["MINT"].entry_ts, 1_000_100)
+
+
+class RecorderSamplingTests(unittest.TestCase):
+    """CabalSpy bills per call, so sampling must actually skip the request."""
+
+    def _run_recorder(self, sample: float) -> tuple[int, dict]:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = LaneConfig(
+                run_dir=Path(tmp),
+                record_filters=True,
+                cabalspy_sample=sample,
+            )
+            recorder = FilterRecorder(config, {})
+            calls = {"cabalspy": 0}
+
+            async def fake_rug(mint: str) -> dict:
+                return {"ms": 1.0}
+
+            async def fake_hel(mint: str) -> dict:
+                return {"ms": 1.0}
+
+            async def fake_cab(mint: str) -> dict:
+                calls["cabalspy"] += 1
+                return {"ms": 1.0}
+
+            recorder._rugcheck = fake_rug  # type: ignore[assignment]
+            recorder._helius = fake_hel  # type: ignore[assignment]
+            recorder._cabalspy = fake_cab  # type: ignore[assignment]
+
+            asyncio.run(recorder._run("MINT", 1, 40.0, "pump-amm"))
+            asyncio.run(recorder.aclose())
+            row = json.loads(
+                (Path(tmp) / "filters.jsonl").read_text(encoding="utf-8")
+            )
+            return calls["cabalspy"], row
+
+    def test_sample_zero_skips_cabalspy(self) -> None:
+        calls, row = self._run_recorder(0.0)
+        self.assertEqual(calls, 0)
+        self.assertEqual(row["cabalspy"], {"skipped": "sampled_out"})
+        self.assertEqual(row["rugcheck"], {"ms": 1.0})
+        self.assertEqual(row["helius"], {"ms": 1.0})
+
+    def test_sample_one_calls_cabalspy(self) -> None:
+        calls, row = self._run_recorder(1.0)
+        self.assertEqual(calls, 1)
+        self.assertEqual(row["cabalspy"], {"ms": 1.0})
 
 
 if __name__ == "__main__":
