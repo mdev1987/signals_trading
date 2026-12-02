@@ -1021,6 +1021,7 @@ class StreamMigrateLane:
             "mcap_sol": position.mcap_sol,
             "delay_ms": position.delay_ms,
             "exit_reason": reason,
+            "entry_out_amount": position.entry_out_amount,
         }
         self._append_trade(trade)
         self.positions.pop(position.mint, None)

@@ -277,7 +277,9 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   not a SOL amount, so it is recorded for research but skipped as
   `non_wsol_quote`; it can never enter.
 * Output in the run directory: `trades.jsonl`, `filters.jsonl`, `quotes.jsonl`,
-  `state.json`, `summary.json`.
+  `state.json`, `summary.json`. Each closed trade carries `entry_out_amount`
+  (the raw token amount the buy quote returned), so it reconciles exactly with
+  the `roundtrip` and `exit` rows in `quotes.jsonl`.
 * Quote checks (default on): `--entry-quote-required` skips an entry when the
   Jupiter buy route cannot be built; `--no-entry-quote-required` only records
   the route. `--quote-slippage-bps 50 --quote-max-slippage-bps 1000` mirror the

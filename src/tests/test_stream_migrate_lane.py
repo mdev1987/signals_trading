@@ -339,6 +339,7 @@ class QuoteGateTests(unittest.TestCase):
             lane.close_due(1_060_100)
             await asyncio.sleep(0.05)
             self.assertEqual(len(lane.trades), 1)
+            self.assertEqual(lane.trades[0]["entry_out_amount"], 100_000_000_000)
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
