@@ -40,6 +40,24 @@ This analysis is **hypothesis-generating**, not a pre-registered result. The
 `0.70×` / 5 s variant is the pre-registered test of that hypothesis on a new
 sample.
 
+### Addendum 2026-12-02: the 15 s paths look like a cliff, not a slope
+
+The rationale above says the collapse is "a slope, not a single print". The
+V2 probe paths do not support that at 15 s resolution. Of the 150 catastrophic
+trades, **94 %** lose more than `0.50` of executable value in the **single
+15 s interval** before the guard exit (median step `1.078`: median `1.093` on
+the probe before the collapse, `~0.001` on the collapse probe). The "median
+75 s healthy → dust" figure is the time between the last healthy probe and the
+dust probe; it is not evidence of intermediate values, and there are almost
+none.
+
+Consequence: a reactive stop at any cadence slower than the fall observes the
+collapse only after it has happened. The `0.70×` / 5 s variant can help only
+if the fall takes longer than 5 s. The 15 s data cannot resolve that, and the
+prior is now weaker than this document originally stated. The rule below is
+unchanged and still frozen; this addendum changes the expected value, not the
+pre-registration.
+
 ## Pre-registered rule
 
 | item | value |
