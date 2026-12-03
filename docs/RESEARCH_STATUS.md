@@ -1,24 +1,27 @@
-# Research status — 2026-12-02
+# Research status — 2026-12-03
 
-Status: **stream migrate lane running in paper (deployed 2026-12-02); the
-channel strategy remains parked.** This page is the entry point for anyone
-reopening the project; it records what was tested, what failed, and what would
-have to be true to start again.
+Status: **stream migrate lane validated on 5/5 archive days; v4 (30 s hold)
+passed its pre-registered paper checkpoint and is frozen. Nothing is running,
+and no strategy is authorised for live trading.** This page is the entry point
+for anyone reopening the project; it records what was tested, what failed, and
+what would have to be true to start again.
 
 ## What is deployed
 
 The **stream migrate lane** (`src/stream_migrate_lane.py`, rule
-`scanner_pumpfun_amm_migrate_liquidity_v1`) runs in paper on the VPS. It trades
-WSOL-quoted pump.fun migrations with `quoteInPool >= 30 SOL`, 60 s hold, and
-records RugCheck/Helius on every migration; CabalSpy is sampled out pending a
-credit budget. Every buy and sell is quoted through Jupiter, Telegram reports
-start/pause/open/close/stop, and the active sample is
-`output/paper/stream_migrate_v4_hold30` — the pre-registered 30 s-hold variant,
-started 2026-12-02 19:00 UTC with a **300-trade checkpoint**. The v3 sample
-(50 trades, −0.0731 SOL, `NOTE.md`) and the v2 sample (33 trades, +0.1491 SOL)
-are frozen; the pre-quote v1 run (7 closed trades at −0.0814 SOL) is never
-pooled. The old channel lane is stopped (`oxmgr app 36`, status `stopped`), and
-no strategy is authorised for `--mode live`.
+`scanner_pumpfun_amm_migrate_liquidity_v1`) trades WSOL-quoted pump.fun
+migrations with `quoteInPool >= 30 SOL`, records RugCheck/Helius on every
+migration (CabalSpy sampled out pending a credit budget), and quotes every buy
+and sell through Jupiter. The last sample,
+`output/paper/stream_migrate_v4_hold30`, is the pre-registered 30 s-hold
+variant. It reached its **300-trade checkpoint on 2026-12-03**: **+2.0565 SOL,
+PF 1.92, `tail40` 5.0 %**, which passes the pre-registered promote rule
+(`tail40` ≤ 12 %, PnL > 0, PF ≥ 1.20). The lane is now **stopped** and the next
+step is a **live-readiness review**, not live deployment. The v3 sample
+(50 trades, −0.0731 SOL, `NOTE.md`), v2 (33, +0.1491 SOL) and the pre-quote v1
+prefix (7, −0.0814 SOL) are frozen and never pooled. The old channel lane is
+stopped (`oxmgr app 36`, status `stopped`), and no strategy is authorised for
+`--mode live`.
 
 ## Retired on evidence
 
@@ -67,9 +70,17 @@ that helped: PnL statistically unchanged, PF 1.23 → 1.38 (lane entry) or
 1.53 → 1.80 (first-buy entry), both tail rates down ~35–38 % on **5/5 days**
 under both entry rules, and `tail40` down 9.4 → 5.3 % on **5/5 out-of-window
 days** (a weaker regime: `+7.78 SOL` baseline on 4,167 trades). It is
-**in-sample** (chosen from a 15/30/45 grid) and is not deployed; a forward test
-would be `v4 = same lane, 30 s hold`, in its own sample, never pooled with
-v2/v3.
+**in-sample** (chosen from a 15/30/45 grid), so it was pre-registered as
+`v4 = same lane, 30 s hold`, in its own sample, never pooled with v2/v3.
+
+**v4 forward checkpoint (2026-12-03, 300 closed):** **+2.0565 SOL**, PF 1.92,
+64.7 % wins, median +7.14 %, `tail40` **5.0 %** (15), `cat` 1.67 %. That passes
+the pre-registered rule, so v4 is frozen and moves to a **live-readiness
+review**. `tail40` is below v3's 10.0 % at 50 trades, but the difference is not
+significant (Fisher two-sided p = 0.18); it is directionally consistent with
+the archive, not independent proof. Re-marking the same exits at the Jupiter
+quotes, the core cohort (quote/feed ≥ 0.8, 244 trades) is **+1.44 SOL, PF 1.63**,
+so the result is not only the 55-trade quote-dip cohort that carried v3.
 
 ## Tested and negative — do not re-run as if new
 

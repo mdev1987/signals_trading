@@ -1,8 +1,10 @@
 # Stream Migrate Lane — pre-registration
 
-Status: **confirmed on 5/5 days; deployed in paper on 2026-12-02.** Paper only.
-The current deployed sample is `stream_migrate_v2_quote_gate` (Jupiter
-buy/sell quotes + Telegram lifecycle notifications).
+Status: **confirmed on 5/5 days; v4 (30 s hold) passed its pre-registered
+checkpoint on 2026-12-03 and is frozen.** Paper only; no live deployment. The
+last sample is `stream_migrate_v4_hold30` (300 closed trades, +2.0565 SOL).
+Jupiter buy/sell quotes and Telegram lifecycle notifications are part of the
+lane.
 
 The Telegram channel is retired. This lane takes its signal from the PumpAPI
 websocket instead: a token that **migrates** out of the pump.fun bonding curve
@@ -236,7 +238,7 @@ RugCheck (keyless) and Helius are recorded on every migration.
 | `stream_migrate_v1` | stream gate, no quote requirement | pre-quote prefix, 7 closed, never pooled |
 | `stream_migrate_v2_quote_gate` | + mandatory buy quote, retry in window, roundtrip audit | frozen at 33 closed, +0.1491 SOL |
 | `stream_migrate_v3_quote_guard` | v2 + impact ceiling and price-gap guard | checkpoint at 50 closed, −0.0731 SOL, stopped 15:30 UTC |
-| `stream_migrate_v4_hold30` | v3 + 30 s hold instead of 60 s | running since 2026-12-02 19:00 UTC, 300-trade checkpoint |
+| `stream_migrate_v4_hold30` | v3 + 30 s hold instead of 60 s | **checkpoint passed**: 300 closed, +2.0565 SOL, PF 1.92, `tail40` 5.0 %; frozen 2026-12-03 |
 
 **v3 pre-registration (2026-12-02, before the first trade).** The signal,
 liquidity gate, entry window, size, fee, 60 s horizon, freshness rule and PnL
@@ -307,6 +309,52 @@ The checkpoint and decision rule are fixed now:
 - `cat`, win rate, median and PF are reported but only `tail40`/PnL/PF decide.
   Progress messages from the lane are descriptive, not decision points.
 - v4 is never pooled with v1, v2, v3 or the archive. v3 stays frozen at 50.
+
+**v4 checkpoint (2026-12-03 20:53 UTC, 300 closed).** The 300th trade closed at
+20:53:47 UTC and the lane was stopped at 21:53 UTC with 306 closed. The first
+300 closes are the decision sample; the six later trades (+0.0206 SOL) are
+descriptive only and are excluded.
+
+| metric | v4 checkpoint | rule |
+| --- | ---: | --- |
+| closed | 300 | 300 |
+| PnL | **+2.0565 SOL** | > 0 |
+| PF | **1.92** | ≥ 1.20 |
+| `tail40` | **5.0 %** (15) | ≤ 12.0 % |
+| `cat` | 1.67 % (5) | report only |
+| win | 64.7 % | report only |
+| median / mean | +7.14 % / +9.56 % | report only |
+| p10 / p90 | −17.95 % / +36.61 % | report only |
+| worst / best | −100 % / +797.4 % | report only |
+
+**The pre-registered rule passes on all three conditions**, so v4 moves to a
+live-readiness review. It is **not** authorised for live trading.
+
+- Per day: 12-02 58 trades, +0.3012 SOL, `tail40` 3.4 %; 12-03 242 trades,
+  +1.7552 SOL, `tail40` 5.4 %. Both days positive and below the 12 % bar.
+- All 300 exits are `horizon` at exactly 30.0 s. Entry delay median 85 ms,
+  p90 896 ms, max 3,200 ms; liquidity 31.7–98.2 SOL.
+- The 15 trades at or below −40 % sum to **−1.2594 SOL**; the other 285 sum to
+  **+3.3159 SOL**. All 15 are real prints: five collapsed to ~1e-11 SOL (the
+  −100 % marks), the rest fell 40–96 %. No freshness write-offs; nothing was
+  force-closed.
+- Quote audit (full 306-trade run): entry 510 ok / 81 `quote_not_ready` retries,
+  `roundtrip` 306/306, `exit` 306/306. Skips: 2,185 liquidity/pool, 205
+  non-WSOL, 184 impact guard, 17 price-gap guard, 5 entry-window expiry. Ten
+  Telegram sends failed (timeouts / connect errors) and are best-effort only;
+  the lane did not restart.
+- **Interpretation.** `tail40` 5.0 % is below v3's 10.0 % at 50 trades, but the
+  difference is **not significant** (Fisher two-sided p = 0.18). The forward
+  sample is directionally consistent with the archive, not proof of the tail cut
+  on its own. Live `cat` (1.7 %) is far below the archive's 7.9 %, so `tail40`
+  remains the only live-to-archive comparable tail metric.
+- **Quote parity.** Re-marking the same 300 exits at the Jupiter entry/exit quote
+  prices gives +5.2133 SOL, but 55 entries quoted at ≤ 0.8× the feed print
+  contribute +3.87 SOL of it — the same quote-dip cohort that carried v3.
+  Excluding them, the 244-entry core is **+1.4398 SOL (PF 1.63)** quote-marked
+  vs +1.7782 SOL feed-marked, `tail40` 5.3 %. The core stays positive, so the
+  paper result is not purely a quote artifact; the live case should be read from
+  the core cohort, not the +5.21 headline.
 
 ## 11. Running it
 
@@ -482,3 +530,14 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   write-off. All 123 exits are `horizon` at exactly 30 s; 205 entry quotes,
   123/123 roundtrip and exit quotes OK; 0 Telegram failures, 0 restarts.
   Continue to the 300-trade checkpoint.
+* **2026-12-03 20:53 UTC** — **v4 checkpoint reached** (300th close at
+  20:53:47 UTC). The lane kept running while the sample was audited and was
+  stopped at **21:53 UTC with 306 closed, 0 open, +2.0771 SOL**. The decision
+  sample is the first 300 closes: **+2.0565 SOL**, PF **1.92**, 64.7 % wins,
+  median +7.14 %, `tail40` **5.0 %** (15), `cat` 1.67 % (5), p10 −17.95 %,
+  worst −100 %, best +797.4 %. The rule passes (`tail40` ≤ 12 %, PnL > 0,
+  PF ≥ 1.20); the sample is frozen and moves to a live-readiness review, not
+  to live. The six post-checkpoint trades (+0.0206 SOL) are descriptive only.
+  Quote-marked parity and the core/low-ratio split are in section 10. Telegram
+  had ten best-effort send failures in the later part of the run; the lane
+  itself did not restart.
