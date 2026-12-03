@@ -474,3 +474,11 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   `horizon_ms = 30000`, `freshness_ms = 60000`, the v3 entry guards, 10 SOL
   ledger, 0 closed, 0 open. The checkpoint is 300 closed trades or 72 h from
   start (current deadline 2026-12-05 19:00 UTC).
+* **2026-12-03 06:40 UTC** — **v4 interim (descriptive, not a decision point).**
+  123 closed, **+0.6003 SOL**, PF 1.67, 62.6 % wins, median +6.97 %,
+  `tail40` **4.1 %** (5 trades), `cat` 0.8 %, p10 −19.5 %, balance
+  10.6003 SOL. The v3 live sample at 50 was `tail40` 10.0 %. The worst trade is
+  a genuine print collapse (−100 %, entry 1.6e-6 → exit 7.7e-11), not a
+  write-off. All 123 exits are `horizon` at exactly 30 s; 205 entry quotes,
+  123/123 roundtrip and exit quotes OK; 0 Telegram failures, 0 restarts.
+  Continue to the 300-trade checkpoint.
