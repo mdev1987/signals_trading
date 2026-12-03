@@ -572,6 +572,7 @@ class _FakeLiveExecutor:
         execute_error: LiveExecutionError | None = None,
         entry_fill: LiveFill | None = None,
         exit_fill: LiveFill | None = None,
+        fee_sol: float | None = None,
     ) -> None:
         self.entry = entry
         self.exit_order = exit_order
@@ -580,6 +581,7 @@ class _FakeLiveExecutor:
         self.execute_error = execute_error
         self.entry_fill = entry_fill
         self.exit_fill = exit_fill
+        self.fee_sol = fee_sol
         self.prepare_buy_calls: list[tuple[str, float]] = []
         self.prepare_sell_calls: list[tuple[str, int]] = []
         self.executed: list[str] = []
@@ -619,8 +621,14 @@ class _FakeLiveExecutor:
         self.reconciled.append(signature)
         return self.reconcile_state
 
+    async def transaction_fee(self, signature: str | None) -> float | None:
+        return self.fee_sol
+
     async def token_balance_raw(self, mint: str) -> int:
         return 0
+
+    async def close(self) -> None:
+        return None
 
 
 def _prepared_order(
@@ -952,6 +960,144 @@ class LiveLaneTests(unittest.TestCase):
             self.assertEqual(
                 restored.live_blocked_reason, "resumed_open_position"
             )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_fees_are_subtracted_and_latency_is_recorded(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane._live_balance = 1.0
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                ),
+                fee_sol=0.00001,
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            lane.close_due(1_060_201)
+            await asyncio.sleep(0.1)
+
+            trade = lane.trades[0]
+            self.assertAlmostEqual(trade["entry_fee_sol"], 0.00001)
+            self.assertAlmostEqual(trade["exit_fee_sol"], 0.00001)
+            self.assertAlmostEqual(trade["fees_sol"], 0.00002)
+            self.assertTrue(trade["fees_known"])
+            self.assertAlmostEqual(trade["pnl_sol"], 0.01 - 0.00002)
+            expected_ret = (0.03 - 0.00001) / (0.02 + 0.00001) - 1.0
+            self.assertAlmostEqual(trade["return_pct"], expected_ret)
+            self.assertFalse(trade["partial"])
+            self.assertAlmostEqual(lane._live_balance or 0.0, 1.00998)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_jito_tip_is_counted_in_the_fee(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_jito_tip_lamports=1_000_000)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                ),
+                fee_sol=0.00001,
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            lane.close_due(1_060_201)
+            await asyncio.sleep(0.1)
+
+            trade = lane.trades[0]
+            self.assertAlmostEqual(trade["entry_fee_sol"], 0.00101)
+            self.assertAlmostEqual(trade["fees_sol"], 0.00202)
+            self.assertTrue(trade["fees_known"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_wallet_drift_blocks_entries_until_reconciled(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(balance=1.0)
+            lane.live = fake  # type: ignore[assignment]
+            lane._live_starting_balance = 1.0
+            lane._started_at = 0
+            fake.balance = 0.5
+            await lane._reconcile_wallet()
+            self.assertTrue(lane.wallet_mismatch)
+            self.assertEqual(lane.live_blocked_reason, "wallet_mismatch")
+
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            self.assertEqual(fake.prepare_buy_calls, [])
+            self.assertEqual(lane.skips["live_blocked"], 1)
+
+            fake.balance = 1.0
+            await lane._reconcile_wallet()
+            self.assertFalse(lane.wallet_mismatch)
+            self.assertIsNone(lane.live_blocked_reason)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_stop_closes_open_live_positions(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                ),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            self.assertIn("MINT", lane.positions)
+
+            await lane.shutdown()
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(len(lane.trades), 1)
+            self.assertEqual(lane.trades[0]["exit_reason"], "stop")
+            self.assertEqual(fake.executed, ["entry", "exit"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_stop_keeps_a_position_it_cannot_sell(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                exit_order=LiveExecutionError(
+                    "live_exit_prepare_failed", "no route"
+                ),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+
+            await lane.shutdown()
+            self.assertIn("MINT", lane.positions)
+            self.assertEqual(lane.trades, [])
+            self.assertEqual(fake.executed, ["entry"])
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))

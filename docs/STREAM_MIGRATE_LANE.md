@@ -460,13 +460,28 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   `POST /execute`. A timeout is reconciled through `getSignatureStatuses`; if
   the outcome is still unknown, new entries are blocked rather than retried.
 * The exit at the horizon sells the exact raw `entry_out_amount` through
-  `prepare_sell_raw`, not a float token size. PnL is executed SOL in/out; the
-  paper 1.25 %/side overlay is not applied. Failed exits retry every
-  `--live-close-retry-s` (default 5 s) while the position is known.
+  `prepare_sell_raw`, not a float token size. PnL is `(exit − exit_fee) −
+  (entry + entry_fee)` from the executed amounts; the paper 1.25 %/side overlay
+  is not applied. Fees come from `getTransaction.meta.fee` (priority fee
+  included) and a failed lookup sets `fees_known=false` rather than counting
+  zero. Failed exits retry every `--live-close-retry-s` (default 5 s) while the
+  position is known.
+* Every fill records `sign_ms` and `broadcast_ms` beside the quote
+  `latency_ms`, and the intent journal stores the same, so order → signed →
+  broadcast latency is separable from feed → quote latency.
 * `flock` on `lane.lock` refuses a second process on the same run directory.
   On restart, confirmed entries/exits are recovered from the journal; any
-  unresolved broadcast blocks entries until the wallet is reconciled, and
-  `SIGTERM` persists the position without forcing a sale.
+  unresolved broadcast blocks entries until the wallet is reconciled.
+* `SIGTERM` runs a bounded close-only pass (`--live-close-on-stop`, default on,
+  `--live-stop-close-s` default 30 s) before shutting down. A position it
+  cannot sell — or any unresolved broadcast — is persisted and resumed on the
+  next start; `--no-live-close-on-stop` keeps the old persist-only behaviour.
+* `--live-reconcile-interval-s` (default 300 s) compares the chain balance with
+  the process ledger (start balance ± realised fills − open entry costs). Drift
+  beyond `--live-wallet-drift-sol` (default 0.05 SOL) blocks new entries and
+  sends an alert; the block clears when the drift returns inside tolerance.
+  Token-account rent and a Jito tip are not part of the executed swap amount,
+  so a small unexplained drift is expected.
 * `summary.json` reports `mode` and `live_blocked_reason`. Open/close cards use
   the wallet balance before/after the executed fill.
 
@@ -593,3 +608,13 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   Quote-marked parity and the core/low-ratio split are in section 10. Telegram
   had ten best-effort send failures in the later part of the run; the lane
   itself did not restart.
+* **2026-12-03 23:18–23:25 UTC (host clock)** — **paper smoke of the live
+  adapter on the VPS**, paper mode only, `--no-record-filters --no-notify`.
+  The 120 s run at the v4 gate (`--min-liquidity-sol 30`) connected, recorded
+  one non-WSOL skip and shut down cleanly with no candidate. A 240 s run with
+  the gate relaxed to 0 took two entries and one horizon exit
+  (+0.0008 SOL), and rejected three entries on `entry_quote_impact`; all
+  quote/exit paths and the clean `SIGTERM` shutdown worked. Throwaway
+  directories `output/paper/smoke_20261204_adapter*` are diagnostic and never
+  pooled. Live was not enabled: the host `.env` has no `LIVE_TRADING_ENABLED=1`
+  and no `SOLANA_PRIVATE_KEY`.

@@ -180,7 +180,11 @@ class LiveFill:
     quote: FillQuote
     latency_ms: int | None = None
     fee_sol: float = 0.0
+    fee_known: bool = False
     confirmed_at_ms: int | None = None
+    sign_ms: int | None = None
+    broadcast_ms: int | None = None
+    fill_ratio: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -693,15 +697,19 @@ class LiveSolanaExecutor:
         The migrate lane uses it to persist the signature, so a timeout can be
         reconciled instead of retried.
         """
+        started = time.perf_counter()
         signed = self._sign(prepared.transaction_b64)
+        sign_ms = int((time.perf_counter() - started) * 1000)
         signature = self._signature(signed)
         if before_broadcast is not None:
             result = before_broadcast(prepared, signed, signature)
             if inspect.isawaitable(result):
                 await result
+        broadcast_started = time.perf_counter()
         result = await self._post_execute(
             signed, prepared.request_id, action=prepared.action
         )
+        broadcast_ms = int((time.perf_counter() - broadcast_started) * 1000)
         in_raw = self._amount(
             result, "inputAmountResult"
         ) or prepared.in_amount
@@ -711,9 +719,15 @@ class LiveSolanaExecutor:
         if prepared.side == "buy":
             size = out_raw / (10**prepared.token_decimals)
             value_sol = in_raw / LAMPORTS_PER_SOL
+            fill_ratio = (
+                out_raw / prepared.out_amount if prepared.out_amount else None
+            )
         else:
             size = in_raw / (10**prepared.token_decimals)
             value_sol = out_raw / LAMPORTS_PER_SOL
+            fill_ratio = (
+                in_raw / prepared.in_amount if prepared.in_amount else None
+            )
         if size <= 0 or value_sol <= 0:
             raise LiveExecutionError("live_zero_fill", "executed amounts are zero")
         quote = FillQuote(
@@ -742,6 +756,9 @@ class LiveSolanaExecutor:
             quote=quote,
             latency_ms=prepared.latency_ms,
             confirmed_at_ms=int(time.time() * 1000),
+            sign_ms=sign_ms,
+            broadcast_ms=broadcast_ms,
+            fill_ratio=fill_ratio,
         )
 
     async def _rpc(self, method: str, params: list[Any]) -> Any:
@@ -815,6 +832,39 @@ class LiveSolanaExecutor:
             "confirmation_status": confirmation,
             "slot": status.get("slot"),
         }
+
+    async def transaction_fee(self, signature: str | None) -> float | None:
+        """Return the fee paid by a confirmed transaction, best effort.
+
+        ``meta.fee`` is the total fee charged by the cluster, including the
+        priority fee. A Jito tip is a transfer instruction and is not included;
+        the canary audit reports it separately if a tip is configured.
+        """
+        if not signature:
+            return None
+        try:
+            result = await self._rpc(
+                "getTransaction",
+                [
+                    signature,
+                    {
+                        "encoding": "jsonParsed",
+                        "commitment": "confirmed",
+                        "maxSupportedTransactionVersion": 0,
+                    },
+                ],
+            )
+        except LiveExecutionError:
+            return None
+        if not isinstance(result, dict):
+            return None
+        meta = result.get("meta")
+        fee = meta.get("fee") if isinstance(meta, dict) else None
+        try:
+            lamports = int(fee)
+        except (TypeError, ValueError):
+            return None
+        return max(0.0, lamports / LAMPORTS_PER_SOL)
 
     async def reconcile(self, signature: str | None) -> str:
         """Classify a broadcast whose outcome is not known."""

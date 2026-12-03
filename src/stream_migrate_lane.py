@@ -232,6 +232,16 @@ class LaneConfig:
     live_priority_fee_lamports: int | None = None
     live_jito_tip_lamports: int | None = None
     live_close_retry_s: float = 5.0
+    # Close open positions on SIGTERM, bounded by ``live_stop_close_s``. This
+    # is live-only; paper keeps its persisted, resumable positions.
+    live_close_on_stop: bool = True
+    live_stop_close_s: float = 30.0
+    # Wallet-vs-ledger drift tolerated before entries are blocked. Token-account
+    # rent and a Jito tip are not part of the executed swap amount, so a little
+    # unexplained drift is normal; a real double-spend or missing sale is far
+    # larger than this.
+    live_wallet_drift_sol: float = 0.05
+    live_reconcile_interval_s: float = 300.0
 
 
 @dataclass(slots=True)
@@ -266,6 +276,11 @@ class Position:
     signal_px: float | None = None
     entry_value_sol: float | None = None
     entry_signature: str | None = None
+    entry_fee_sol: float = 0.0
+    entry_fee_known: bool = False
+    entry_sign_ms: int | None = None
+    entry_broadcast_ms: int | None = None
+    entry_fill_ratio: float | None = None
     exit_attempts: int = 0
     exit_last_attempt_ms: int = 0
 
@@ -645,6 +660,9 @@ class StreamMigrateLane:
         self._live_lock_handle: Any | None = None
         self._live_close_tasks: set[str] = set()
         self._last_broadcast_signature: str | None = None
+        self.wallet_drift_sol: float | None = None
+        self.wallet_mismatch: bool = False
+        self._last_live_reconcile = 0.0
         if config.mode == "live":
             self.live_config = live_config_from_env(
                 env,
@@ -837,6 +855,11 @@ class StreamMigrateLane:
                 signal_px=price_sol,
                 entry_value_sol=value_sol,
                 entry_signature=signature,
+                entry_fee_sol=float(row.get("fee_sol") or 0.0),
+                entry_fee_known=bool(row.get("fee_known")),
+                entry_sign_ms=row.get("sign_ms"),
+                entry_broadcast_ms=row.get("broadcast_ms"),
+                entry_fill_ratio=row.get("fill_ratio"),
             )
             self.prints[mint].append((at, price_sol))
             self.live_blocked_reason = (
@@ -1218,6 +1241,86 @@ class StreamMigrateLane:
         except LiveExecutionError as exc:
             LOGGER.warning("live balance refresh failed: %s", exc.reason)
 
+    def _ledger_balance(self) -> float:
+        """Expected wallet balance from this process's live ledger.
+
+        Trades and positions that predate ``_started_at`` are excluded from the
+        cost side: their SOL was already spent when the startup balance was
+        read. A position resumed from disk therefore contributes only its exit
+        proceeds, not a full entry cost it never paid in this process.
+        """
+        start = (
+            self._live_starting_balance
+            if self._live_starting_balance is not None
+            else self.config.starting_sol
+        )
+        realised = 0.0
+        for trade in self.trades:
+            if not trade.get("live"):
+                continue
+            if int(trade.get("exit_ts") or 0) < self._started_at:
+                continue
+            exit_net = float(trade.get("exit_value_sol") or 0.0) - float(
+                trade.get("exit_fee_sol") or 0.0
+            )
+            entry_cost = float(trade.get("entry_value_sol") or 0.0) + float(
+                trade.get("entry_fee_sol") or 0.0
+            )
+            if int(trade.get("entry_ts") or 0) >= self._started_at:
+                realised += exit_net - entry_cost
+            else:
+                realised += exit_net
+        deployed = sum(
+            float(p.entry_value_sol or p.notional_sol)
+            + float(p.entry_fee_sol or 0.0)
+            for p in self.positions.values()
+            if p.entry_ts >= self._started_at
+        )
+        return start + realised - deployed
+
+    async def _reconcile_wallet(self) -> None:
+        """Compare the on-chain wallet with the live ledger and block on drift."""
+        if self.live is None:
+            return
+        try:
+            chain = await self.live.sol_balance()
+        except LiveExecutionError as exc:
+            LOGGER.warning("live wallet reconcile failed: %s", exc.reason)
+            return
+        self._live_balance = chain
+        self.wallet_drift_sol = chain - self._ledger_balance()
+        if abs(self.wallet_drift_sol) > self.config.live_wallet_drift_sol:
+            if not self.wallet_mismatch:
+                self.wallet_mismatch = True
+                self.live_blocked_reason = (
+                    self.live_blocked_reason or "wallet_mismatch"
+                )
+                LOGGER.error(
+                    "live wallet mismatch: chain=%.6f ledger=%.6f drift=%+.6f",
+                    chain,
+                    self._ledger_balance(),
+                    self.wallet_drift_sol,
+                )
+                self._notify(
+                    "\n".join(
+                        [
+                            "⚠️ **LIVE WALLET MISMATCH**",
+                            _DIVIDER,
+                            f"💳 **Chain** · `{chain:.6f} SOL`",
+                            f"📒 **Ledger** · `{self._ledger_balance():.6f} SOL`",
+                            f"📐 **Drift** · `{self.wallet_drift_sol:+.6f} SOL`",
+                            "🛑 Entries are blocked; reconcile the wallet.",
+                        ]
+                    )
+                )
+        elif self.wallet_mismatch:
+            self.wallet_mismatch = False
+            if self.live_blocked_reason == "wallet_mismatch":
+                self.live_blocked_reason = None
+            LOGGER.info(
+                "live wallet reconciled: drift=%+.6f SOL", self.wallet_drift_sol
+            )
+
     def _intent_id(self, prepared: PreparedOrder) -> str:
         return (
             f"{prepared.mint}:{prepared.quoted_at_ms}:{prepared.action}"
@@ -1376,7 +1479,27 @@ class StreamMigrateLane:
             quote=quote,
             latency_ms=prepared.latency_ms,
             confirmed_at_ms=int(time.time() * 1000),
+            fill_ratio=1.0,
         )
+
+    async def _attach_fee(self, fill: LiveFill) -> LiveFill:
+        """Best-effort fee lookup; a failure leaves ``fee_sol`` at zero.
+
+        A configured Jito tip is a transfer instruction, so ``meta.fee`` does
+        not include it. Add it explicitly; if the base fee lookup failed the
+        total is still marked unknown rather than understated as complete.
+        """
+        if self.live is None or not fill.signature:
+            return fill
+        tip = float(self.config.live_jito_tip_lamports or 0) / 1_000_000_000
+        fee = await self.live.transaction_fee(fill.signature)
+        if fee is not None:
+            fill.fee_sol = fee + tip
+            fill.fee_known = True
+        elif tip > 0:
+            fill.fee_sol = tip
+            fill.fee_known = False
+        return fill
 
     async def _reconcile_broadcast(
         self, prepared: PreparedOrder
@@ -1430,6 +1553,7 @@ class StreamMigrateLane:
             fill = await self.live.execute_prepared(
                 prepared, before_broadcast=self._journal_broadcast
             )
+            fill = await self._attach_fee(fill)
         except LiveExecutionError as exc:
             ambiguous = exc.reason in {
                 "live_execute_timeout",
@@ -1441,6 +1565,8 @@ class StreamMigrateLane:
             state = "failed"
             if ambiguous:
                 state, recovered = await self._reconcile_broadcast(prepared)
+                if recovered is not None:
+                    recovered = await self._attach_fee(recovered)
             event = (
                 "confirmed"
                 if recovered is not None
@@ -1509,6 +1635,11 @@ class StreamMigrateLane:
                 "in_amount": fill.quote.in_amount,
                 "out_amount": fill.quote.out_amount,
                 "value_sol": fill.value_sol,
+                "fee_sol": fill.fee_sol,
+                "fee_known": fill.fee_known,
+                "sign_ms": fill.sign_ms,
+                "broadcast_ms": fill.broadcast_ms,
+                "fill_ratio": fill.fill_ratio,
                 "at": fill.confirmed_at_ms or int(time.time() * 1000),
             }
         )
@@ -1544,13 +1675,18 @@ class StreamMigrateLane:
             signal_px=entry_px,
             entry_value_sol=fill.value_sol,
             entry_signature=fill.signature,
+            entry_fee_sol=fill.fee_sol,
+            entry_fee_known=fill.fee_known,
+            entry_sign_ms=fill.sign_ms,
+            entry_broadcast_ms=fill.broadcast_ms,
+            entry_fill_ratio=fill.fill_ratio,
         )
         if self.live_blocked_reason == "resumed_open_position":
             self.live_blocked_reason = None
         self.positions[position.mint] = position
         self.prints[position.mint].append((fill_ts, fill.price_sol))
         if self._live_balance is not None:
-            self._live_balance -= fill.value_sol
+            self._live_balance -= fill.value_sol + fill.fee_sol
         self.persist_state()
         LOGGER.info(
             "live entry %s pool=%s liq=%.1f delay=%dms px=%.9g sig=%s",
@@ -1595,7 +1731,7 @@ class StreamMigrateLane:
             lambda _task, mint=position.mint: self._live_close_tasks.discard(mint)
         )
 
-    async def _close_live(self, position: Position) -> None:
+    async def _close_live(self, position: Position, reason: str = "horizon") -> None:
         if self.live is None:
             return
         position.exit_attempts += 1
@@ -1637,10 +1773,10 @@ class StreamMigrateLane:
         if fill is None:
             return
         if position.mint in self.positions:
-            self._close_live_position(position, fill)
+            self._close_live_position(position, fill, reason)
 
     def _close_live_position(
-        self, position: Position, fill: LiveFill
+        self, position: Position, fill: LiveFill, reason: str = "horizon"
     ) -> None:
         self._record_live_trade(
             position,
@@ -1648,8 +1784,55 @@ class StreamMigrateLane:
             exit_value_sol=fill.value_sol,
             exit_signature=fill.signature,
             exit_ts=fill.confirmed_at_ms or int(time.time() * 1000),
-            reason="horizon",
+            reason=reason,
+            exit_fee_sol=fill.fee_sol,
+            exit_fee_known=fill.fee_known,
+            exit_sign_ms=fill.sign_ms,
+            exit_broadcast_ms=fill.broadcast_ms,
+            exit_fill_ratio=fill.fill_ratio,
         )
+
+    async def _close_on_stop(self) -> None:
+        """Best-effort close of open live positions on a clean shutdown.
+
+        Bounded by ``live_stop_close_s``. A failed or ambiguous sell leaves the
+        position persisted for the next start; this never forces a sale after
+        the deadline and never retries an unresolved broadcast.
+        """
+        if self.live is None or not self.positions:
+            return
+        if (self.live_blocked_reason or "").startswith("unresolved_"):
+            LOGGER.warning(
+                "live stop: unresolved broadcast; positions kept for "
+                "operator reconciliation"
+            )
+            return
+        deadline = time.monotonic() + max(1.0, self.config.live_stop_close_s)
+        LOGGER.info("live stop: closing %d position(s)", len(self.positions))
+        for position in list(self.positions.values()):
+            if position.mint not in self.positions:
+                continue
+            if position.mint in self._live_close_tasks:
+                # A close scheduled just before the stop is still in flight.
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                LOGGER.warning("live stop close deadline reached")
+                break
+            try:
+                await asyncio.wait_for(
+                    self._close_live(position, reason="stop"), timeout=remaining
+                )
+            except asyncio.TimeoutError:
+                LOGGER.warning(
+                    "live stop close timed out for %s", position.mint
+                )
+                break
+            except Exception as exc:  # noqa: BLE001 - a failed stop is logged
+                LOGGER.warning(
+                    "live stop close failed for %s: %s", position.mint, exc
+                )
+        self.persist_state()
 
     def _record_live_trade(
         self,
@@ -1660,16 +1843,25 @@ class StreamMigrateLane:
         exit_signature: str | None,
         exit_ts: int,
         reason: str,
+        exit_fee_sol: float = 0.0,
+        exit_fee_known: bool = False,
+        exit_sign_ms: int | None = None,
+        exit_broadcast_ms: int | None = None,
+        exit_fill_ratio: float | None = None,
     ) -> None:
         entry_value = float(position.entry_value_sol or position.notional_sol)
         if entry_value <= 0:
             entry_value = position.notional_sol
+        entry_fee = float(position.entry_fee_sol or 0.0)
+        entry_cost = entry_value + entry_fee
+        exit_net = exit_value_sol - float(exit_fee_sol or 0.0)
         ret = (
-            min(exit_value_sol / entry_value - 1.0, RETURN_CAP)
-            if entry_value > 0
+            min(exit_net / entry_cost - 1.0, RETURN_CAP)
+            if entry_cost > 0
             else -1.0
         )
-        pnl = exit_value_sol - entry_value
+        pnl = exit_net - entry_cost
+        fees_sol = entry_fee + float(exit_fee_sol or 0.0)
         balance_before = self._live_balance
         trade = {
             "mint": position.mint,
@@ -1693,6 +1885,20 @@ class StreamMigrateLane:
             "exit_value_sol": exit_value_sol,
             "entry_signature": position.entry_signature,
             "exit_signature": exit_signature,
+            "entry_fee_sol": entry_fee,
+            "exit_fee_sol": float(exit_fee_sol or 0.0),
+            "fees_sol": fees_sol,
+            "fees_known": position.entry_fee_known and exit_fee_known,
+            "entry_sign_ms": position.entry_sign_ms,
+            "entry_broadcast_ms": position.entry_broadcast_ms,
+            "entry_fill_ratio": position.entry_fill_ratio,
+            "exit_sign_ms": exit_sign_ms,
+            "exit_broadcast_ms": exit_broadcast_ms,
+            "exit_fill_ratio": exit_fill_ratio,
+            "partial": (
+                (position.entry_fill_ratio or 1.0) < 0.99
+                or (exit_fill_ratio or 1.0) < 0.99
+            ),
             "live": True,
         }
         self._append_trade(trade)
@@ -1704,7 +1910,7 @@ class StreamMigrateLane:
         ):
             self.live_blocked_reason = None
         if self._live_balance is not None:
-            self._live_balance += exit_value_sol
+            self._live_balance += exit_net
         self.persist_state()
         LOGGER.info(
             "live exit %s reason=%s ret=%.1f%% pnl=%.4f SOL sig=%s",
@@ -2350,6 +2556,14 @@ class StreamMigrateLane:
             ):
                 self._last_live_balance_check = now
                 asyncio.create_task(self._refresh_live_balance())
+            if (
+                self.config.mode == "live"
+                and self.config.live_reconcile_interval_s > 0
+                and now - self._last_live_reconcile
+                >= self.config.live_reconcile_interval_s * 1000
+            ):
+                self._last_live_reconcile = now
+                asyncio.create_task(self._reconcile_wallet())
             self.write_summary()
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=interval)
@@ -2422,14 +2636,24 @@ class StreamMigrateLane:
 
     async def shutdown(self) -> None:
         self._stop.set()
-        # A shutdown is not a market event, so open positions are persisted and
-        # resumed on the next start. In live mode the tokens stay on chain; the
-        # intent journal marks any broadcast still in flight.
-        self.persist_state()
-        self.write_summary(force=True)
+        # Stop the tick loop first so it cannot schedule a second close for the
+        # same position while the stop close is running.
         if self._tick_task is not None:
             self._tick_task.cancel()
             await asyncio.gather(self._tick_task, return_exceptions=True)
+            self._tick_task = None
+        if (
+            self.config.mode == "live"
+            and self.config.live_close_on_stop
+            and self.positions
+        ):
+            await self._close_on_stop()
+        # A shutdown is not a market event. Any position the stop close could
+        # not sell is persisted and resumed on the next start; in live mode the
+        # tokens stay on chain and the intent journal marks an in-flight
+        # broadcast.
+        self.persist_state()
+        self.write_summary(force=True)
         if self.quote_tasks:
             for task in list(self.quote_tasks):
                 task.cancel()
@@ -2438,6 +2662,8 @@ class StreamMigrateLane:
             await self.recorder.aclose()
         if self.quotes is not None:
             await self.quotes.close()
+        if self.live is not None:
+            await self.live.close()
         self.release_instance_lock()
         LOGGER.info("stopped: %s", _dumps(self.stats()))
         await self.stop_notifier(self._stop_reason)
@@ -2566,6 +2792,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="minimum delay between live exit attempts for one position",
     )
     parser.add_argument(
+        "--live-close-on-stop",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="close open live positions on a clean shutdown",
+    )
+    parser.add_argument(
+        "--live-stop-close-s",
+        type=float,
+        default=30.0,
+        help="deadline for the shutdown close; unsold positions resume later",
+    )
+    parser.add_argument(
+        "--live-wallet-drift-sol",
+        type=float,
+        default=0.05,
+        help="block entries when chain balance differs from the ledger by more",
+    )
+    parser.add_argument(
+        "--live-reconcile-interval-s",
+        type=float,
+        default=300.0,
+        help="seconds between wallet-vs-ledger reconciliation (0 = off)",
+    )
+    parser.add_argument(
         "--notify",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -2605,6 +2855,12 @@ def main(argv: list[str] | None = None) -> int:
                 "--live-slippage-bps must be between 0 and "
                 "--live-max-slippage-bps, and the maximum at most 10000"
             )
+        if args.live_wallet_drift_sol < 0:
+            raise SystemExit("--live-wallet-drift-sol must be >= 0")
+        if args.live_reconcile_interval_s < 0:
+            raise SystemExit("--live-reconcile-interval-s must be >= 0")
+        if args.live_stop_close_s <= 0:
+            raise SystemExit("--live-stop-close-s must be positive")
     if not 0.0 <= args.max_entry_price_impact_pct <= 100.0:
         raise SystemExit("--max-entry-price-impact-pct must be 0..100")
     if args.max_entry_price_gap < 0:
@@ -2658,6 +2914,10 @@ def main(argv: list[str] | None = None) -> int:
         live_priority_fee_lamports=args.live_priority_fee_lamports,
         live_jito_tip_lamports=args.live_jito_tip_lamports,
         live_close_retry_s=args.live_close_retry_s,
+        live_close_on_stop=args.live_close_on_stop,
+        live_stop_close_s=args.live_stop_close_s,
+        live_wallet_drift_sol=args.live_wallet_drift_sol,
+        live_reconcile_interval_s=args.live_reconcile_interval_s,
     )
     lane = StreamMigrateLane(config, env)
 

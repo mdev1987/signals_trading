@@ -114,7 +114,10 @@ Integration rules:
 ## 6. Canary pre-registration (proposal — not active)
 
 This section is a proposal. It becomes active only when committed before the
-first live trade, in its own run directory, never pooled with paper v4.
+first live trade, in its own run directory, never pooled with paper v4. The
+committed pre-registration is
+[`CANARY_PREREGISTRATION.md`](CANARY_PREREGISTRATION.md) (2026-12-04); it is
+**not active** and no live trade has been made.
 
 - **Scope**: same rule `scanner_pumpfun_amm_migrate_liquidity_v1`, same signal,
   30 SOL gate, 5 s window, 30 s horizon, v3 guards. The only change is live
@@ -148,15 +151,16 @@ first live trade, in its own run directory, never pooled with paper v4.
       retried blindly.
 - [x] Wallet balance + gas reserve checked before every entry.
 - [x] Single-instance lock and startup intent reconciliation.
-- [ ] Live audit row per trade: quote, fill, signature, fees, latency.
-      (Signature/amounts/quote are journaled; `fee_sol` is not yet populated.)
+- [x] Live audit row per trade: quote, fill, signature, fees, latency.
+- [x] Daily wallet-vs-ledger reconciliation with a mismatch alert.
+- [x] Close-only shutdown supervisor on `SIGTERM`, bounded and resumable.
 - [ ] Canary pre-registration committed before the first live trade.
 - [ ] A named operator watches the first session; kill switch tested.
 
 ## 7.1 Adapter implementation status (2026-12-04)
 
 Implemented paper-first. Paper is still the default and its behaviour is
-pinned by the existing tests (889 passing). Live is not enabled anywhere:
+pinned by the existing tests (898 passing). Live is not enabled anywhere:
 `--mode live` additionally needs `--execute` **and**
 `LIVE_TRADING_ENABLED=1`.
 
@@ -164,14 +168,14 @@ pinned by the existing tests (889 passing). Live is not enabled anywhere:
 |---|---|---|
 | G1 | **closed** | `LiveSolanaExecutor.prepare_buy` / `prepare_sell_raw` build the unsigned order; the lane runs `_entry_quote_rejection`, then `execute_prepared`. `test_guard_rejection_costs_one_quote_and_no_execution` proves zero execution. |
 | G2 | **closed for entries** | `intents.jsonl` records `prepared → broadcast → confirmed/failed/unknown`; the local signature is persisted before `POST /execute`. A timeout is reconciled via `getSignatureStatuses`; `not_found`/`unknown` block new entries instead of retrying. |
-| G3 | **partial** | The 30 s exit is a real sell of `entry_out_amount` (raw units) and retries every 5 s while the position is sellable. Partial fills and a bounded widening ladder are not modelled; an unresolved exit blocks retries for operator reconciliation. |
-| G4 | **partial** | Live PnL is `exit_value_sol - entry_value_sol` from executed `inputAmountResult` / `outputAmountResult`, with no 1.25 %/side overlay. Actual network fees are not yet subtracted from the ledger (`fee_sol` unused). |
-| G5 | **open** | Quote latency is recorded, but order → signed → confirmed latency is not separated. Needs a pre-registered ceiling before the canary. |
+| G3 | **partial** | The 30 s exit is a real sell of `entry_out_amount` (raw units) and retries every 5 s while the position is sellable. `fill_ratio` flags a partial fill on the trade, but sizing still assumes the full quote; an unresolved exit blocks retries for operator reconciliation. |
+| G4 | **closed** | Live PnL is `(exit − exit_fee) − (entry + entry_fee)` from executed `inputAmountResult` / `outputAmountResult` and `getTransaction.meta.fee`. A fee lookup that fails is marked `fees_known=false` rather than silently counted as zero. |
+| G5 | **partial** | Quote latency (`latency_ms`), local signing time (`sign_ms`) and broadcast time (`broadcast_ms`) are recorded on every fill and in `intents.jsonl`. A pre-registered normal/latency ceiling is still missing before the canary. |
 | G6 | **closed** | `sol_balance()` is checked against `live_min_sol_reserve` before execution; `max_open`, the per-trade cap and the daily realised-loss cap are enforced. |
-| G7 | **partial** | `flock` on `run_dir/lane.lock`; startup recovers confirmed intents and refuses to sell an ambiguous one. There is no close-only supervisor on `SIGTERM` and no on-chain wallet-vs-state reconciliation. |
+| G7 | **closed** | `flock` on `run_dir/lane.lock`; startup recovers confirmed intents and refuses to sell an ambiguous one. A bounded close-only supervisor runs on `SIGTERM` (`--live-close-on-stop`, default on), and positions it cannot sell are persisted for the next start. |
 | G8 | **closed** | `prepare_sell_raw` sends the exact raw amount; the float path remains only for callers of `sell()`. |
 | G9 | **closed** | The lane passes `live_max_slippage_bps` (default 100) to the executor; the CLI refuses a ladder above 10,000 bps. |
-| G10 | **partial** | Every live intent and trade carries signature, request id, amounts and quote. Daily wallet-vs-state reconciliation and a mismatch alert are still missing. |
+| G10 | **closed** | Every live intent and trade carries signature, request id, amounts and quote. `--live-reconcile-interval-s` compares the chain balance with the process ledger; drift beyond `--live-wallet-drift-sol` blocks entries and sends an alert. |
 
 The canary in section 6 remains a **proposal**. No live mode was enabled, no key
 was read by the lane during tests, and no transaction was signed or broadcast.

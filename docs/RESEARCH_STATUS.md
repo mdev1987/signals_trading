@@ -24,10 +24,12 @@ stopped (`oxmgr app 36`, status `stopped`), and no strategy is authorised for
 `--mode live`. The live-readiness review is
 [`LIVE_READINESS_REVIEW.md`](LIVE_READINESS_REVIEW.md). The prepare/guard/
 execute adapter it specified is now **implemented paper-first and tested**
-(2026-12-04): live remains off by default and needs `--mode live --execute`
-plus `LIVE_TRADING_ENABLED=1`. The 0.02 SOL canary is still a proposal, not
-pre-registered and not active; latency separation, fee accounting and daily
-wallet reconciliation remain open (see the review's status table).
+(2026-12-04), and a paper smoke of the adapter passed on the VPS. Live remains
+off by default and needs `--mode live --execute` plus
+`LIVE_TRADING_ENABLED=1`. The 0.02 SOL canary is **pre-registered but not
+active** in [`CANARY_PREREGISTRATION.md`](CANARY_PREREGISTRATION.md): the host
+has no funded canary wallet, no `SOLANA_PRIVATE_KEY` and no
+`LIVE_TRADING_ENABLED=1`, so no live trade has been signed or broadcast.
 
 ## Retired on evidence
 

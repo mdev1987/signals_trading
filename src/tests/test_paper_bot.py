@@ -2884,6 +2884,9 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(seen["signature"])
         self.assertEqual(fill.quote.in_amount, 19_000_000)
         self.assertEqual(fill.quote.out_amount, 1_000_000_000)
+        self.assertIsNotNone(fill.sign_ms)
+        self.assertIsNotNone(fill.broadcast_ms)
+        self.assertAlmostEqual(fill.fill_ratio or 0.0, 1_000_000_000 / 900_000_000)
 
     async def test_buy_keeps_one_broadcast(self) -> None:
         client = _FakeHttpClient(
@@ -2947,6 +2950,42 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
             rpc_url="https://rpc.invalid",
         )
         self.assertEqual(await missing.reconcile("sig"), "not_found")
+
+    async def test_transaction_fee_reads_the_confirmed_fee(self) -> None:
+        client = _FakeHttpClient(
+            [
+                _FakeResponse(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"meta": {"fee": 5_000}},
+                    },
+                )
+            ]
+        )
+        executor = self.executor(client, rpc_url="https://rpc.invalid")
+        fee = await executor.transaction_fee("sig")
+        self.assertAlmostEqual(fee or 0.0, 5_000 / 1_000_000_000)
+        self.assertIsNone(await executor.transaction_fee(None))
+
+    async def test_transaction_fee_is_best_effort(self) -> None:
+        client = _FakeHttpClient(
+            [
+                _FakeResponse(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"meta": {"fee": None}},
+                    },
+                )
+            ]
+        )
+        executor = self.executor(client, rpc_url="https://rpc.invalid")
+        self.assertIsNone(await executor.transaction_fee("sig"))
+        self.assertIsNone(await executor.transaction_fee(None))
+        self.assertIsNone(await executor.transaction_fee(""))
 
 
 class QuoteRobustnessTests(unittest.IsolatedAsyncioTestCase):
