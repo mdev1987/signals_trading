@@ -618,3 +618,11 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   directories `output/paper/smoke_20261204_adapter*` are diagnostic and never
   pooled. Live was not enabled: the host `.env` has no `LIVE_TRADING_ENABLED=1`
   and no `SOLANA_PRIVATE_KEY`.
+* **2026-12-03 23:36 UTC (host clock)** — **fresh forward paper run started**
+  in `output/paper/stream_migrate_v4_hold30_forward_20261204` (oxmgr app 42).
+  The frozen `stream_migrate_v4_hold30` directory is left untouched at 306
+  trades / 300-trade checkpoint. The forward run uses the identical v4 config
+  (30 SOL gate, 30 s hold, v3 guards, 0.1 SOL, fee 1.25 %/side, `--notify`,
+  CabalSpy sampled out) and starts from zero. It is diagnostic and is never
+  pooled with the frozen sample. `summary.json` reports `mode: paper`; no key
+  was read and nothing was signed or broadcast.

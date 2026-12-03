@@ -1,10 +1,10 @@
 # Research status — 2026-12-04
 
 Status: **stream migrate lane validated on 5/5 archive days; v4 (30 s hold)
-passed its pre-registered paper checkpoint and is frozen. Nothing is running,
-and no strategy is authorised for live trading.** This page is the entry point
-for anyone reopening the project; it records what was tested, what failed, and
-what would have to be true to start again.
+passed its pre-registered paper checkpoint and is frozen. A fresh forward
+paper run is active; no strategy is authorised for live trading.** This page is
+the entry point for anyone reopening the project; it records what was tested,
+what failed, and what would have to be true to start again.
 
 ## What is deployed
 
@@ -16,8 +16,11 @@ and sell through Jupiter. The last sample,
 `output/paper/stream_migrate_v4_hold30`, is the pre-registered 30 s-hold
 variant. It reached its **300-trade checkpoint on 2026-12-03**: **+2.0565 SOL,
 PF 1.92, `tail40` 5.0 %**, which passes the pre-registered promote rule
-(`tail40` ≤ 12 %, PnL > 0, PF ≥ 1.20). The lane is now **stopped** and the next
-step is a **live-readiness review**, not live deployment. The v3 sample
+(`tail40` ≤ 12 %, PnL > 0, PF ≥ 1.20). That sample is **frozen and stopped**.
+A fresh forward paper validation run with the identical v4 config is now active
+in `output/paper/stream_migrate_v4_hold30_forward_20261204` (oxmgr app 42,
+started 2026-12-03 23:36 UTC host clock). It is diagnostic, never pooled with
+the frozen 300. The v3 sample
 (50 trades, −0.0731 SOL, `NOTE.md`), v2 (33, +0.1491 SOL) and the pre-quote v1
 prefix (7, −0.0814 SOL) are frozen and never pooled. The old channel lane is
 stopped (`oxmgr app 36`, status `stopped`), and no strategy is authorised for
