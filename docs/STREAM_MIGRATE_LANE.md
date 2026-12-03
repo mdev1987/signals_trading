@@ -365,7 +365,9 @@ No keys are read and nothing is signed.
 
 ## 11. Running it
 
-The CLI refuses any mode other than `paper`.
+Paper is the default. Live is a separate, double opt-in path described in
+[§11.1](#111-live-execution-paper-first-adapter); it is not enabled by the
+deployed app.
 
 ```bash
 env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
@@ -386,7 +388,8 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
 * Output in the run directory: `trades.jsonl`, `filters.jsonl`, `quotes.jsonl`,
   `state.json`, `summary.json`. Each closed trade carries `entry_out_amount`
   (the raw token amount the buy quote returned), so it reconciles exactly with
-  the `roundtrip` and `exit` rows in `quotes.jsonl`.
+  the `roundtrip` and `exit` rows in `quotes.jsonl`. Live runs additionally
+  write `intents.jsonl` and hold `lane.lock`.
 * Quote checks (default on): `--entry-quote-required` skips an entry when the
   Jupiter buy route cannot be built; `--no-entry-quote-required` only records
   the route. `--quote-slippage-bps 50 --quote-max-slippage-bps 1000` mirror the
@@ -423,7 +426,49 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   migrations, took 1 entry (liq 67.4 SOL, 476 ms delay) and closed it at
   +16.2 % (+0.0133 SOL), recording 6 RugCheck/Helius rows with CabalSpy
   sampled out.
-* The lane never signs or broadcasts.
+* Paper never signs or broadcasts.
+
+### 11.1 Live execution (paper-first adapter)
+
+The adapter exists in `paper_bot.execution` and the lane, but **live is not
+enabled** in `oxfile.toml` and no canary is pre-registered. It requires all
+three of `--mode live`, `--execute` and `LIVE_TRADING_ENABLED=1`; any one
+missing refuses to start. Paper mode does not construct a signer.
+
+```bash
+env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
+  --mode live --execute \
+  --run-dir output/live/stream_migrate_v4_hold30 \
+  --min-liquidity-sol 30 --horizon-s 30 --notional-sol 0.02 \
+  --max-entry-price-impact-pct 25 --max-entry-price-gap 3 \
+  --live-max-notional-sol 0.02 --live-min-sol-reserve 0.05 \
+  --live-max-daily-loss-sol 0.05 \
+  --live-slippage-bps 50 --live-max-slippage-bps 100
+```
+
+* Entry is `prepare → guard → execute`. `prepare_buy` builds an unsigned
+  Jupiter order; the existing v3 impact/price-gap guard runs on that quote; only
+  then is the order signed and broadcast. A rejected guard costs one quote and
+  no SOL.
+* Only `quote_not_ready` is retried inside the entry window (400 ms). A guard
+  rejection, an order error or an ambiguous broadcast drops the candidate.
+* Before every entry the wallet balance is read over RPC and must stay above
+  `--live-min-sol-reserve`. `max_open`, the per-trade notional cap and the daily
+  realised-loss cap also apply.
+* `intents.jsonl` records `prepared → broadcast → confirmed / failed /
+  unknown`, with the locally computed signature written **before**
+  `POST /execute`. A timeout is reconciled through `getSignatureStatuses`; if
+  the outcome is still unknown, new entries are blocked rather than retried.
+* The exit at the horizon sells the exact raw `entry_out_amount` through
+  `prepare_sell_raw`, not a float token size. PnL is executed SOL in/out; the
+  paper 1.25 %/side overlay is not applied. Failed exits retry every
+  `--live-close-retry-s` (default 5 s) while the position is known.
+* `flock` on `lane.lock` refuses a second process on the same run directory.
+  On restart, confirmed entries/exits are recovered from the journal; any
+  unresolved broadcast blocks entries until the wallet is reconciled, and
+  `SIGTERM` persists the position without forcing a sale.
+* `summary.json` reports `mode` and `live_blocked_reason`. Open/close cards use
+  the wallet balance before/after the executed fill.
 
 ## 12. Deployment log
 

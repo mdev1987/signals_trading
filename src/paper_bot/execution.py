@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import logging
 import time
 from dataclasses import dataclass
@@ -179,6 +180,55 @@ class LiveFill:
     quote: FillQuote
     latency_ms: int | None = None
     fee_sol: float = 0.0
+    confirmed_at_ms: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedOrder:
+    """An unsigned Jupiter order plus the quote needed to guard it.
+
+    ``prepare_buy`` / ``prepare_sell_raw`` build this without touching the
+    private key. The caller can inspect the route, run the entry guards and
+    only then call ``execute_prepared``. This is what keeps a rejected route
+    from spending SOL: the old ``LiveQuoteProvider`` executed inside
+    ``entry_quote``, before the migrate lane's guard could see it.
+    """
+
+    action: str
+    side: str
+    mint: str
+    in_mint: str
+    out_mint: str
+    in_amount: int
+    out_amount: int
+    token_decimals: int
+    price_sol: float
+    price_impact_pct: float | None
+    router: str | None
+    request_id: str | None
+    slippage_bps: int | None
+    quoted_at_ms: int
+    latency_ms: int | None
+    transaction_b64: str
+    raw: dict[str, Any]
+
+    def to_row(self) -> dict[str, Any]:
+        """Return the same shape the migrate lane records for a quote."""
+        return {
+            "kind": f"live_{self.action}",
+            "mint": self.mint,
+            "ok": True,
+            "price_sol": self.price_sol,
+            "in_amount": self.in_amount,
+            "out_amount": self.out_amount,
+            "price_impact_pct": self.price_impact_pct,
+            "slippage_bps": self.slippage_bps,
+            "latency_ms": self.latency_ms,
+            "router": self.router,
+            "request_id": self.request_id,
+            "quoted_at": self.quoted_at_ms,
+            "side": self.side,
+        }
 
 
 def _enabled(value: str | None) -> bool:
@@ -489,15 +539,309 @@ class LiveSolanaExecutor:
             ) from exc
         return base64.b64encode(bytes(signed)).decode()
 
+    def _signature(self, signed_b64: str) -> str | None:
+        """Return the transaction signature without broadcasting it.
+
+        The signature is computed from the locally signed bytes, so a journal
+        can persist it *before* ``POST /execute``. If solders cannot parse the
+        payload the caller still has the Jupiter ``requestId``; the trade is
+        then marked unknown rather than retried blindly.
+        """
+        try:
+            from solders.transaction import VersionedTransaction
+
+            raw = base64.b64decode(signed_b64, validate=True)
+            tx = VersionedTransaction.from_bytes(raw)
+            return str(tx.signatures[0])
+        except Exception:  # noqa: BLE001 - provenance only, never a trade failure
+            return None
+
+    def _prepared_from_order(
+        self,
+        order: dict[str, Any],
+        *,
+        action: str,
+        side: str,
+        mint: str,
+        token_decimals: int,
+        in_mint: str,
+        out_mint: str,
+    ) -> PreparedOrder:
+        in_raw = self._amount(order, "inAmount", "inputAmount")
+        out_raw = self._amount(order, "outAmount", "outputAmount")
+        if not in_raw or not out_raw:
+            raise LiveExecutionError(
+                "live_missing_quote_amounts", f"{action} order lacks amounts"
+            )
+        if side == "buy":
+            size = out_raw / (10**token_decimals)
+            value_sol = in_raw / LAMPORTS_PER_SOL
+        else:
+            size = in_raw / (10**token_decimals)
+            value_sol = out_raw / LAMPORTS_PER_SOL
+        if size <= 0 or value_sol <= 0:
+            raise LiveExecutionError("live_zero_fill", f"{action} amounts are zero")
+        transaction = order.get("transaction")
+        if not transaction:
+            raise LiveExecutionError(
+                "live_order_no_transaction", f"{action} order has no transaction"
+            )
+        raw = {key: value for key, value in order.items() if key != "transaction"}
+        return PreparedOrder(
+            action=action,
+            side=side,
+            mint=mint,
+            in_mint=in_mint,
+            out_mint=out_mint,
+            in_amount=int(in_raw),
+            out_amount=int(out_raw),
+            token_decimals=int(token_decimals),
+            price_sol=value_sol / size,
+            price_impact_pct=normalize_price_impact_pct(order),
+            router=order.get("router"),
+            request_id=order.get("requestId"),
+            slippage_bps=order.get("_slippage_bps"),
+            quoted_at_ms=int(order.get("_quoted_at_ms") or time.time() * 1000),
+            latency_ms=order.get("_latency_ms"),
+            transaction_b64=str(transaction),
+            raw=raw,
+        )
+
+    async def prepare_buy(
+        self,
+        mint: str,
+        notional_sol: float,
+        *,
+        decimals: int | None = None,
+    ) -> PreparedOrder:
+        """Build and quote a buy without signing or broadcasting it."""
+        self._guard(mint, notional_sol)
+        amount = max(1, round(notional_sol * LAMPORTS_PER_SOL))
+        order = await self._order(
+            {
+                "inputMint": WSOL_MINT,
+                "outputMint": mint,
+                "amount": str(amount),
+                "swapMode": "ExactIn",
+            },
+            action="entry",
+        )
+        token_decimals = await self.metadata.decimals(mint, decimals)
+        return self._prepared_from_order(
+            order,
+            action="entry",
+            side="buy",
+            mint=mint,
+            token_decimals=token_decimals,
+            in_mint=WSOL_MINT,
+            out_mint=mint,
+        )
+
+    async def prepare_sell_raw(
+        self,
+        mint: str,
+        raw_amount: int,
+        *,
+        decimals: int | None = None,
+    ) -> PreparedOrder:
+        """Quote a sell of the exact raw token amount the buy returned."""
+        self._guard(mint, None)
+        if raw_amount <= 0:
+            raise LiveExecutionError("live_zero_amount", str(raw_amount))
+        order = await self._order(
+            {
+                "inputMint": mint,
+                "outputMint": WSOL_MINT,
+                "amount": str(int(raw_amount)),
+                "swapMode": "ExactIn",
+            },
+            action="exit",
+        )
+        token_decimals = await self.metadata.decimals(mint, decimals)
+        return self._prepared_from_order(
+            order,
+            action="exit",
+            side="sell",
+            mint=mint,
+            token_decimals=token_decimals,
+            in_mint=mint,
+            out_mint=WSOL_MINT,
+        )
+
+    async def prepare_sell(
+        self,
+        mint: str,
+        size_tokens: float,
+        *,
+        decimals: int | None = None,
+    ) -> PreparedOrder:
+        token_decimals = await self.metadata.decimals(mint, decimals)
+        amount = round(size_tokens * (10**token_decimals))
+        return await self.prepare_sell_raw(
+            mint, amount, decimals=token_decimals
+        )
+
+    async def execute_prepared(
+        self,
+        prepared: PreparedOrder,
+        *,
+        before_broadcast: Any | None = None,
+    ) -> LiveFill:
+        """Sign and broadcast a prepared order, using executed amounts.
+
+        ``before_broadcast`` runs after local signing and before the HTTP POST.
+        The migrate lane uses it to persist the signature, so a timeout can be
+        reconciled instead of retried.
+        """
+        signed = self._sign(prepared.transaction_b64)
+        signature = self._signature(signed)
+        if before_broadcast is not None:
+            result = before_broadcast(prepared, signed, signature)
+            if inspect.isawaitable(result):
+                await result
+        result = await self._post_execute(
+            signed, prepared.request_id, action=prepared.action
+        )
+        in_raw = self._amount(
+            result, "inputAmountResult"
+        ) or prepared.in_amount
+        out_raw = self._amount(
+            result, "outputAmountResult"
+        ) or prepared.out_amount
+        if prepared.side == "buy":
+            size = out_raw / (10**prepared.token_decimals)
+            value_sol = in_raw / LAMPORTS_PER_SOL
+        else:
+            size = in_raw / (10**prepared.token_decimals)
+            value_sol = out_raw / LAMPORTS_PER_SOL
+        if size <= 0 or value_sol <= 0:
+            raise LiveExecutionError("live_zero_fill", "executed amounts are zero")
+        quote = FillQuote(
+            price_sol=value_sol / size,
+            source=LIVE_QUOTE_SOURCE,
+            in_amount=in_raw,
+            out_amount=out_raw,
+            price_impact_pct=prepared.price_impact_pct,
+            router=prepared.router or "jupiter",
+            request_id=prepared.request_id,
+            latency_ms=prepared.latency_ms,
+            quoted_at_ms=prepared.quoted_at_ms,
+            slippage_bps=prepared.slippage_bps,
+            raw={"prepared": prepared.raw, "execute": result},
+        )
+        return LiveFill(
+            price_sol=quote.price_sol,
+            size=size,
+            value_sol=value_sol,
+            signature=str(
+                result.get("signature")
+                or result.get("txid")
+                or signature
+                or ""
+            ),
+            quote=quote,
+            latency_ms=prepared.latency_ms,
+            confirmed_at_ms=int(time.time() * 1000),
+        )
+
+    async def _rpc(self, method: str, params: list[Any]) -> Any:
+        """Call the configured Solana RPC; never log the URL or key."""
+        if not self.config.rpc_url:
+            raise LiveExecutionError("live_missing_rpc", "SOLANA_RPC_URL is empty")
+        client = self._client_or_create()
+        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        try:
+            response = await client.post(self.config.rpc_url, json=body)
+        except httpx.TimeoutException as exc:
+            raise LiveExecutionError("live_rpc_timeout", str(exc)) from exc
+        except httpx.HTTPError as exc:
+            raise LiveExecutionError("live_rpc_network", str(exc)) from exc
+        if response.status_code >= 400:
+            raise LiveExecutionError(
+                "live_rpc_http", f"HTTP {response.status_code}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise LiveExecutionError("live_rpc_json", str(exc)) from exc
+        if payload.get("error"):
+            raise LiveExecutionError(
+                "live_rpc_error", str(payload["error"])[:240]
+            )
+        return payload.get("result")
+
+    async def sol_balance(self) -> float:
+        _, pubkey = self._key()
+        result = await self._rpc("getBalance", [pubkey])
+        value = result.get("value") if isinstance(result, dict) else None
+        if value is None:
+            raise LiveExecutionError("live_rpc_balance", "getBalance returned no value")
+        return float(value) / LAMPORTS_PER_SOL
+
+    async def token_balance_raw(self, mint: str) -> int:
+        _, pubkey = self._key()
+        result = await self._rpc(
+            "getTokenAccountsByOwner",
+            [pubkey, {"mint": mint}, {"encoding": "jsonParsed"}],
+        )
+        accounts = result.get("value") if isinstance(result, dict) else []
+        total = 0
+        for account in accounts or []:
+            try:
+                total += int(
+                    account["account"]["data"]["parsed"]["info"]["tokenAmount"][
+                        "amount"
+                    ]
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        return total
+
+    async def signature_status(self, signature: str) -> dict[str, Any]:
+        result = await self._rpc(
+            "getSignatureStatuses",
+            [[signature], {"searchTransactionHistory": True}],
+        )
+        values = result.get("value") if isinstance(result, dict) else None
+        status = values[0] if values else None
+        if status is None:
+            return {"state": "not_found"}
+        if status.get("err"):
+            return {"state": "failed", "err": status.get("err")}
+        confirmation = str(status.get("confirmationStatus") or "processed")
+        state = "confirmed" if confirmation in ("confirmed", "finalized") else "pending"
+        return {
+            "state": state,
+            "confirmation_status": confirmation,
+            "slot": status.get("slot"),
+        }
+
+    async def reconcile(self, signature: str | None) -> str:
+        """Classify a broadcast whose outcome is not known."""
+        if not signature:
+            return "unknown"
+        try:
+            status = await self.signature_status(signature)
+        except LiveExecutionError:
+            return "unknown"
+        return str(status.get("state") or "unknown")
+
     async def _execute(
         self, order: dict[str, Any], *, action: str
     ) -> dict[str, Any]:
         signed = self._sign(str(order["transaction"]))
+        return await self._post_execute(
+            signed, order.get("requestId", ""), action=action
+        )
+
+    async def _post_execute(
+        self, signed: str, request_id: str | None, *, action: str
+    ) -> dict[str, Any]:
         client = self._client_or_create()
         headers = {"x-api-key": self.config.api_key} if self.config.api_key else {}
         body = {
             "signedTransaction": signed,
-            "requestId": order.get("requestId", ""),
+            "requestId": request_id or "",
         }
         try:
             response = await client.post(
@@ -558,54 +902,10 @@ class LiveSolanaExecutor:
         *,
         decimals: int | None = None,
     ) -> LiveFill:
-        self._guard(mint, notional_sol)
-        amount = max(1, round(notional_sol * LAMPORTS_PER_SOL))
-        order = await self._order(
-            {
-                "inputMint": WSOL_MINT,
-                "outputMint": mint,
-                "amount": str(amount),
-                "swapMode": "ExactIn",
-            },
-            action="entry",
+        prepared = await self.prepare_buy(
+            mint, notional_sol, decimals=decimals
         )
-        result = await self._execute(order, action="entry")
-        in_raw = self._amount(result, "inputAmountResult") or self._amount(
-            order, "inAmount"
-        )
-        out_raw = self._amount(result, "outputAmountResult") or self._amount(
-            order, "outAmount"
-        )
-        if not in_raw or not out_raw:
-            raise LiveExecutionError(
-                "live_missing_fill_amounts", "execute response lacks amounts"
-            )
-        token_decimals = await self.metadata.decimals(mint, decimals)
-        size = out_raw / (10**token_decimals)
-        value_sol = in_raw / LAMPORTS_PER_SOL
-        if size <= 0 or value_sol <= 0:
-            raise LiveExecutionError("live_zero_fill", "entry amounts are zero")
-        quote = FillQuote(
-            price_sol=value_sol / size,
-            source=LIVE_QUOTE_SOURCE,
-            in_amount=in_raw,
-            out_amount=out_raw,
-            price_impact_pct=normalize_price_impact_pct(order),
-            router=order.get("router") or "jupiter",
-            request_id=order.get("requestId"),
-            latency_ms=order.get("_latency_ms"),
-            quoted_at_ms=order.get("_quoted_at_ms"),
-            slippage_bps=order.get("_slippage_bps"),
-            raw={"order": order, "execute": result},
-        )
-        return LiveFill(
-            price_sol=quote.price_sol,
-            size=size,
-            value_sol=value_sol,
-            signature=str(result.get("signature") or result.get("txid") or ""),
-            quote=quote,
-            latency_ms=order.get("_latency_ms"),
-        )
+        return await self.execute_prepared(prepared)
 
     async def sell(
         self,
@@ -614,60 +914,21 @@ class LiveSolanaExecutor:
         *,
         decimals: int | None = None,
     ) -> LiveFill:
-        self._guard(mint, None)
-        token_decimals = await self.metadata.decimals(mint, decimals)
-        amount = round(size_tokens * (10**token_decimals))
-        if amount <= 0:
-            raise LiveExecutionError("live_zero_amount", str(size_tokens))
-        order = await self._order(
-            {
-                "inputMint": mint,
-                "outputMint": WSOL_MINT,
-                "amount": str(amount),
-                "swapMode": "ExactIn",
-            },
-            action="exit",
+        prepared = await self.prepare_sell(
+            mint, size_tokens, decimals=decimals
         )
-        result = await self._execute(order, action="exit")
-        in_raw = self._amount(result, "inputAmountResult") or self._amount(
-            order, "inAmount"
-        )
-        out_raw = self._amount(result, "outputAmountResult") or self._amount(
-            order, "outAmount"
-        )
-        if not in_raw or not out_raw:
-            raise LiveExecutionError(
-                "live_missing_fill_amounts", "execute response lacks amounts"
-            )
-        sold = in_raw / (10**token_decimals)
-        value_sol = out_raw / LAMPORTS_PER_SOL
-        if sold <= 0 or value_sol <= 0:
-            raise LiveExecutionError("live_zero_fill", "exit amounts are zero")
-        quote = FillQuote(
-            price_sol=value_sol / sold,
-            source=LIVE_QUOTE_SOURCE,
-            in_amount=in_raw,
-            out_amount=out_raw,
-            price_impact_pct=normalize_price_impact_pct(order),
-            router=order.get("router") or "jupiter",
-            request_id=order.get("requestId"),
-            latency_ms=order.get("_latency_ms"),
-            quoted_at_ms=order.get("_quoted_at_ms"),
-            slippage_bps=order.get("_slippage_bps"),
-            raw={"order": order, "execute": result},
-        )
-        return LiveFill(
-            price_sol=quote.price_sol,
-            size=sold,
-            value_sol=value_sol,
-            signature=str(result.get("signature") or result.get("txid") or ""),
-            quote=quote,
-            latency_ms=order.get("_latency_ms"),
-        )
+        return await self.execute_prepared(prepared)
 
 
 class LiveQuoteProvider:
     """Drop-in replacement for :class:`JupiterQuoteProvider` that executes.
+
+    .. warning::
+
+        ``entry_quote`` **buys immediately**. It is kept for the older engine
+        that only knows the quote interface, and it cannot run the migrate
+        lane's impact/price-gap guard before spending. The migrate lane uses
+        ``prepare_buy`` → guard → ``execute_prepared`` instead.
 
     The engine only knows the ``entry_quote`` / ``exit_quote`` interface; this
     adapter keeps the state machine, broker accounting and reports unchanged
@@ -738,5 +999,6 @@ __all__ = [
     "LiveFill",
     "LiveQuoteProvider",
     "LiveSolanaExecutor",
+    "PreparedOrder",
     "live_config_from_env",
 ]

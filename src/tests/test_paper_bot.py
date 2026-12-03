@@ -32,6 +32,7 @@ from paper_bot.engine import (  # noqa: E402
 )
 from paper_bot.wallet import PaperWallet, WalletConfig  # noqa: E402
 from paper_bot.execution import (  # noqa: E402
+    WSOL_MINT,
     LiveExecutionConfig,
     LiveExecutionError,
     LiveQuoteProvider,
@@ -2606,7 +2607,7 @@ class _FakeResponse:
 
 
 class _FakeHttpClient:
-    """Minimal httpx.AsyncClient stand-in for the /order request path."""
+    """Minimal httpx.AsyncClient stand-in for the /order and /execute paths."""
 
     def __init__(self, responses: list[_FakeResponse]) -> None:
         self._responses = list(responses)
@@ -2620,12 +2621,55 @@ class _FakeHttpClient:
     ) -> _FakeResponse:
         self.calls.append(
             {
+                "method": "get",
                 "url": url,
                 "params": dict(params or {}),
                 "headers": dict(headers or {}),
             }
         )
         return self._responses.pop(0)
+
+    async def post(
+        self,
+        url: str,
+        json: dict | None = None,
+        headers: dict | None = None,
+    ) -> _FakeResponse:
+        self.calls.append(
+            {
+                "method": "post",
+                "url": url,
+                "json": dict(json or {}),
+                "headers": dict(headers or {}),
+            }
+        )
+        return self._responses.pop(0)
+
+
+class _FakeMetadata:
+    def __init__(self, decimals: int = 6) -> None:
+        self.value = decimals
+        self.calls: list[tuple[str, int | None]] = []
+
+    async def decimals(self, mint: str, fallback: int | None = None) -> int:
+        self.calls.append((mint, fallback))
+        return int(fallback if fallback is not None else self.value)
+
+
+def _signed_transaction_b64() -> str:
+    """Build a real versioned transaction the executor can re-sign locally."""
+    from solders.hash import Hash
+    from solders.keypair import Keypair
+    from solders.message import MessageV0
+    from solders.transaction import VersionedTransaction
+
+    keypair = Keypair.from_base58_string(TEST_PRIVATE_KEY)
+    message = MessageV0.try_compile(
+        keypair.pubkey(), [], [], Hash.default()
+    )
+    return base64.b64encode(
+        bytes(VersionedTransaction(message, [keypair]))
+    ).decode()
 
 
 class LiveOrderTests(unittest.IsolatedAsyncioTestCase):
@@ -2733,6 +2777,176 @@ class LiveOrderTests(unittest.IsolatedAsyncioTestCase):
             ["50", "100"],
         )
         self.assertEqual(order["_slippage_bps"], 100)
+
+
+class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
+    """The prepare/execute split is what keeps a rejected route from spending."""
+
+    def executor(
+        self,
+        client: _FakeHttpClient,
+        metadata: _FakeMetadata | None = None,
+        **overrides: object,
+    ) -> LiveSolanaExecutor:
+        config = LiveExecutionConfig(
+            enabled=True,
+            private_key=TEST_PRIVATE_KEY,
+            **overrides,
+        )
+        return LiveSolanaExecutor(
+            config,  # type: ignore[arg-type]
+            client=client,  # type: ignore[arg-type]
+            metadata=metadata or _FakeMetadata(),  # type: ignore[arg-type]
+        )
+
+    def order_response(self, **overrides: object) -> _FakeResponse:
+        payload = {
+            "transaction": _signed_transaction_b64(),
+            "inAmount": "20000000",
+            "outAmount": "900000000",
+            "requestId": "rid-1",
+            "router": "metis",
+            "priceImpactPct": "-0.5",
+        }
+        payload.update(overrides)
+        return _FakeResponse(200, payload)
+
+    async def test_prepare_buy_never_signs_or_broadcasts(self) -> None:
+        client = _FakeHttpClient([self.order_response()])
+        executor = self.executor(client)
+        prepared = await executor.prepare_buy("MINT", 0.02)
+        self.assertEqual([call["method"] for call in client.calls], ["get"])
+        self.assertEqual(prepared.side, "buy")
+        self.assertEqual(prepared.in_amount, 20_000_000)
+        self.assertEqual(prepared.out_amount, 900_000_000)
+        self.assertEqual(prepared.token_decimals, 6)
+        self.assertAlmostEqual(prepared.price_sol, 0.02 / 900.0)
+        self.assertEqual(prepared.request_id, "rid-1")
+        self.assertNotIn("transaction", prepared.raw)
+
+    async def test_guard_rejection_spends_no_http(self) -> None:
+        client = _FakeHttpClient([])
+        executor = self.executor(client, max_notional_sol=0.01)
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor.prepare_buy("MINT", 0.02)
+        self.assertEqual(caught.exception.reason, "live_notional_cap")
+        self.assertEqual(client.calls, [])
+
+    async def test_prepare_sell_raw_uses_the_exact_token_amount(self) -> None:
+        client = _FakeHttpClient(
+            [
+                self.order_response(
+                    inputMint="MINT",
+                    outputMint=WSOL_MINT,
+                    inAmount="900000000",
+                    outAmount="20000000",
+                )
+            ]
+        )
+        executor = self.executor(client)
+        prepared = await executor.prepare_sell_raw("MINT", 900_000_000)
+        params = client.calls[0]["params"]
+        self.assertEqual(params["inputMint"], "MINT")
+        self.assertEqual(params["outputMint"], WSOL_MINT)
+        self.assertEqual(params["amount"], "900000000")
+        self.assertEqual(prepared.side, "sell")
+        self.assertAlmostEqual(prepared.price_sol, 0.02 / 900.0)
+
+    async def test_execute_prepared_accounts_from_executed_amounts(self) -> None:
+        client = _FakeHttpClient(
+            [
+                self.order_response(),
+                _FakeResponse(
+                    200,
+                    {
+                        "signature": "sig-exec",
+                        "inputAmountResult": "19000000",
+                        "outputAmountResult": "1000000000",
+                    },
+                ),
+            ]
+        )
+        executor = self.executor(client)
+        prepared = await executor.prepare_buy("MINT", 0.02)
+        seen: dict[str, str | None] = {}
+
+        async def before_broadcast(_prepared, _signed, signature):
+            seen["signature"] = signature
+
+        fill = await executor.execute_prepared(
+            prepared, before_broadcast=before_broadcast
+        )
+        self.assertEqual(fill.signature, "sig-exec")
+        self.assertAlmostEqual(fill.value_sol, 0.019)
+        self.assertEqual(fill.size, 1000.0)
+        self.assertAlmostEqual(fill.price_sol, 0.000019)
+        self.assertEqual([call["method"] for call in client.calls], ["get", "post"])
+        self.assertIsNotNone(seen["signature"])
+        self.assertEqual(fill.quote.in_amount, 19_000_000)
+        self.assertEqual(fill.quote.out_amount, 1_000_000_000)
+
+    async def test_buy_keeps_one_broadcast(self) -> None:
+        client = _FakeHttpClient(
+            [
+                self.order_response(),
+                _FakeResponse(
+                    200,
+                    {"signature": "sig-buy", "inputAmountResult": "20000000"},
+                ),
+            ]
+        )
+        executor = self.executor(client)
+        fill = await executor.buy("MINT", 0.02)
+        self.assertEqual(fill.signature, "sig-buy")
+        self.assertEqual([call["method"] for call in client.calls], ["get", "post"])
+
+    async def test_reconcile_classifies_the_broadcast(self) -> None:
+        def client_for(value: dict) -> _FakeHttpClient:
+            return _FakeHttpClient(
+                [
+                    _FakeResponse(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {"value": [value]},
+                        },
+                    )
+                ]
+            )
+
+        confirmed = self.executor(
+            client_for(
+                {"slot": 9, "err": None, "confirmationStatus": "confirmed"}
+            ),
+            rpc_url="https://rpc.invalid",
+        )
+        self.assertEqual(await confirmed.reconcile("sig"), "confirmed")
+
+        failed = self.executor(
+            client_for(
+                {
+                    "slot": 9,
+                    "err": {"InstructionError": [0, "Custom"]},
+                    "confirmationStatus": "confirmed",
+                }
+            ),
+            rpc_url="https://rpc.invalid",
+        )
+        self.assertEqual(await failed.reconcile("sig"), "failed")
+
+        missing = self.executor(
+            _FakeHttpClient(
+                [
+                    _FakeResponse(
+                        200,
+                        {"jsonrpc": "2.0", "id": 1, "result": {"value": [None]}},
+                    )
+                ]
+            ),
+            rpc_url="https://rpc.invalid",
+        )
+        self.assertEqual(await missing.reconcile("sig"), "not_found")
 
 
 class QuoteRobustnessTests(unittest.IsolatedAsyncioTestCase):

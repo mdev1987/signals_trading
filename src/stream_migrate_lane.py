@@ -19,7 +19,10 @@ Costs
     ``pnl = notional * ((1 + ret) * (1 - fee) / (1 + fee) - 1)``, the same
     formula as ``exit_policy_study.net``.
 
-The lane never signs or broadcasts and refuses any mode other than ``paper``.
+The default mode is ``paper`` and never signs or broadcasts. ``--mode live``
+is opt-in twice: it also needs ``--execute`` and ``LIVE_TRADING_ENABLED=1``.
+Live entries are prepared unsigned, run through the same v3 guards, and only
+then signed and broadcast. A guard rejection costs one quote and never SOL.
 RugCheck, Helius and CabalSpy snapshots are recorded for migrations before the
 liquidity gate; they are research data, never entry gates. The APIs are too
 slow (2-4 s) to gate a 60 s entry, which is why the lane trades the stream gate
@@ -31,6 +34,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -46,6 +50,15 @@ from typing import Any, Iterable
 import httpx
 import websockets
 
+from paper_bot.execution import (
+    LiveExecutionConfig,
+    LiveExecutionError,
+    LiveFill,
+    LiveSolanaExecutor,
+    PreparedOrder,
+    live_config_from_env,
+)
+from paper_bot.models import FillQuote
 from paper_bot.notifier import TelegramReporter
 from paper_bot.quotes import JupiterQuoteProvider
 
@@ -207,6 +220,18 @@ class LaneConfig:
     max_entry_price_gap: float = 0.0
     # Telegram lifecycle notifications (start/pause/open/close/stop).
     notify: bool = False
+    # Execution mode. ``paper`` is the default and is unchanged; ``live``
+    # requires ``--execute`` and ``LIVE_TRADING_ENABLED=1`` in ``main``.
+    mode: str = "paper"
+    execute: bool = False
+    live_max_notional_sol: float = 0.02
+    live_min_sol_reserve: float = 0.05
+    live_max_daily_loss_sol: float = 0.05
+    live_slippage_bps: int = 50
+    live_max_slippage_bps: int = 100
+    live_priority_fee_lamports: int | None = None
+    live_jito_tip_lamports: int | None = None
+    live_close_retry_s: float = 5.0
 
 
 @dataclass(slots=True)
@@ -235,6 +260,14 @@ class Position:
     last_ts: int
     quote_mint: str = ""
     entry_out_amount: int | None = None
+    # Live execution provenance. Paper positions leave these at their defaults.
+    live: bool = False
+    signal_ts: int | None = None
+    signal_px: float | None = None
+    entry_value_sol: float | None = None
+    entry_signature: str | None = None
+    exit_attempts: int = 0
+    exit_last_attempt_ms: int = 0
 
 
 _DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
@@ -601,9 +634,28 @@ class StreamMigrateLane:
                 slippage_bps=config.quote_slippage_bps,
                 max_slippage_bps=config.quote_max_slippage_bps,
             )
-            if config.quote_checks
+            if config.quote_checks and config.mode == "paper"
             else None
         )
+        self.live: LiveSolanaExecutor | None = None
+        self.live_config: LiveExecutionConfig | None = None
+        self.live_blocked_reason: str | None = None
+        self._live_balance: float | None = None
+        self._live_starting_balance: float | None = None
+        self._live_lock_handle: Any | None = None
+        self._live_close_tasks: set[str] = set()
+        self._last_broadcast_signature: str | None = None
+        if config.mode == "live":
+            self.live_config = live_config_from_env(
+                env,
+                enabled=True,
+                slippage_bps=config.live_slippage_bps,
+                max_notional_sol=config.live_max_notional_sol,
+                priority_fee_lamports=config.live_priority_fee_lamports,
+                jito_tip_lamports=config.live_jito_tip_lamports,
+                max_slippage_bps=config.live_max_slippage_bps,
+            )
+            self.live = LiveSolanaExecutor(self.live_config)
         self.quote_tasks: set[asyncio.Task[None]] = set()
         self.quote_inflight: set[str] = set()
         self.quote_last_attempt: dict[str, int] = {}
@@ -617,6 +669,7 @@ class StreamMigrateLane:
         self._tick_task: asyncio.Task[None] | None = None
         self._stats_dirty = True
         self._last_summary = 0.0
+        self._last_live_balance_check = 0.0
         self._started_at = int(time.time() * 1000)
 
     # -- persistence ------------------------------------------------------
@@ -635,6 +688,173 @@ class StreamMigrateLane:
     @property
     def quotes_path(self) -> Path:
         return self.config.run_dir / "quotes.jsonl"
+
+    @property
+    def intents_path(self) -> Path:
+        return self.config.run_dir / "intents.jsonl"
+
+    def acquire_instance_lock(self) -> None:
+        """Refuse a second live process on the same run directory."""
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        path = self.config.run_dir / "lane.lock"
+        handle = path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise SystemExit(f"another lane holds {path}") from exc
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+        self._live_lock_handle = handle
+
+    def release_instance_lock(self) -> None:
+        handle = self._live_lock_handle
+        if handle is None:
+            return
+        with contextlib.suppress(OSError):
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+        self._live_lock_handle = None
+
+    def _append_intent(self, row: dict[str, Any]) -> None:
+        """Append one live intent transition; called before broadcast."""
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        with self.intents_path.open("a", encoding="utf-8") as handle:
+            handle.write(_dumps(row) + "\n")
+
+    def _intent_key(self, row: dict[str, Any]) -> str:
+        return str(
+            row.get("intent_id")
+            or row.get("request_id")
+            or row.get("signature")
+            or f"{row.get('mint')}:{row.get('prepared_at')}"
+        )
+
+    def recover_live_intents(self) -> None:
+        """Reconcile the intent journal before any new entry.
+
+        A ``broadcast`` or ``unknown`` intent with no terminal row cannot be
+        retried safely: the transaction may already be on chain. A
+        ``confirmed`` exit means the position was sold even if the process died
+        before appending the trade, so it is recorded here. Entries stay blocked
+        until an operator resolves any remaining unknown.
+        """
+        if not self.intents_path.exists():
+            return
+        latest: dict[str, str] = {}
+        confirmed_exits: dict[str, dict[str, Any]] = {}
+        confirmed_entries: dict[str, dict[str, Any]] = {}
+        try:
+            lines = self.intents_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            self.live_blocked_reason = "intents_unreadable"
+            LOGGER.error("live intents unreadable: %s", exc)
+            return
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            key = self._intent_key(row)
+            latest[key] = str(row.get("event") or "")
+            if (
+                row.get("event") == "confirmed"
+                and row.get("action") == "exit"
+                and row.get("mint")
+            ):
+                confirmed_exits[str(row["mint"])] = row
+            elif (
+                row.get("event") == "confirmed"
+                and row.get("action") == "entry"
+                and row.get("mint")
+            ):
+                confirmed_entries[str(row["mint"])] = row
+        for mint, row in confirmed_exits.items():
+            position = self.positions.get(mint)
+            if position is None:
+                continue
+            exit_at = int(row.get("at") or 0)
+            if exit_at and exit_at < position.entry_ts:
+                # An older exit for the same mint must not close a newer entry.
+                continue
+            value_sol = float(row.get("value_sol") or 0.0)
+            if value_sol <= 0:
+                continue
+            self._record_live_trade(
+                position,
+                exit_px=float(row.get("price_sol") or 0.0) or position.last_px,
+                exit_value_sol=value_sol,
+                exit_signature=row.get("signature"),
+                exit_ts=exit_at or int(time.time() * 1000),
+                reason="resume_confirmed",
+            )
+        for mint, row in confirmed_entries.items():
+            if mint in self.positions:
+                continue
+            exit_row = confirmed_exits.get(mint)
+            if exit_row is not None and int(
+                exit_row.get("at") or 0
+            ) >= int(row.get("at") or 0):
+                continue
+            signature = row.get("signature")
+            if any(
+                trade.get("entry_signature") == signature
+                for trade in self.trades
+            ):
+                continue
+            value_sol = float(row.get("value_sol") or 0.0)
+            price_sol = float(row.get("price_sol") or 0.0)
+            if value_sol <= 0 or price_sol <= 0:
+                continue
+            at = int(row.get("at") or time.time() * 1000)
+            trigger_ts = int(row.get("trigger_ts") or at)
+            self.positions[mint] = Position(
+                mint=mint,
+                trigger_ts=trigger_ts,
+                entry_ts=at,
+                entry_px=price_sol,
+                notional_sol=value_sol,
+                liquidity_sol=float(row.get("liquidity_sol") or 0.0),
+                pool=str(row.get("pool") or ""),
+                mcap_sol=(
+                    float(row["mcap_sol"])
+                    if row.get("mcap_sol") is not None
+                    else None
+                ),
+                delay_ms=at - trigger_ts,
+                last_px=price_sol,
+                last_ts=at,
+                quote_mint=str(row.get("quote_mint") or ""),
+                entry_out_amount=(
+                    int(row["out_amount"]) if row.get("out_amount") else None
+                ),
+                live=True,
+                signal_ts=trigger_ts,
+                signal_px=price_sol,
+                entry_value_sol=value_sol,
+                entry_signature=signature,
+            )
+            self.prints[mint].append((at, price_sol))
+            self.live_blocked_reason = (
+                self.live_blocked_reason or "resumed_open_position"
+            )
+            LOGGER.warning(
+                "recovered confirmed live entry for %s; it will be sold", mint
+            )
+        unresolved = sorted(
+            key for key, event in latest.items() if event in ("broadcast", "unknown")
+        )
+        if unresolved:
+            self.live_blocked_reason = "unresolved_broadcast"
+            LOGGER.error(
+                "live entries blocked: %d unresolved broadcast intent(s): %s",
+                len(unresolved),
+                ", ".join(unresolved[:3]),
+            )
 
     def load_state(self, now_ms: int | None = None) -> None:
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
@@ -673,6 +893,12 @@ class StreamMigrateLane:
         except (OSError, json.JSONDecodeError) as exc:
             LOGGER.warning("state.json unreadable, starting fresh: %s", exc)
             return
+        state_mode = str(payload.get("mode") or "paper")
+        if state_mode != self.config.mode:
+            raise SystemExit(
+                f"state.json is {state_mode} mode; refusing to load it in "
+                f"{self.config.mode} mode"
+            )
         now = int(time.time() * 1000) if now_ms is None else now_ms
         for raw in payload.get("positions", []):
             try:
@@ -684,6 +910,14 @@ class StreamMigrateLane:
                 (position.last_ts, position.last_px)
             )
             if position.entry_ts + self.config.horizon_ms <= now:
+                if self.config.mode == "live":
+                    # Never write off a live position: the tokens are on chain.
+                    # ``run`` schedules the sell after intent recovery, and
+                    # entries stay blocked until the wallet is flat.
+                    self.live_blocked_reason = (
+                        self.live_blocked_reason or "resumed_open_position"
+                    )
+                    continue
                 # A restarted process cannot replay the missed window; close at
                 # the last known print, or write off if it is stale.
                 deadline = position.entry_ts + self.config.horizon_ms
@@ -702,7 +936,9 @@ class StreamMigrateLane:
     def persist_state(self) -> None:
         payload = {
             "version": 1,
+            "mode": self.config.mode,
             "updated_at": int(time.time() * 1000),
+            "live_blocked_reason": self.live_blocked_reason,
             "config": {
                 "min_liquidity_sol": self.config.min_liquidity_sol,
                 "horizon_ms": self.config.horizon_ms,
@@ -765,6 +1001,9 @@ class StreamMigrateLane:
         if self.paused:
             self.skips["paused"] += 1
             return
+        if self.live_blocked_reason:
+            self.skips["live_blocked"] += 1
+            return
 
         # The study only priced WSOL-quoted migrations; a non-WSOL
         # ``quoteInPool`` is not a SOL amount and must never pass the gate.
@@ -826,7 +1065,9 @@ class StreamMigrateLane:
             self._expire(pending)
             return
         if notional >= self.config.min_notional_sol:
-            if self.quotes is not None and self.config.entry_quote_required:
+            if self.config.mode == "live" or (
+                self.quotes is not None and self.config.entry_quote_required
+            ):
                 self._begin_quoted_open(pending, ts, px)
             else:
                 self._open(pending, ts, px)
@@ -871,6 +1112,9 @@ class StreamMigrateLane:
         the route is retried every 400 ms so a live order would not be dropped
         on the first ``quote_not_ready``.
         """
+        if self.config.mode == "live":
+            await self._quoted_open_live(pending, entry_ts, entry_px)
+            return
         opened = False
         rejection: str | None = None
         for _ in range(8):
@@ -938,6 +1182,547 @@ class StreamMigrateLane:
             if ratio > gap or ratio * gap < 1.0:
                 return "entry_quote_price_gap"
         return None
+
+    # -- live execution ---------------------------------------------------
+    def _live_daily_pnl(self) -> float:
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        total = 0.0
+        for trade in self.trades:
+            if not trade.get("live"):
+                continue
+            try:
+                exit_ts = int(trade.get("exit_ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if time.strftime("%Y-%m-%d", time.gmtime(exit_ts / 1000)) != today:
+                continue
+            total += float(trade.get("pnl_sol") or 0.0)
+        return total
+
+    async def _live_balance_ok(self, notional_sol: float) -> bool:
+        if self.live is None:
+            return False
+        try:
+            balance = await self.live.sol_balance()
+        except LiveExecutionError as exc:
+            LOGGER.warning("live balance check failed: %s", exc.reason)
+            return False
+        self._live_balance = balance
+        return balance >= notional_sol + self.config.live_min_sol_reserve
+
+    async def _refresh_live_balance(self) -> None:
+        if self.live is None:
+            return
+        try:
+            self._live_balance = await self.live.sol_balance()
+        except LiveExecutionError as exc:
+            LOGGER.warning("live balance refresh failed: %s", exc.reason)
+
+    def _intent_id(self, prepared: PreparedOrder) -> str:
+        return (
+            f"{prepared.mint}:{prepared.quoted_at_ms}:{prepared.action}"
+        )
+
+    async def _quoted_open_live(
+        self,
+        pending: PendingEntry,
+        entry_ts: int,
+        entry_px: float,
+    ) -> None:
+        """Prepare, guard and execute one live entry.
+
+        The order is built unsigned first, so the impact and price-gap guards
+        see the route before anything is signed. Any ambiguous broadcast blocks
+        new entries instead of retrying: a retry could buy the same token twice.
+        """
+        if self.live is None:
+            self.live_blocked_reason = "live_executor_missing"
+            return
+        opened = False
+        rejection: str | None = None
+        for _ in range(8):
+            if self.live_blocked_reason:
+                rejection = "live_blocked"
+                break
+            if (
+                self.config.live_max_daily_loss_sol > 0
+                and self._live_daily_pnl()
+                <= -self.config.live_max_daily_loss_sol
+            ):
+                rejection = "live_daily_loss_cap"
+                break
+            prepared: PreparedOrder | None = None
+            try:
+                prepared = await asyncio.wait_for(
+                    self.live.prepare_buy(
+                        pending.mint, self.config.notional_sol
+                    ),
+                    timeout=self.config.quote_timeout_s + 2.0,
+                )
+            except asyncio.TimeoutError:
+                rejection = "entry_quote_unavailable"
+                break
+            except LiveExecutionError as exc:
+                rejection = exc.reason
+                # Only an unindexed pool is worth retrying inside the entry
+                # window. A guard rejection or a terminal order error is
+                # definitive: retrying just burns quotes or stays broken.
+                if exc.reason != "quote_not_ready":
+                    break
+            except Exception as exc:  # noqa: BLE001 - a failed quote is a record
+                LOGGER.warning("live prepare failed for %s: %s", pending.mint, exc)
+                rejection = "entry_quote_unavailable"
+                break
+            else:
+                rejection = self._entry_quote_rejection(
+                    prepared.to_row(), entry_px
+                )
+                if rejection is None and not await self._live_balance_ok(
+                    self.config.notional_sol
+                ):
+                    rejection = "live_insufficient_balance"
+                if rejection is None:
+                    if self.pending.get(pending.mint) is not pending:
+                        return
+                    fill = await self._execute_live_prepared(
+                        prepared,
+                        action="entry",
+                        mint=pending.mint,
+                        pending=pending,
+                    )
+                    if fill is not None:
+                        self._open_live(pending, entry_ts, entry_px, fill)
+                        opened = True
+                    break
+                if rejection in {
+                    "entry_quote_impact",
+                    "entry_quote_price_gap",
+                    "live_insufficient_balance",
+                    "live_daily_loss_cap",
+                }:
+                    break
+            if self.pending.get(pending.mint) is not pending:
+                break
+            if int(time.time() * 1000) >= pending.expires_ts:
+                break
+            await asyncio.sleep(0.4)
+        self.quote_inflight.discard(pending.mint)
+        if not opened and self.pending.get(pending.mint) is pending:
+            reason = rejection or (
+                "live_blocked"
+                if self.live_blocked_reason
+                else "entry_quote_unavailable"
+            )
+            self.skips[reason] += 1
+            LOGGER.info("live entry skipped for %s (%s)", pending.mint, reason)
+            # The live loop has consumed the entry window; a pending candidate
+            # must not survive to be quoted again on a later print.
+            self.pending.pop(pending.mint, None)
+
+    async def _journal_broadcast(
+        self,
+        prepared: PreparedOrder,
+        signed: str,
+        signature: str | None,
+    ) -> None:
+        """Persist the signature before the HTTP broadcast."""
+        self._last_broadcast_signature = signature
+        self._append_intent(
+            {
+                "event": "broadcast",
+                "intent_id": self._intent_id(prepared),
+                "action": prepared.action,
+                "side": prepared.side,
+                "mint": prepared.mint,
+                "request_id": prepared.request_id,
+                "signature": signature,
+                "at": int(time.time() * 1000),
+            }
+        )
+
+    def _fill_from_prepared(
+        self, prepared: PreparedOrder, signature: str | None
+    ) -> LiveFill:
+        """Reconstruct a fill from a prepared order after a timeout.
+
+        Used only when the RPC says the broadcast signature confirmed. The
+        swap ran, so the quoted amounts are the best available accounting; a
+        second sell or buy is never attempted.
+        """
+        if prepared.side == "buy":
+            size = prepared.out_amount / (10**prepared.token_decimals)
+            value_sol = prepared.in_amount / 1_000_000_000
+        else:
+            size = prepared.in_amount / (10**prepared.token_decimals)
+            value_sol = prepared.out_amount / 1_000_000_000
+        quote = FillQuote(
+            price_sol=value_sol / size if size else prepared.price_sol,
+            source="jupiter_live_reconciled",
+            in_amount=prepared.in_amount,
+            out_amount=prepared.out_amount,
+            price_impact_pct=prepared.price_impact_pct,
+            router=prepared.router or "jupiter",
+            request_id=prepared.request_id,
+            latency_ms=prepared.latency_ms,
+            quoted_at_ms=prepared.quoted_at_ms,
+            slippage_bps=prepared.slippage_bps,
+            raw={"prepared": prepared.raw, "reconciled": True},
+        )
+        return LiveFill(
+            price_sol=quote.price_sol,
+            size=size,
+            value_sol=value_sol,
+            signature=str(signature or ""),
+            quote=quote,
+            latency_ms=prepared.latency_ms,
+            confirmed_at_ms=int(time.time() * 1000),
+        )
+
+    async def _reconcile_broadcast(
+        self, prepared: PreparedOrder
+    ) -> tuple[str, LiveFill | None]:
+        """Classify an ambiguous broadcast and rebuild a fill if it landed."""
+        if self.live is None:
+            return "unknown", None
+        signature = self._last_broadcast_signature
+        state = await self.live.reconcile(signature)
+        if state == "confirmed":
+            return state, self._fill_from_prepared(prepared, signature)
+        return state, None
+
+    async def _execute_live_prepared(
+        self,
+        prepared: PreparedOrder,
+        *,
+        action: str,
+        mint: str,
+        pending: PendingEntry | None = None,
+    ) -> LiveFill | None:
+        if self.live is None:
+            return None
+        intent_id = self._intent_id(prepared)
+        self._last_broadcast_signature = None
+        prepared_row: dict[str, Any] = {
+            "event": "prepared",
+            "intent_id": intent_id,
+            "action": action,
+            "side": prepared.side,
+            "mint": mint,
+            "request_id": prepared.request_id,
+            "price_sol": prepared.price_sol,
+            "in_amount": prepared.in_amount,
+            "out_amount": prepared.out_amount,
+            "prepared_at": prepared.quoted_at_ms,
+            "at": int(time.time() * 1000),
+        }
+        if pending is not None:
+            prepared_row.update(
+                {
+                    "trigger_ts": pending.trigger_ts,
+                    "liquidity_sol": pending.liquidity_sol,
+                    "pool": pending.pool,
+                    "mcap_sol": pending.mcap_sol,
+                    "quote_mint": pending.quote_mint,
+                }
+            )
+        self._append_intent(prepared_row)
+        try:
+            fill = await self.live.execute_prepared(
+                prepared, before_broadcast=self._journal_broadcast
+            )
+        except LiveExecutionError as exc:
+            ambiguous = exc.reason in {
+                "live_execute_timeout",
+                "live_execute_network",
+                "live_execute_json",
+                "live_missing_signature",
+            }
+            recovered: LiveFill | None = None
+            state = "failed"
+            if ambiguous:
+                state, recovered = await self._reconcile_broadcast(prepared)
+            event = (
+                "confirmed"
+                if recovered is not None
+                else ("unknown" if state in {"unknown", "pending", "not_found"} else "failed")
+            )
+            self._append_intent(
+                {
+                    "event": event,
+                    "intent_id": intent_id,
+                    "action": action,
+                    "side": prepared.side,
+                    "mint": mint,
+                    "request_id": prepared.request_id,
+                    "signature": self._last_broadcast_signature,
+                    "reason": exc.reason,
+                    "reconcile": state,
+                    "detail": str(exc)[:240],
+                    "at": int(time.time() * 1000),
+                }
+            )
+            if recovered is not None:
+                LOGGER.warning(
+                    "live %s for %s timed out but signature confirmed; "
+                    "accounted from the prepared order",
+                    action,
+                    mint,
+                )
+                return recovered
+            if event == "failed":
+                LOGGER.warning(
+                    "live %s failed for %s (%s)", action, mint, exc.reason
+                )
+                return None
+            self.live_blocked_reason = f"unresolved_{exc.reason}"
+            LOGGER.error(
+                "live %s outcome unknown for %s (%s, %s); entries blocked",
+                action,
+                mint,
+                exc.reason,
+                state,
+            )
+            self._notify(
+                "\n".join(
+                    [
+                        "⚠️ **LIVE OUTCOME UNKNOWN**",
+                        _DIVIDER,
+                        f"🪙 **Token** · `{_mint_short(mint)}`",
+                        f"🧾 **Action** · `{action}`",
+                        f"📝 **Reason** · `{exc.reason}`",
+                        f"🔎 **Reconcile** · `{state}`",
+                        "🛑 Entries are blocked; reconcile the wallet.",
+                    ]
+                )
+            )
+            return None
+        self._append_intent(
+            {
+                "event": "confirmed",
+                "intent_id": intent_id,
+                "action": action,
+                "side": prepared.side,
+                "mint": mint,
+                "request_id": prepared.request_id,
+                "signature": fill.signature,
+                "price_sol": fill.price_sol,
+                "in_amount": fill.quote.in_amount,
+                "out_amount": fill.quote.out_amount,
+                "value_sol": fill.value_sol,
+                "at": fill.confirmed_at_ms or int(time.time() * 1000),
+            }
+        )
+        return fill
+
+    def _open_live(
+        self,
+        pending: PendingEntry,
+        entry_ts: int,
+        entry_px: float,
+        fill: LiveFill,
+    ) -> None:
+        if self.pending.get(pending.mint) is not pending:
+            return
+        del self.pending[pending.mint]
+        fill_ts = fill.confirmed_at_ms or int(time.time() * 1000)
+        position = Position(
+            mint=pending.mint,
+            trigger_ts=pending.trigger_ts,
+            entry_ts=fill_ts,
+            entry_px=fill.price_sol,
+            notional_sol=fill.value_sol,
+            liquidity_sol=pending.liquidity_sol,
+            pool=pending.pool,
+            mcap_sol=pending.mcap_sol,
+            delay_ms=fill_ts - pending.trigger_ts,
+            last_px=fill.price_sol,
+            last_ts=fill_ts,
+            quote_mint=pending.quote_mint,
+            entry_out_amount=fill.quote.out_amount,
+            live=True,
+            signal_ts=entry_ts,
+            signal_px=entry_px,
+            entry_value_sol=fill.value_sol,
+            entry_signature=fill.signature,
+        )
+        if self.live_blocked_reason == "resumed_open_position":
+            self.live_blocked_reason = None
+        self.positions[position.mint] = position
+        self.prints[position.mint].append((fill_ts, fill.price_sol))
+        if self._live_balance is not None:
+            self._live_balance -= fill.value_sol
+        self.persist_state()
+        LOGGER.info(
+            "live entry %s pool=%s liq=%.1f delay=%dms px=%.9g sig=%s",
+            position.mint,
+            position.pool,
+            position.liquidity_sol,
+            position.delay_ms,
+            position.entry_px,
+            fill.signature,
+        )
+        self._notify(
+            format_open_message(
+                position,
+                fill.quote.to_dict(),
+                open_count=len(self.positions),
+                max_open=self.config.max_open,
+                balance_before=(
+                    self._live_balance + fill.value_sol
+                    if self._live_balance is not None
+                    else None
+                ),
+                balance_after=self._live_balance,
+            )
+        )
+
+    def _schedule_live_close(self, position: Position) -> None:
+        if position.mint in self._live_close_tasks:
+            return
+        if (self.live_blocked_reason or "").startswith("unresolved_"):
+            # A previous exit broadcast may have landed. Let the operator
+            # reconcile the wallet rather than risk selling twice.
+            return
+        now_ms = int(time.time() * 1000)
+        if (
+            now_ms - position.exit_last_attempt_ms
+            < self.config.live_close_retry_s * 1000
+        ):
+            return
+        self._live_close_tasks.add(position.mint)
+        task = asyncio.create_task(self._close_live(position))
+        task.add_done_callback(
+            lambda _task, mint=position.mint: self._live_close_tasks.discard(mint)
+        )
+
+    async def _close_live(self, position: Position) -> None:
+        if self.live is None:
+            return
+        position.exit_attempts += 1
+        position.exit_last_attempt_ms = int(time.time() * 1000)
+        self.persist_state()
+        raw_amount = position.entry_out_amount
+        if not raw_amount:
+            try:
+                raw_amount = await self.live.token_balance_raw(position.mint)
+            except LiveExecutionError as exc:
+                LOGGER.warning(
+                    "live exit balance check failed for %s (%s)",
+                    position.mint,
+                    exc.reason,
+                )
+                return
+        if not raw_amount:
+            self.skips["live_exit_no_amount"] += 1
+            LOGGER.error(
+                "live exit has no token amount for %s; position kept",
+                position.mint,
+            )
+            return
+        try:
+            prepared = await self.live.prepare_sell_raw(
+                position.mint, int(raw_amount)
+            )
+        except LiveExecutionError as exc:
+            self.skips["live_exit_prepare_failed"] += 1
+            LOGGER.warning(
+                "live exit prepare failed for %s (%s)",
+                position.mint,
+                exc.reason,
+            )
+            return
+        fill = await self._execute_live_prepared(
+            prepared, action="exit", mint=position.mint
+        )
+        if fill is None:
+            return
+        if position.mint in self.positions:
+            self._close_live_position(position, fill)
+
+    def _close_live_position(
+        self, position: Position, fill: LiveFill
+    ) -> None:
+        self._record_live_trade(
+            position,
+            exit_px=fill.price_sol,
+            exit_value_sol=fill.value_sol,
+            exit_signature=fill.signature,
+            exit_ts=fill.confirmed_at_ms or int(time.time() * 1000),
+            reason="horizon",
+        )
+
+    def _record_live_trade(
+        self,
+        position: Position,
+        *,
+        exit_px: float,
+        exit_value_sol: float,
+        exit_signature: str | None,
+        exit_ts: int,
+        reason: str,
+    ) -> None:
+        entry_value = float(position.entry_value_sol or position.notional_sol)
+        if entry_value <= 0:
+            entry_value = position.notional_sol
+        ret = (
+            min(exit_value_sol / entry_value - 1.0, RETURN_CAP)
+            if entry_value > 0
+            else -1.0
+        )
+        pnl = exit_value_sol - entry_value
+        balance_before = self._live_balance
+        trade = {
+            "mint": position.mint,
+            "trigger_ts": position.trigger_ts,
+            "signal_ts": position.signal_ts or position.trigger_ts,
+            "signal_px": position.signal_px or position.entry_px,
+            "entry_ts": position.entry_ts,
+            "entry_px": position.entry_px,
+            "exit_ts": exit_ts,
+            "exit_px": exit_px,
+            "return_pct": ret,
+            "pnl_sol": pnl,
+            "liquidity_sol": position.liquidity_sol,
+            "pool": position.pool,
+            "quote_mint": position.quote_mint,
+            "mcap_sol": position.mcap_sol,
+            "delay_ms": position.delay_ms,
+            "exit_reason": reason,
+            "entry_out_amount": position.entry_out_amount,
+            "entry_value_sol": entry_value,
+            "exit_value_sol": exit_value_sol,
+            "entry_signature": position.entry_signature,
+            "exit_signature": exit_signature,
+            "live": True,
+        }
+        self._append_trade(trade)
+        self.positions.pop(position.mint, None)
+        self.prints.pop(position.mint, None)
+        if (
+            self.live_blocked_reason == "resumed_open_position"
+            and not self.positions
+        ):
+            self.live_blocked_reason = None
+        if self._live_balance is not None:
+            self._live_balance += exit_value_sol
+        self.persist_state()
+        LOGGER.info(
+            "live exit %s reason=%s ret=%.1f%% pnl=%.4f SOL sig=%s",
+            position.mint,
+            reason,
+            ret * 100.0,
+            pnl,
+            exit_signature,
+        )
+        self._notify(
+            format_close_message(
+                trade,
+                stats=self.stats(),
+                open_count=len(self.positions),
+                balance_before=balance_before,
+                balance_after=self._live_balance,
+            )
+        )
 
     def _open(
         self,
@@ -1334,14 +2119,39 @@ class StreamMigrateLane:
             await self.notifier.stop()
 
     def _startup_message(self) -> str:
+        live = self.config.mode == "live"
         quote_mode = (
             "required"
             if self.config.entry_quote_required
             else ("recorded" if self.quotes is not None else "off")
         )
+        if live:
+            quote_mode = "prepare → guard → execute"
+        size_line = (
+            f"📦 **Size** · `{self.config.notional_sol:g} SOL` · "
+            f"cap `{self.config.live_max_notional_sol:g}` · "
+            f"reserve `{self.config.live_min_sol_reserve:g}`"
+            if live
+            else f"📦 **Size** · `{self.config.notional_sol:g} SOL` · "
+            f"fee `{self.config.fee * 100:g}%/side`"
+        )
+        exit_line = (
+            f"⏳ **Exit** · `{self.config.horizon_ms / 1000:g} s` live sell"
+            if live
+            else f"⏳ **Exit** · `{self.config.horizon_ms / 1000:g} s` mark · "
+            f"`{self.config.freshness_ms / 1000:g} s` freshness"
+        )
+        title = "🔴 **LIVE LANE ONLINE**" if live else "🚀 **PAPER LANE ONLINE**"
+        footer = (
+            f"🛡️ **Daily loss cap** · "
+            f"`{self.config.live_max_daily_loss_sol:g} SOL` · "
+            "`SIGUSR1` pauses/resumes entries"
+            if live
+            else "🧪 Paper only · `SIGUSR1` pauses/resumes entries"
+        )
         return "\n".join(
             [
-                "🚀 **PAPER LANE ONLINE**",
+                title,
                 _DIVIDER,
                 "🧠 **Rule** · `scanner_pumpfun_amm_migrate_liquidity_v1`",
                 f"📁 **Sample** · `{self.config.run_dir.name}`",
@@ -1350,10 +2160,8 @@ class StreamMigrateLane:
                 f"≥`{self.config.min_liquidity_sol:g} SOL`",
                 f"⚡ **Entry** · First BUY ≤`{self.config.entry_window_ms / 1000:g} s` · "
                 f"≥`{self.config.min_notional_sol:g} SOL`",
-                f"⏳ **Exit** · `{self.config.horizon_ms / 1000:g} s` mark · "
-                f"`{self.config.freshness_ms / 1000:g} s` freshness",
-                f"📦 **Size** · `{self.config.notional_sol:g} SOL` · "
-                f"fee `{self.config.fee * 100:g}%/side`",
+                exit_line,
+                size_line,
                 f"💳 **Cash** · `{self.balance_sol():.4f} SOL` · "
                 f"start `{self.config.starting_sol:g} SOL`",
                 f"💱 **Jupiter quotes** · `{quote_mode}`",
@@ -1361,16 +2169,23 @@ class StreamMigrateLane:
                 f"{len(self.trades)} closed`",
                 _DIVIDER,
                 f"🕒 **Started** · `{_utc(self._started_at)}`",
-                "🧪 Paper only · `SIGUSR1` pauses/resumes entries",
+                footer,
             ]
         )
 
     def _shutdown_message(self, reason: str) -> str:
         stats = self.stats()
         runtime = _duration(time.monotonic() - self._started_mono)
+        live = self.config.mode == "live"
+        title = "🛑 **LIVE LANE STOPPED**" if live else "🛑 **PAPER LANE STOPPED**"
+        tail = (
+            "♻️ Open live positions were persisted; tokens stay on chain"
+            if live
+            else "♻️ Open positions were persisted and will resume"
+        )
         return "\n".join(
             [
-                "🛑 **PAPER LANE STOPPED**",
+                title,
                 _DIVIDER,
                 f"📝 **Reason** · `{reason}`",
                 f"⏱️ **Runtime** · `{runtime}`",
@@ -1390,7 +2205,7 @@ class StreamMigrateLane:
                 f"💳 **Cash** · `{self.balance_sol():.4f} SOL` · "
                 f"start `{self.config.starting_sol:g} SOL`",
                 _DIVIDER,
-                "♻️ Open positions were persisted and will resume",
+                tail,
             ]
         )
 
@@ -1398,6 +2213,9 @@ class StreamMigrateLane:
         for position in list(self.positions.values()):
             deadline = position.entry_ts + self.config.horizon_ms
             if now_ms < deadline:
+                continue
+            if self.config.mode == "live":
+                self._schedule_live_close(position)
                 continue
             exit_px = pick_exit_price(
                 self.prints.get(position.mint, ()),
@@ -1418,7 +2236,9 @@ class StreamMigrateLane:
 
     # -- stats ------------------------------------------------------------
     def balance_sol(self) -> float:
-        """Cash balance: starting SOL, plus realised PnL, minus open notional."""
+        """Cash balance: the live wallet in live mode, the paper ledger in paper."""
+        if self.config.mode == "live":
+            return self._live_balance if self._live_balance is not None else 0.0
         realised = sum(float(t["pnl_sol"]) for t in self.trades)
         deployed = sum(p.notional_sol for p in self.positions.values())
         return self.config.starting_sol + realised - deployed
@@ -1461,7 +2281,14 @@ class StreamMigrateLane:
                 self.recorder.cabalspy_calls if self.recorder else 0
             ),
             "paused": self.paused,
-            "starting_sol": self.config.starting_sol,
+            "mode": self.config.mode,
+            "live_blocked_reason": self.live_blocked_reason,
+            "starting_sol": (
+                self._live_starting_balance
+                if self.config.mode == "live"
+                and self._live_starting_balance is not None
+                else self.config.starting_sol
+            ),
             "balance_sol": self.balance_sol(),
             "quotes_ok": dict(self.quote_ok),
             "quotes_failed": dict(self.quote_errors),
@@ -1479,7 +2306,7 @@ class StreamMigrateLane:
             self.persist_state()
         payload = {
             "rule": "scanner_pumpfun_amm_migrate_liquidity_v1",
-            "mode": "paper",
+            "mode": self.config.mode,
             "config": {
                 "min_liquidity_sol": self.config.min_liquidity_sol,
                 "horizon_ms": self.config.horizon_ms,
@@ -1496,6 +2323,11 @@ class StreamMigrateLane:
                     self.config.max_entry_price_impact_pct
                 ),
                 "max_entry_price_gap": self.config.max_entry_price_gap,
+                "live_max_notional_sol": self.config.live_max_notional_sol,
+                "live_min_sol_reserve": self.config.live_min_sol_reserve,
+                "live_max_daily_loss_sol": self.config.live_max_daily_loss_sol,
+                "live_slippage_bps": self.config.live_slippage_bps,
+                "live_max_slippage_bps": self.config.live_max_slippage_bps,
             },
             "stats": self.stats(),
             "updated_at": int(time.time() * 1000),
@@ -1512,6 +2344,12 @@ class StreamMigrateLane:
             now = int(time.time() * 1000)
             self.expire_pending(now)
             self.close_due(now)
+            if (
+                self.config.mode == "live"
+                and now - self._last_live_balance_check >= 30_000
+            ):
+                self._last_live_balance_check = now
+                asyncio.create_task(self._refresh_live_balance())
             self.write_summary()
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=interval)
@@ -1520,8 +2358,27 @@ class StreamMigrateLane:
 
     async def run(self) -> None:
         self._started_mono = time.monotonic()
+        if self.config.mode == "live":
+            self.acquire_instance_lock()
+            if self.live is None:
+                self.release_instance_lock()
+                raise SystemExit("live mode requires a live executor")
+            try:
+                self._live_balance = await self.live.sol_balance()
+                self._live_starting_balance = self._live_balance
+            except LiveExecutionError as exc:
+                self.release_instance_lock()
+                raise SystemExit(
+                    f"live startup balance check failed: {exc.reason}"
+                ) from exc
         self._started_at = int(time.time() * 1000)
         self.load_state()
+        if self.config.mode == "live":
+            self.recover_live_intents()
+            now = int(time.time() * 1000)
+            for position in list(self.positions.values()):
+                if position.entry_ts + self.config.horizon_ms <= now:
+                    self._schedule_live_close(position)
         self.persist_state()
         await self.start_notifier()
         self._tick_task = asyncio.create_task(self.tick_loop())
@@ -1566,8 +2423,8 @@ class StreamMigrateLane:
     async def shutdown(self) -> None:
         self._stop.set()
         # A shutdown is not a market event, so open positions are persisted and
-        # resumed on the next start. If the window already passed while the
-        # lane was down, ``load_state`` closes them as ``resume_expired``.
+        # resumed on the next start. In live mode the tokens stay on chain; the
+        # intent journal marks any broadcast still in flight.
         self.persist_state()
         self.write_summary(force=True)
         if self._tick_task is not None:
@@ -1581,6 +2438,7 @@ class StreamMigrateLane:
             await self.recorder.aclose()
         if self.quotes is not None:
             await self.quotes.close()
+        self.release_instance_lock()
         LOGGER.info("stopped: %s", _dumps(self.stats()))
         await self.stop_notifier(self._stop_reason)
 
@@ -1603,7 +2461,14 @@ def load_env(path: Path) -> dict[str, str]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", default="paper", choices=("paper",))
+    parser.add_argument(
+        "--mode", default="paper", choices=("paper", "live")
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="required for --mode live; without it live refuses to start",
+    )
     parser.add_argument(
         "--run-dir",
         type=Path,
@@ -1671,6 +2536,36 @@ def build_parser() -> argparse.ArgumentParser:
         "(0 = off)",
     )
     parser.add_argument(
+        "--live-max-notional-sol",
+        type=float,
+        default=0.02,
+        help="live per-trade cap enforced by the executor guard",
+    )
+    parser.add_argument(
+        "--live-min-sol-reserve",
+        type=float,
+        default=0.05,
+        help="keep at least this much SOL in the wallet for fees/rent",
+    )
+    parser.add_argument(
+        "--live-max-daily-loss-sol",
+        type=float,
+        default=0.05,
+        help="stop new live entries after this realised daily loss (0 = off)",
+    )
+    parser.add_argument("--live-slippage-bps", type=int, default=50)
+    parser.add_argument("--live-max-slippage-bps", type=int, default=100)
+    parser.add_argument(
+        "--live-priority-fee-lamports", type=int, default=None
+    )
+    parser.add_argument("--live-jito-tip-lamports", type=int, default=None)
+    parser.add_argument(
+        "--live-close-retry-s",
+        type=float,
+        default=5.0,
+        help="minimum delay between live exit attempts for one position",
+    )
+    parser.add_argument(
         "--notify",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1682,12 +2577,34 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.mode != "paper":
-        raise SystemExit("only --mode paper is allowed")
+    env = load_env(args.env_file)
+    if args.mode == "live":
+        if not args.execute:
+            raise SystemExit("--mode live requires --execute")
+        if env.get("LIVE_TRADING_ENABLED") != "1":
+            raise SystemExit("--mode live requires LIVE_TRADING_ENABLED=1")
+    elif args.execute:
+        raise SystemExit("--execute is only valid with --mode live")
     if not 0.0 <= args.cabalspy_sample <= 1.0:
         raise SystemExit("--cabalspy-sample must be between 0 and 1")
     if args.starting_sol <= 0:
         raise SystemExit("--starting-sol must be positive")
+    if args.notional_sol <= 0:
+        raise SystemExit("--notional-sol must be positive")
+    if args.mode == "live":
+        if args.notional_sol > args.live_max_notional_sol:
+            raise SystemExit(
+                "--notional-sol exceeds --live-max-notional-sol"
+            )
+        if args.live_min_sol_reserve < 0:
+            raise SystemExit("--live-min-sol-reserve must be >= 0")
+        if args.live_max_daily_loss_sol < 0:
+            raise SystemExit("--live-max-daily-loss-sol must be >= 0")
+        if not 0 <= args.live_slippage_bps <= args.live_max_slippage_bps <= 10_000:
+            raise SystemExit(
+                "--live-slippage-bps must be between 0 and "
+                "--live-max-slippage-bps, and the maximum at most 10000"
+            )
     if not 0.0 <= args.max_entry_price_impact_pct <= 100.0:
         raise SystemExit("--max-entry-price-impact-pct must be 0..100")
     if args.max_entry_price_gap < 0:
@@ -1731,8 +2648,17 @@ def main(argv: list[str] | None = None) -> int:
         max_entry_price_impact_pct=args.max_entry_price_impact_pct,
         max_entry_price_gap=args.max_entry_price_gap,
         notify=args.notify,
+        mode=args.mode,
+        execute=args.execute,
+        live_max_notional_sol=args.live_max_notional_sol,
+        live_min_sol_reserve=args.live_min_sol_reserve,
+        live_max_daily_loss_sol=args.live_max_daily_loss_sol,
+        live_slippage_bps=args.live_slippage_bps,
+        live_max_slippage_bps=args.live_max_slippage_bps,
+        live_priority_fee_lamports=args.live_priority_fee_lamports,
+        live_jito_tip_lamports=args.live_jito_tip_lamports,
+        live_close_retry_s=args.live_close_retry_s,
     )
-    env = load_env(args.env_file)
     lane = StreamMigrateLane(config, env)
 
     async def runner() -> None:

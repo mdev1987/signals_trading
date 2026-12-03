@@ -1,4 +1,4 @@
-# Research status — 2026-12-03
+# Research status — 2026-12-04
 
 Status: **stream migrate lane validated on 5/5 archive days; v4 (30 s hold)
 passed its pre-registered paper checkpoint and is frozen. Nothing is running,
@@ -22,10 +22,12 @@ step is a **live-readiness review**, not live deployment. The v3 sample
 prefix (7, −0.0814 SOL) are frozen and never pooled. The old channel lane is
 stopped (`oxmgr app 36`, status `stopped`), and no strategy is authorised for
 `--mode live`. The live-readiness review is
-[`LIVE_READINESS_REVIEW.md`](LIVE_READINESS_REVIEW.md) (report-only): the lane
-has no live execution path, and the existing live adapter would fill before the
-v3 guard; the review proposes a prepare/guard/execute adapter and a 0.02 SOL
-canary, neither of which is implemented or active.
+[`LIVE_READINESS_REVIEW.md`](LIVE_READINESS_REVIEW.md). The prepare/guard/
+execute adapter it specified is now **implemented paper-first and tested**
+(2026-12-04): live remains off by default and needs `--mode live --execute`
+plus `LIVE_TRADING_ENABLED=1`. The 0.02 SOL canary is still a proposal, not
+pre-registered and not active; latency separation, fee accounting and daily
+wallet reconciliation remain open (see the review's status table).
 
 ## Retired on evidence
 

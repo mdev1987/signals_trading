@@ -140,16 +140,41 @@ first live trade, in its own run directory, never pooled with paper v4.
 
 ## 7. Definition of done for the adapter
 
-- [ ] `prepare` / `guard` / `execute` split, with a test proving a rejected
+- [x] `prepare` / `guard` / `execute` split, with a test proving a rejected
       guard never signs or broadcasts.
-- [ ] Idempotent intent handling: a simulated `/execute` timeout does not
+- [x] Idempotent intent handling: a simulated `/execute` timeout does not
       double-buy.
-- [ ] Exit sells the exact raw amount and records `sold` / `partial` / `failed`.
-- [ ] Wallet balance + gas reserve checked before every entry.
-- [ ] Single-instance lock and startup reconciliation.
+- [x] Exit sells the exact raw amount; an unknown exit is reported and never
+      retried blindly.
+- [x] Wallet balance + gas reserve checked before every entry.
+- [x] Single-instance lock and startup intent reconciliation.
 - [ ] Live audit row per trade: quote, fill, signature, fees, latency.
+      (Signature/amounts/quote are journaled; `fee_sol` is not yet populated.)
 - [ ] Canary pre-registration committed before the first live trade.
 - [ ] A named operator watches the first session; kill switch tested.
+
+## 7.1 Adapter implementation status (2026-12-04)
+
+Implemented paper-first. Paper is still the default and its behaviour is
+pinned by the existing tests (889 passing). Live is not enabled anywhere:
+`--mode live` additionally needs `--execute` **and**
+`LIVE_TRADING_ENABLED=1`.
+
+| gap | status | where / what remains |
+|---|---|---|
+| G1 | **closed** | `LiveSolanaExecutor.prepare_buy` / `prepare_sell_raw` build the unsigned order; the lane runs `_entry_quote_rejection`, then `execute_prepared`. `test_guard_rejection_costs_one_quote_and_no_execution` proves zero execution. |
+| G2 | **closed for entries** | `intents.jsonl` records `prepared → broadcast → confirmed/failed/unknown`; the local signature is persisted before `POST /execute`. A timeout is reconciled via `getSignatureStatuses`; `not_found`/`unknown` block new entries instead of retrying. |
+| G3 | **partial** | The 30 s exit is a real sell of `entry_out_amount` (raw units) and retries every 5 s while the position is sellable. Partial fills and a bounded widening ladder are not modelled; an unresolved exit blocks retries for operator reconciliation. |
+| G4 | **partial** | Live PnL is `exit_value_sol - entry_value_sol` from executed `inputAmountResult` / `outputAmountResult`, with no 1.25 %/side overlay. Actual network fees are not yet subtracted from the ledger (`fee_sol` unused). |
+| G5 | **open** | Quote latency is recorded, but order → signed → confirmed latency is not separated. Needs a pre-registered ceiling before the canary. |
+| G6 | **closed** | `sol_balance()` is checked against `live_min_sol_reserve` before execution; `max_open`, the per-trade cap and the daily realised-loss cap are enforced. |
+| G7 | **partial** | `flock` on `run_dir/lane.lock`; startup recovers confirmed intents and refuses to sell an ambiguous one. There is no close-only supervisor on `SIGTERM` and no on-chain wallet-vs-state reconciliation. |
+| G8 | **closed** | `prepare_sell_raw` sends the exact raw amount; the float path remains only for callers of `sell()`. |
+| G9 | **closed** | The lane passes `live_max_slippage_bps` (default 100) to the executor; the CLI refuses a ladder above 10,000 bps. |
+| G10 | **partial** | Every live intent and trade carries signature, request id, amounts and quote. Daily wallet-vs-state reconciliation and a mismatch alert are still missing. |
+
+The canary in section 6 remains a **proposal**. No live mode was enabled, no key
+was read by the lane during tests, and no transaction was signed or broadcast.
 
 ## 8. Decision requested
 
