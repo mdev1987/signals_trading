@@ -10,8 +10,9 @@ version = 1
 #
 # v4 changes only the exit horizon (60 s -> 30 s). Everything else is v3.
 # Pre-registration, checkpoint and decision rule: docs/STREAM_MIGRATE_LANE.md.
-# Paper only: the CLI refuses any mode other than `paper`; it never signs or
-# broadcasts.
+# Paper only: this app runs the default `paper` mode and never signs or
+# broadcasts. Live needs `--mode live --execute` plus LIVE_TRADING_ENABLED=1
+# and is not enabled here.
 #
 # RugCheck (keyless) and Helius are recorded on every migration. CabalSpy bills
 # 10 credits per call, so it is sampled out here (`--cabalspy-sample 0`); raise
@@ -23,16 +24,19 @@ version = 1
 #
 # The run directory is a fixed sample. It resumes from state.json after a
 # restart and de-duplicates trades by (mint, entry_ts). Never point two
-# processes at the same run directory. v4 (`stream_migrate_v4_hold30`) is the
-# active 30 s-hold sample, pre-registered 2026-12-02. v3 (50 trades), v2 (33)
-# and v1 (7) are frozen and never pooled with it.
+# processes at the same run directory. The pre-registered v4 sample
+# (`stream_migrate_v4_hold30`) is frozen at its 300-trade checkpoint and must
+# not be extended. This app now writes a fresh **forward paper** sample,
+# `stream_migrate_v4_hold30_forward_20261204`, with the identical v4 config;
+# it is diagnostic only and never pooled with the frozen sample. v3 (50
+# trades), v2 (33) and v1 (7) are frozen and never pooled with it.
 #
 # The retired Telegram lane is `paper-bot` in ./oxfile.paper-bot.retired.toml
 # and stays stopped.
 
 [[apps]]
 name = "stream-migrate"
-command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v4_hold30 --min-liquidity-sol 30 --horizon-s 30 --freshness-ms 60000 --entry-window-ms 5000 --min-notional-sol 0.01 --notional-sol 0.1 --fee 0.0125 --max-open 10 --cabalspy-sample 0 --record-min-liquidity-sol 0 --quote-checks --entry-quote-required --quote-slippage-bps 50 --quote-max-slippage-bps 1000 --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --notify"
+command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v4_hold30_forward_20261204 --min-liquidity-sol 30 --horizon-s 30 --freshness-ms 60000 --entry-window-ms 5000 --min-notional-sol 0.01 --notional-sol 0.1 --fee 0.0125 --max-open 10 --cabalspy-sample 0 --record-min-liquidity-sol 0 --quote-checks --entry-quote-required --quote-slippage-bps 50 --quote-max-slippage-bps 1000 --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --notify"
 cwd = "/home/mdev/Programming/signals_trading"
 restart_policy = "always"
 max_restarts = 100
