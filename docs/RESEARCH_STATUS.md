@@ -21,7 +21,11 @@ step is a **live-readiness review**, not live deployment. The v3 sample
 (50 trades, −0.0731 SOL, `NOTE.md`), v2 (33, +0.1491 SOL) and the pre-quote v1
 prefix (7, −0.0814 SOL) are frozen and never pooled. The old channel lane is
 stopped (`oxmgr app 36`, status `stopped`), and no strategy is authorised for
-`--mode live`.
+`--mode live`. The live-readiness review is
+[`LIVE_READINESS_REVIEW.md`](LIVE_READINESS_REVIEW.md) (report-only): the lane
+has no live execution path, and the existing live adapter would fill before the
+v3 guard; the review proposes a prepare/guard/execute adapter and a 0.02 SOL
+canary, neither of which is implemented or active.
 
 ## Retired on evidence
 

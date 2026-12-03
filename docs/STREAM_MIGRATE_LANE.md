@@ -356,6 +356,13 @@ live-readiness review. It is **not** authorised for live trading.
   paper result is not purely a quote artifact; the live case should be read from
   the core cohort, not the +5.21 headline.
 
+**Live readiness (2026-12-03, report-only).** The promotion is to a review, not
+to live. [`LIVE_READINESS_REVIEW.md`](LIVE_READINESS_REVIEW.md) records the gap
+list — the lane has no live path, and the existing `LiveQuoteProvider` would buy
+inside the quote before the v3 guard runs — the minimum
+prepare/guard/execute adapter, and a proposed 0.02 SOL canary pre-registration.
+No keys are read and nothing is signed.
+
 ## 11. Running it
 
 The CLI refuses any mode other than `paper`.

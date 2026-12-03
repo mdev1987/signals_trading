@@ -1,0 +1,165 @@
+# Live-readiness review — stream migrate lane (v4)
+
+Status: **report-only; no live authorisation.** Review date 2026-12-03.
+Scope: can the frozen v4 paper lane be traded live safely, and with what size
+and safeguards? This document changes no code, no threshold and no sample.
+
+## 1. Verdict
+
+**The edge passed its paper checkpoint; the execution system is not live-ready.**
+
+- `src/stream_migrate_lane.py` cannot trade live today: `--mode` accepts only
+  `paper`, and the lane never signs or broadcasts.
+- Live machinery exists in `src/paper_bot/execution.py`
+  (`LiveSolanaExecutor`, `LiveQuoteProvider`), but it was built for the retired
+  channel lane's *quote-then-execute* engine. It is **not** a drop-in for v4's
+  *quote → guard → open* flow (gap G1).
+- Recommendation: build a thin live adapter with a **prepare / guard / execute**
+  split, then run a pre-registered canary at canary size. Do not run live before
+  that, and do not jump from 0.1 SOL paper size to production size.
+
+## 2. Evidence under review
+
+v4 checkpoint (2026-12-03, 300 closed): **+2.0565 SOL**, PF **1.92**, 64.7 %
+wins, median +7.14 %, `tail40` **5.0 %** (15), `cat` 1.67 % (5), 0 open, 0 forced
+closes. It passed the pre-registered rule. The caveats carried into this review:
+
+- `tail40` 5.0 % vs v3 10.0 % is directional, **not significant** (Fisher
+  two-sided p = 0.18).
+- Quote-marked total is +5.21 SOL, but 55 low-ratio entries
+  (quote/feed < 0.8) contribute +3.87 SOL; the core (n = 244,
+  quote/feed ≥ 0.8) is **+1.44 SOL, PF 1.63**.
+- The sample is 300 trades over ~29 h at one 0.1 SOL size. It is evidence about
+  the signal, not about live execution.
+
+This review therefore treats **live execution quality as the risk**, not the
+signal.
+
+## 3. What exists today
+
+| piece | what it does | state |
+|---|---|---|
+| `stream_migrate_lane.py` | PumpAPI `migrate` trigger, 30 SOL gate, 5 s entry window, 30 s horizon, paper ledger, Jupiter quote audit, Telegram, state persistence | paper-only; refuses any mode but `paper` |
+| `LiveSolanaExecutor` (`paper_bot/execution.py`) | Jupiter Swap V2 `GET /order` → local sign with `solders` → `POST /execute`; executed amounts used for fill accounting | unit-tested with mocked HTTP; no production track record |
+| `LiveQuoteProvider` | adapts the executor to the old engine's `entry_quote` / `exit_quote` interface | executes inside `entry_quote`; suitable for the old engine, not v4 |
+| `paper_bot` engine | daily loss cap, risk-state persistence, recovery, reports | exists for the retired channel lane; not wired to the migrate lane |
+| `.env` | `SOLANA_PRIVATE_KEY`, `SOLANA_RPC_URL`, `JUPITER_API_KEY`, `LIVE_TRADING_ENABLED` | VPS only; never printed or committed |
+
+Already safe by construction:
+
+- The paper lane never imports or calls the signing path.
+- Live requires **both** `--mode live` and `LIVE_TRADING_ENABLED=1`; the config
+  fails closed on a missing key or RPC URL.
+- The private key is used only to sign the Jupiter transaction and is never
+  logged; the signing error paths do not echo payloads.
+- `_guard` enforces a per-trade notional cap and an optional mint allowlist.
+- Fill accounting uses the **executed** input/output amounts, not the quote.
+- The slippage ladder is bounded by `max_slippage_bps` (default 10 %).
+
+## 4. Gap register
+
+Severity: **C**ritical blocks any live trade; **H**igh must be closed before the
+canary; **M**edium should be closed or explicitly accepted.
+
+| id | sev | gap | why it matters | required before canary |
+|---|---|---|---|---|
+| G1 | **C** | **Guard runs after the fill.** `LiveQuoteProvider.entry_quote` buys immediately, while `_quoted_open` checks impact/price-gap **after** the quote returns. | A route the v3 guard would reject would already have spent SOL. | Split into `prepare()` (unsigned `/order`, returns quote) → guard → `execute()` (sign + `/execute`). Only execute after the guard passes. |
+| G2 | **C** | **Retries can double-buy.** `_quoted_open` loops up to 8 times inside 5 s; an execute-on-quote provider would buy on each success. `_execute` also treats a broadcast timeout as an error without reconciling. | Double spend and untracked positions; the worst live failure mode. | Persist an intent (`requestId`, mint, ts, notional) **before** broadcast; on timeout reconcile by signature / token balance before any retry; make retries idempotent per intent. |
+| G3 | **H** | **The exit is a mark, not a sell.** The paper lane closes on the feed mark at `entry + 30 s`; live must actually sell then. There is no failed-sell policy. | Paper PnL is not live PnL; a position can be left unsold. | Live close task at the horizon; sell the exact raw amount; explicit `sold` / `partial` / `failed` / `unknown` states; bounded retry with a widening cap; alert on failure. |
+| G4 | **H** | **Accounting mismatch.** Paper applies 1.25 %/side to the feed price; live pays AMM fee, price impact, slippage, priority fee and gas. | The canary PnL would be misstated. | Use executed SOL in/out plus actual fees; no synthetic 1.25 % overlay; report quote vs fill vs feed per trade. |
+| G5 | **H** | **Latency is unmeasured.** The paper `delay_ms` (median 85 ms) is feed-to-quote, not order-to-confirmation. The entry window is 5 s. | A slow order/sign/execute misses the window or fills far worse. | Measure `order → signed → confirmed` p50/p90 per trade; pre-register a ceiling and abort the entry above it. |
+| G6 | **H** | **No balance or gas pre-check.** `_guard` checks the notional cap only; it relies on Jupiter to fail on insufficient SOL. | A buy can leave no SOL to pay for the exit. | Wallet SOL check plus rent/gas reserve before entry; `max_open`; daily loss cap; block entries below the reserve. |
+| G7 | **M** | **Operational single-instance gap.** No OS lock/pidfile; two lane processes with the same key would double-trade. A SIGTERM persists state but does not close live positions. | Double-run, or an open on-chain position with no supervisor. | `flock`/pidfile; close-only supervisor on stop; on startup reconcile `state.json` against on-chain balances and open positions. |
+| G8 | **M** | **Sell uses float tokens.** `LiveSolanaExecutor.sell` converts `size_tokens` to raw units; the lane already has the exact raw `entry_out_amount`. | Rounding/dust can make the sell differ from the bought amount. | Sell by exact raw amount from the fill; keep the float path only as a fallback. |
+| G9 | **M** | **Slippage ladder can widen to 10 %.** | The fill can exceed the cost the paper sample measured, and the guard only sees the quote. | Cap the canary ladder (for example 50 → 100 bps); pre-register it; log and alert every widened fill. |
+| G10 | **M** | **No live reconciliation.** | Balance and state can drift silently. | Per-trade audit row (quote, fill, signature, fees, latency); daily wallet-vs-state reconciliation; Telegram alert on mismatch. |
+
+## 5. Minimum live adapter
+
+Keep the frozen signal, gate, entry window, horizon and guards. Change only the
+execution plumbing:
+
+```
+prepare(mint, notional) -> PreparedOrder
+    GET /order with taker, amount, slippage
+    returns unsigned transaction + requestId, inAmount, outAmount,
+    priceImpactPct, router, effective slippage
+    (nothing signed, nothing broadcast)
+
+guard(PreparedOrder, feed_px)
+    reuse _entry_quote_rejection: impact <= 25 %, quote/feed within 3x
+
+execute(PreparedOrder) -> LiveFill
+    persist intent first
+    sign with solders, POST /execute
+    on ambiguous timeout: reconcile signature/balance, never blind retry
+
+sell_raw(mint, raw_amount, ...) -> LiveFill
+    exact raw token amount at entry + 30 s
+```
+
+Integration rules:
+
+- **Entry** may execute only after both the guard and the wallet/gas check pass.
+- **Exit** is a real sell at the horizon; live PnL comes from executed amounts,
+  not the feed mark.
+- **Ledger** is the real wallet: actual SOL in/out, gas and priority fees. Keep
+  the paper ledger only for the paper sample.
+- **Risk**: per-trade notional cap, `max_open`, daily loss cap, minimum SOL
+  reserve, optional allowlist.
+- **Stop**: `SIGUSR1` blocks new entries and keeps exits; `SIGTERM` must either
+  keep a close-only loop or sell everything before exit. Never leave an open
+  position with no supervisor.
+
+## 6. Canary pre-registration (proposal — not active)
+
+This section is a proposal. It becomes active only when committed before the
+first live trade, in its own run directory, never pooled with paper v4.
+
+- **Scope**: same rule `scanner_pumpfun_amm_migrate_liquidity_v1`, same signal,
+  30 SOL gate, 5 s window, 30 s horizon, v3 guards. The only change is live
+  execution.
+- **Size**: **0.02 SOL/trade**, `max_open 3`, maximum exposure 0.06 SOL.
+  Fund the dedicated wallet with 0.5 SOL (buffer for gas and one stuck exit).
+- **Risk caps**: daily realised loss cap 0.05 SOL; minimum wallet reserve
+  0.05 SOL; slippage 50 bps widening to at most 100 bps; priority fee set
+  explicitly.
+- **Sample**: 50 closed live trades or 7 days, whichever comes first. No
+  threshold changes during the canary.
+- **Primary endpoints**:
+  1. buy confirmation rate and sell confirmation rate (target ≥ 95 % each);
+  2. executed-fill PnL and PF after all fees;
+  3. `tail40` on executed fills;
+  4. order → confirmation latency p50/p90;
+  5. count of `unknown` / unreconciled states (target zero).
+- **Pass to continue**: ≥ 95 % confirmed both sides, zero unexplained unknown
+  states, executed PnL > 0, PF ≥ 1.20, `tail40` ≤ 17 %, drawdown inside the cap.
+- **Stop immediately**: any double-spend, any position that cannot be sold,
+  wallet/state mismatch, or the daily loss cap.
+- **Never pool** the canary with paper v4 or with v1/v2/v3.
+
+## 7. Definition of done for the adapter
+
+- [ ] `prepare` / `guard` / `execute` split, with a test proving a rejected
+      guard never signs or broadcasts.
+- [ ] Idempotent intent handling: a simulated `/execute` timeout does not
+      double-buy.
+- [ ] Exit sells the exact raw amount and records `sold` / `partial` / `failed`.
+- [ ] Wallet balance + gas reserve checked before every entry.
+- [ ] Single-instance lock and startup reconciliation.
+- [ ] Live audit row per trade: quote, fill, signature, fees, latency.
+- [ ] Canary pre-registration committed before the first live trade.
+- [ ] A named operator watches the first session; kill switch tested.
+
+## 8. Decision requested
+
+Choose one:
+
+1. **Build the adapter and canary** (recommended if you want to trade this
+   edge): implement section 5, close G1–G6, then pre-register section 6.
+2. **Park v4** as the validated paper result and stop. The paper edge is real
+   but thin enough that live costs could erase it; not building live is a
+   legitimate outcome.
+
+No keys are read, no transaction is signed, and no live mode is enabled by this
+review.
