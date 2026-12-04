@@ -1,8 +1,8 @@
 # v5 pre-registration — pump-amm only
 
-Status: **pre-registered 2026-12-04, not yet started.** Committed before the
-first v5 trade. Once a trade exists, none of the numbers below may be edited; a
-change is a new pre-registration and a new run directory.
+Status: **pre-registered 2026-12-04; started 08:29 UTC, before the first trade.**
+Once a trade exists, none of the numbers below may be edited; a change is a new
+pre-registration and a new run directory.
 
 This is a **new, separate paper sample**. It is never pooled with frozen v4, the
 two v4 forward samples, v3/v2/v1, the archive study or the live canary.

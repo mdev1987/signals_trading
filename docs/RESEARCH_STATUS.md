@@ -36,8 +36,9 @@ its signal-only **+0.6649 SOL** is one **+0.9719 SOL stale-print artifact**
 signal is **−0.3069 SOL** without it. The executable paper set in that window
 lost **−0.5564 SOL over 44 trades**. The next sample is the pre-registered
 [`v5 pump-amm-only variant`](V5_PUMPAMM_PREREGISTRATION.md); it keeps every v4
-rule and drops the Meteora venue. Both forward v4 samples are diagnostic and
-never pooled. The v3 sample
+rule and drops the Meteora venue. It started **2026-12-04 08:29 UTC** in
+`output/paper/stream_migrate_v5_pumpamm_20261204` (oxmgr app 46). Both forward
+v4 samples are diagnostic and never pooled. The v3 sample
 (50 trades, −0.0731 SOL, `NOTE.md`), v2 (33, +0.1491 SOL) and the pre-quote v1
 prefix (7, −0.0814 SOL) are frozen and never pooled. The old channel lane is
 stopped (`oxmgr app 36`, status `stopped`), and no strategy is authorised for

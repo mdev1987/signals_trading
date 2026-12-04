@@ -659,6 +659,12 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   44 trades**. The raw hours are kept on the VPS at
   `/home/mdev/pumpapi_replay/2026-12-04` (2.6 GB), result at
   `/home/mdev/replay_out/hours03_07.json`.
+* **2026-12-04 08:29 UTC (host clock)** — **v5 `pump-amm`-only paper sample
+  started** in `output/paper/stream_migrate_v5_pumpamm_20261204` (oxmgr app 46),
+  after the pre-registration commit. Same v4 config and Jupiter quoting, with
+  `--allowed-pools pump-amm`; fresh directory, 0 closed/0 open. The startup
+  message shows the venue line. Paper only; no key is read and nothing is
+  signed or broadcast.
 * **2026-12-04** — **v5 `pump-amm`-only variant pre-registered** in
   [`V5_PUMPAMM_PREREGISTRATION.md`](V5_PUMPAMM_PREREGISTRATION.md), before its
   first trade. It keeps every v4 rule and only sets `--allowed-pools pump-amm`;
