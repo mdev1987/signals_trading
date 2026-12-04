@@ -21,8 +21,9 @@ flow is dominated by a clone farm with an identical fingerprint
 (`quoteInPool = 60.748259999 SOL`, `marketCapSol = 1800`):
 
 - frozen v4: 32 trades at mcap 1800, **+0.4994 SOL**, 78 % wins;
-- second forward run (2026-12-04): its first 4 such trades, **−0.2349 SOL**,
-  0 wins, including a −100 % sell into `5.18e-11`.
+- second forward run (2026-12-04): **5 such trades, −0.2189 SOL, 1 win** (the
+  other 4 lost, including a −100 % sell into `5.18e-11`). That run finished
+  **8 trades, −0.2225 SOL**; its 3 `pump-amm` trades were −0.0036 SOL.
 
 So v5 keeps **every v4 rule** and removes the Meteora venue.
 

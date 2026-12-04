@@ -27,8 +27,9 @@ p10 −38.7 %. The loss was concentrated in 13 `meteora-damm-v2` trades
 It is stopped, has a `NOTE.md`, and is **never pooled** with the frozen 300.
 A second forward paper run with the identical v4 config started 2026-12-04
 07:08 UTC in `output/paper/stream_migrate_v4_hold30_forward_20261204b` and was
-**stopped** after **6 closed, −0.2517 SOL** (0 wins); its Meteora clone cohort
-lost **−0.2349 SOL over 4 trades**, one −100 %. A five-hour archive replay
+**stopped** after **8 closed, −0.2225 SOL** (2 wins); its Meteora clone cohort
+lost **−0.2189 SOL over 5 trades**, one −100 %, while its 3 `pump-amm` trades
+were **−0.0036 SOL**. A five-hour archive replay
 (03:00–08:00 UTC) reproduced every trade common to the two paper runs exactly;
 its signal-only **+0.6649 SOL** is one **+0.9719 SOL stale-print artifact**
 (`14Vt4eAF`, quote/feed 65×, correctly rejected by the gap guard), and the

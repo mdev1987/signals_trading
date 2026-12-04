@@ -647,16 +647,17 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   It starts from zero in a new directory; the closed failed sample and the
   frozen 300 are untouched. Paper only; no key is read and nothing is signed
   or broadcast.
-* **2026-12-04 08:25 UTC (host clock)** — **second forward run stopped at 6
-  closed, −0.2517 SOL, 0 wins.** Its Meteora clone cohort lost −0.2349 SOL over
-  4 trades, including one −100 %. A five-hour archive replay (03:00–08:00 UTC,
-  529 migrations, 81 gate passes, 73 entries) reproduced **every trade common
-  to the paper runs exactly**. Signal-only was +0.6649 SOL, PF 1.73, `tail40`
-  9.6 %; but **+0.9719 SOL is one stale-print artifact** (`14Vt4eAF`:
-  entry print `7.10e-7`, Jupiter quote `4.64e-5` 0.6 s later, 65×; the gap guard
-  rejected it), and without it the replay is **−0.3069 SOL**. The executable
-  paper set lost **−0.5564 SOL over 44 trades**. The raw hours are kept on the
-  VPS at `/home/mdev/pumpapi_replay/2026-12-04` (2.6 GB), result at
+* **2026-12-04 08:29 UTC (host clock)** — **second forward run stopped at 8
+  closed, −0.2225 SOL, 2 wins.** Its Meteora clone cohort lost −0.2189 SOL over
+  5 trades, including one −100 %; its 3 `pump-amm` trades were −0.0036 SOL. A
+  five-hour archive replay (03:00–08:00 UTC, 529 migrations, 81 gate passes, 73
+  entries) reproduced **every trade common to the paper runs exactly**.
+  Signal-only was +0.6649 SOL, PF 1.73, `tail40` 9.6 %; but **+0.9719 SOL is one
+  stale-print artifact** (`14Vt4eAF`: entry print `7.10e-7`, Jupiter quote
+  `4.64e-5` 0.6 s later, 65×; the gap guard rejected it), and without it the
+  replay is **−0.3069 SOL**. The executable paper set lost **−0.5564 SOL over
+  44 trades**. The raw hours are kept on the VPS at
+  `/home/mdev/pumpapi_replay/2026-12-04` (2.6 GB), result at
   `/home/mdev/replay_out/hours03_07.json`.
 * **2026-12-04** — **v5 `pump-amm`-only variant pre-registered** in
   [`V5_PUMPAMM_PREREGISTRATION.md`](V5_PUMPAMM_PREREGISTRATION.md), before its
