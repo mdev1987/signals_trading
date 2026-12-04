@@ -5,6 +5,12 @@ fixes the rules before the first live trade. Once a live trade exists, none of
 the numbers below may be edited; a change is a new pre-registration and a new
 run directory.
 
+**Activation is on hold.** A forward paper validation of the identical v4
+config (2026-12-03 23:36 → 2026-12-04 06:56 UTC) failed: 86 trades,
+−0.5040 SOL, PF 0.561, `tail40` 9.3 %. The execution adapter is still valid,
+but the canary is an execution test of an edge that has not reproduced
+forward. Do not activate until a new decision addresses that.
+
 The canary tests the **execution path**, not the edge. The edge decision is
 already made: paper v4 passed its 300-trade checkpoint
 (`tail40` 5.0 %, +2.0565 SOL, PF 1.92) and is frozen. The canary is never
@@ -146,10 +152,13 @@ decision with its own pre-registration.
 
 ## 8. Current status at commit
 
-- Paper v4 is frozen and stopped; paper app 41 is stopped.
+- Paper v4 is frozen at 306 trades / +2.0771 SOL; paper app 42 is stopped.
+- The forward paper validation of the same config **failed** (86 trades,
+  −0.5040 SOL, PF 0.561) and is preserved with a `NOTE.md`; it is never pooled
+  with the frozen 300.
 - The live adapter is implemented and tested; paper is the default.
 - The VPS `.env` has **no** `LIVE_TRADING_ENABLED=1` and **no**
   `SOLANA_PRIVATE_KEY`.
 - No live wallet is funded, no live app exists, and no live trade has been
   signed or broadcast.
-- Therefore the canary is **pre-registered but not active**.
+- Therefore the canary is **pre-registered but not active, and on hold**.

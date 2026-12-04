@@ -117,7 +117,10 @@ This section is a proposal. It becomes active only when committed before the
 first live trade, in its own run directory, never pooled with paper v4. The
 committed pre-registration is
 [`CANARY_PREREGISTRATION.md`](CANARY_PREREGISTRATION.md) (2026-12-04); it is
-**not active** and no live trade has been made.
+**not active** and no live trade has been made. Activation is **on hold**: the
+forward paper validation of the same config failed (86 trades, −0.5040 SOL,
+PF 0.561, `tail40` 9.3 %), so the edge did not reproduce forward even though
+the execution adapter is ready.
 
 - **Scope**: same rule `scanner_pumpfun_amm_migrate_liquidity_v1`, same signal,
   30 SOL gate, 5 s window, 30 s horizon, v3 guards. The only change is live

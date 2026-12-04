@@ -1,10 +1,11 @@
 # Research status — 2026-12-04
 
 Status: **stream migrate lane validated on 5/5 archive days; v4 (30 s hold)
-passed its pre-registered paper checkpoint and is frozen. A fresh forward
-paper run is active; no strategy is authorised for live trading.** This page is
-the entry point for anyone reopening the project; it records what was tested,
-what failed, and what would have to be true to start again.
+passed its pre-registered paper checkpoint and is frozen, but a fresh forward
+paper validation failed and was stopped. Nothing is running, and no strategy is
+authorised for live trading.** This page is the entry point for anyone
+reopening the project; it records what was tested, what failed, and what would
+have to be true to start again.
 
 ## What is deployed
 
@@ -17,10 +18,14 @@ and sell through Jupiter. The last sample,
 variant. It reached its **300-trade checkpoint on 2026-12-03**: **+2.0565 SOL,
 PF 1.92, `tail40` 5.0 %**, which passes the pre-registered promote rule
 (`tail40` ≤ 12 %, PnL > 0, PF ≥ 1.20). That sample is **frozen and stopped**.
-A fresh forward paper validation run with the identical v4 config is now active
-in `output/paper/stream_migrate_v4_hold30_forward_20261204` (oxmgr app 42,
-started 2026-12-03 23:36 UTC host clock). It is diagnostic, never pooled with
-the frozen 300. The v3 sample
+A fresh forward paper validation with the identical v4 config ran
+2026-12-03 23:36 → 2026-12-04 06:56 UTC in
+`output/paper/stream_migrate_v4_hold30_forward_20261204` and **failed**:
+**86 closed, −0.5040 SOL, PF 0.561**, win rate 53.5 %, `tail40` 9.3 %,
+p10 −38.7 %. The loss was concentrated in 13 `meteora-damm-v2` trades
+(−0.3392 SOL) and a 05:00 UTC collapse cluster; `pump-amm` was roughly flat.
+It is stopped, has a `NOTE.md`, and is **never pooled** with the frozen 300.
+The v3 sample
 (50 trades, −0.0731 SOL, `NOTE.md`), v2 (33, +0.1491 SOL) and the pre-quote v1
 prefix (7, −0.0814 SOL) are frozen and never pooled. The old channel lane is
 stopped (`oxmgr app 36`, status `stopped`), and no strategy is authorised for

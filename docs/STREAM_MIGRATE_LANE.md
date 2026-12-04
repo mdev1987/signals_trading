@@ -626,3 +626,16 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   CabalSpy sampled out) and starts from zero. It is diagnostic and is never
   pooled with the frozen sample. `summary.json` reports `mode: paper`; no key
   was read and nothing was signed or broadcast.
+* **2026-12-04 07:00 UTC (host clock)** — **forward paper validation failed and
+  was stopped.** The run closed **86 trades, 0 open, −0.5040 SOL**, PF
+  **0.561**, win rate 53.5 %, `tail40` **9.3 %** (8), catastrophic 2.33 % (2),
+  p10 −38.7 %. The loss is concentrated in `meteora-damm-v2` (13 trades,
+  −0.3392 SOL, 15.4 % wins) while `pump-amm` was roughly flat (73 trades,
+  −0.1647 SOL). The 05:00 UTC hour alone was −0.4691 SOL from 15 trades,
+  including two genuine −100 % collapses (exit ≈ 4e-11) and a −87 %/−74 %
+  cluster. This is outside the frozen sample's range (worst rolling 86-trade
+  window −0.0539 SOL; worst 13-trade `meteora` window −0.291 SOL). The paper
+  code path was diffed against `5d8453f` and is identical apart from live-only
+  branches; no threshold, size, guard or exit changed. The directory has a
+  `NOTE.md` and is **never pooled** with the frozen 300. The app is stopped;
+  frozen v4 remains 306 trades / +2.0771 SOL.

@@ -26,10 +26,11 @@ version = 1
 # restart and de-duplicates trades by (mint, entry_ts). Never point two
 # processes at the same run directory. The pre-registered v4 sample
 # (`stream_migrate_v4_hold30`) is frozen at its 300-trade checkpoint and must
-# not be extended. This app now writes a fresh **forward paper** sample,
-# `stream_migrate_v4_hold30_forward_20261204`, with the identical v4 config;
-# it is diagnostic only and never pooled with the frozen sample. v3 (50
-# trades), v2 (33) and v1 (7) are frozen and never pooled with it.
+# not be extended. The forward paper sample
+# `stream_migrate_v4_hold30_forward_20261204` is **closed after a failed
+# validation** (86 trades, −0.5040 SOL); do not restart this app without first
+# pointing it at a new run directory. v3 (50 trades), v2 (33) and v1 (7) are
+# frozen and never pooled with it.
 #
 # The retired Telegram lane is `paper-bot` in ./oxfile.paper-bot.retired.toml
 # and stays stopped.
