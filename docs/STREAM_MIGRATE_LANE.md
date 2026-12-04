@@ -639,3 +639,11 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   branches; no threshold, size, guard or exit changed. The directory has a
   `NOTE.md` and is **never pooled** with the frozen 300. The app is stopped;
   frozen v4 remains 306 trades / +2.0771 SOL.
+* **2026-12-04 07:08 UTC (host clock)** — **second forward paper run started**
+  in `output/paper/stream_migrate_v4_hold30_forward_20261204b` (oxmgr app 44),
+  at the user's request, with the identical v4 config: 30 SOL gate, 5 s window,
+  30 s hold, v3 guards, 0.1 SOL, 1.25 %/side, Jupiter buy and sell quoting
+  (`--quote-checks --entry-quote-required`), `--notify`, CabalSpy sampled out.
+  It starts from zero in a new directory; the closed failed sample and the
+  frozen 300 are untouched. Paper only; no key is read and nothing is signed
+  or broadcast.

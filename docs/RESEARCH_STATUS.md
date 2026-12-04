@@ -1,11 +1,11 @@
 # Research status — 2026-12-04
 
 Status: **stream migrate lane validated on 5/5 archive days; v4 (30 s hold)
-passed its pre-registered paper checkpoint and is frozen, but a fresh forward
-paper validation failed and was stopped. Nothing is running, and no strategy is
-authorised for live trading.** This page is the entry point for anyone
-reopening the project; it records what was tested, what failed, and what would
-have to be true to start again.
+passed its pre-registered paper checkpoint and is frozen, but the first forward
+paper validation failed. A second forward paper run with the same v4 config is
+active; no strategy is authorised for live trading.** This page is the entry
+point for anyone reopening the project; it records what was tested, what
+failed, and what would have to be true to start again.
 
 ## What is deployed
 
@@ -25,7 +25,10 @@ A fresh forward paper validation with the identical v4 config ran
 p10 −38.7 %. The loss was concentrated in 13 `meteora-damm-v2` trades
 (−0.3392 SOL) and a 05:00 UTC collapse cluster; `pump-amm` was roughly flat.
 It is stopped, has a `NOTE.md`, and is **never pooled** with the frozen 300.
-The v3 sample
+A second forward paper run with the identical v4 config started 2026-12-04
+07:08 UTC (host clock) in
+`output/paper/stream_migrate_v4_hold30_forward_20261204b` (oxmgr app 44); it is
+also diagnostic and never pooled. The v3 sample
 (50 trades, −0.0731 SOL, `NOTE.md`), v2 (33, +0.1491 SOL) and the pre-quote v1
 prefix (7, −0.0814 SOL) are frozen and never pooled. The old channel lane is
 stopped (`oxmgr app 36`, status `stopped`), and no strategy is authorised for
