@@ -964,6 +964,7 @@ class StreamMigrateLane:
             "live_blocked_reason": self.live_blocked_reason,
             "config": {
                 "min_liquidity_sol": self.config.min_liquidity_sol,
+                "allowed_pools": sorted(self.config.allowed_pools),
                 "horizon_ms": self.config.horizon_ms,
                 "freshness_ms": self.config.freshness_ms,
                 "entry_window_ms": self.config.entry_window_ms,
@@ -2364,6 +2365,7 @@ class StreamMigrateLane:
                 "📡 **Source** · PumpAPI websocket",
                 f"🎯 **Trigger** · Migration · WSOL · "
                 f"≥`{self.config.min_liquidity_sol:g} SOL`",
+                f"🏊 **Pools** · `{', '.join(sorted(self.config.allowed_pools))}`",
                 f"⚡ **Entry** · First BUY ≤`{self.config.entry_window_ms / 1000:g} s` · "
                 f"≥`{self.config.min_notional_sol:g} SOL`",
                 exit_line,
@@ -2515,6 +2517,7 @@ class StreamMigrateLane:
             "mode": self.config.mode,
             "config": {
                 "min_liquidity_sol": self.config.min_liquidity_sol,
+                "allowed_pools": sorted(self.config.allowed_pools),
                 "horizon_ms": self.config.horizon_ms,
                 "freshness_ms": self.config.freshness_ms,
                 "entry_window_ms": self.config.entry_window_ms,
@@ -2685,6 +2688,24 @@ def load_env(path: Path) -> dict[str, str]:
     return env
 
 
+def parse_allowed_pools(value: str) -> frozenset[str]:
+    """Parse ``--allowed-pools`` and refuse unknown venues.
+
+    The lane can only price WSOL-quoted ``pump-amm`` and ``meteora-damm-v2``
+    migrations, so a typo must fail at startup instead of silently trading
+    nothing.
+    """
+    pools = frozenset(part.strip() for part in value.split(",") if part.strip())
+    unknown = pools - DEFAULT_POOLS
+    if not pools:
+        raise argparse.ArgumentTypeError("at least one pool is required")
+    if unknown:
+        raise argparse.ArgumentTypeError(
+            f"unknown pool(s): {', '.join(sorted(unknown))}"
+        )
+    return pools
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2703,6 +2724,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument("--url", default=DEFAULT_URL)
     parser.add_argument("--min-liquidity-sol", type=float, default=30.0)
+    parser.add_argument(
+        "--allowed-pools",
+        type=parse_allowed_pools,
+        default=DEFAULT_POOLS,
+        help="comma-separated venues to trade (default: both v4 pools)",
+    )
     parser.add_argument("--horizon-s", type=float, default=60.0)
     parser.add_argument("--freshness-ms", type=int, default=60_000)
     parser.add_argument("--entry-window-ms", type=int, default=5_000)
@@ -2882,6 +2909,7 @@ def main(argv: list[str] | None = None) -> int:
         run_dir=args.run_dir,
         url=args.url,
         min_liquidity_sol=args.min_liquidity_sol,
+        allowed_pools=args.allowed_pools,
         horizon_ms=int(args.horizon_s * 1000),
         freshness_ms=args.freshness_ms,
         entry_window_ms=args.entry_window_ms,

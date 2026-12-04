@@ -1,8 +1,8 @@
 """Pin the deployed lane definition in ``oxfile.toml``.
 
-The pre-registration in ``docs/STREAM_MIGRATE_LANE.md`` says v4 changes only
-the exit horizon (60 s -> 30 s) and keeps every v3 entry guard. This test fails
-if the tracked app definition drifts from that contract.
+The pre-registration in ``docs/V5_PUMPAMM_PREREGISTRATION.md`` says v5 keeps
+every v4 rule and only restricts the venue to ``pump-amm``. This test fails if
+the tracked app definition drifts from that contract.
 """
 
 from __future__ import annotations
@@ -34,17 +34,21 @@ def _flags(app: dict) -> dict[str, str]:
 
 
 class OxfileLaneTests(unittest.TestCase):
-    def test_v4_holds_for_thirty_seconds(self) -> None:
+    def test_v5_holds_for_thirty_seconds(self) -> None:
         flags = _flags(_app())
         self.assertEqual(flags["--horizon-s"], "30")
 
-    def test_v4_uses_its_own_run_directory(self) -> None:
+    def test_v5_uses_its_own_run_directory(self) -> None:
         flags = _flags(_app())
         self.assertTrue(
-            Path(flags["--run-dir"]).name.startswith("stream_migrate_v4_hold30")
+            Path(flags["--run-dir"]).name.startswith("stream_migrate_v5_pumpamm")
         )
 
-    def test_v4_keeps_the_v3_entry_guards_and_costs(self) -> None:
+    def test_v5_trades_only_pump_amm(self) -> None:
+        flags = _flags(_app())
+        self.assertEqual(flags["--allowed-pools"], "pump-amm")
+
+    def test_v5_keeps_the_v3_entry_guards_and_costs(self) -> None:
         flags = _flags(_app())
         self.assertEqual(flags["--max-entry-price-impact-pct"], "25")
         self.assertEqual(flags["--max-entry-price-gap"], "3")

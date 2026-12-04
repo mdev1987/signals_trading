@@ -30,6 +30,7 @@ from stream_migrate_lane import (  # noqa: E402
     format_open_message,
     is_liquidity_candidate,
     main,
+    parse_allowed_pools,
     pick_exit_price,
     trade_return,
 )
@@ -193,6 +194,33 @@ class LaneTests(unittest.TestCase):
         self.feed(migrate(quoteMint="USDC", quoteInPool=439_155.0))
         self.assertNotIn("MINT", self.lane.pending)
         self.assertEqual(self.lane.skips["non_wsol_quote"], 1)
+
+    def test_pool_outside_allowed_pools_is_rejected(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            allowed_pools=frozenset({"pump-amm"}),
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate(pool="meteora-damm-v2")))
+        self.assertEqual(lane.pending, {})
+        self.assertEqual(lane.skips["liquidity_or_pool"], 1)
+        lane.handle_raw(json.dumps(migrate(mint="PUMP", pool="pump-amm")))
+        self.assertIn("PUMP", lane.pending)
+
+    def test_parse_allowed_pools_rejects_unknown_venues(self) -> None:
+        self.assertEqual(
+            parse_allowed_pools("pump-amm, meteora-damm-v2"),
+            frozenset({"pump-amm", "meteora-damm-v2"}),
+        )
+        self.assertEqual(
+            parse_allowed_pools("pump-amm"), frozenset({"pump-amm"})
+        )
+        with self.assertRaises(Exception):
+            parse_allowed_pools("pump")
+        with self.assertRaises(Exception):
+            parse_allowed_pools("")
 
     def test_no_buy_in_window_expires(self) -> None:
         self.feed(migrate())
@@ -731,6 +759,15 @@ class LiveCliTests(unittest.TestCase):
         args = build_parser().parse_args([])
         self.assertEqual(args.mode, "paper")
         self.assertFalse(args.execute)
+
+    def test_allowed_pools_default_and_override(self) -> None:
+        args = build_parser().parse_args([])
+        self.assertEqual(
+            args.allowed_pools,
+            frozenset({"meteora-damm-v2", "pump-amm"}),
+        )
+        args = build_parser().parse_args(["--allowed-pools", "pump-amm"])
+        self.assertEqual(args.allowed_pools, frozenset({"pump-amm"}))
 
     def test_live_requires_execute_and_the_env_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
