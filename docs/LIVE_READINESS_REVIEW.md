@@ -1,22 +1,30 @@
 # Live-readiness review — stream migrate lane (v4)
 
-Status: **report-only; no live authorisation.** Review date 2026-12-03.
-Scope: can the frozen v4 paper lane be traded live safely, and with what size
-and safeguards? This document changes no code, no threshold and no sample.
+Status: **adapter implemented, not live-authorised.** Review date 2026-12-03;
+adapter status added 2026-12-04 (§7.1). The forward paper validation of the same
+config failed, so live remains on hold. This document changes no code, no
+threshold and no sample.
 
 ## 1. Verdict
 
-**The edge passed its paper checkpoint; the execution system is not live-ready.**
+**The edge passed its paper checkpoint; the execution adapter is implemented
+but not live-authorised.** A forward paper validation of the identical v4
+config failed (86 trades, −0.5040 SOL), so live remains on hold even though the
+adapter is built.
 
-- `src/stream_migrate_lane.py` cannot trade live today: `--mode` accepts only
-  `paper`, and the lane never signs or broadcasts.
-- Live machinery exists in `src/paper_bot/execution.py`
-  (`LiveSolanaExecutor`, `LiveQuoteProvider`), but it was built for the retired
-  channel lane's *quote-then-execute* engine. It is **not** a drop-in for v4's
-  *quote → guard → open* flow (gap G1).
-- Recommendation: build a thin live adapter with a **prepare / guard / execute**
-  split, then run a pre-registered canary at canary size. Do not run live before
-  that, and do not jump from 0.1 SOL paper size to production size.
+- `src/stream_migrate_lane.py` now has a live path: `--mode live` additionally
+  requires `--execute` and `LIVE_TRADING_ENABLED=1`, and entries use a
+  **prepare → guard → execute** split. Paper remains the default and never signs
+  or broadcasts.
+- `LiveSolanaExecutor` in `src/paper_bot/execution.py` builds unsigned orders
+  (`prepare_buy` / `prepare_sell_raw`), the lane runs the v3 guard, and only then
+  calls `execute_prepared`; a rejected guard costs one quote and never SOL (G1
+  closed).
+- G3 (live exit failure policy) and G5 (a pre-registered latency ceiling) remain
+  **partial** — see §7.1.
+- Recommendation: do not enable live on this evidence. If it is revisited, close
+  G3/G5, re-run the forward paper validation, then run a pre-registered canary
+  at canary size. Do not jump from 0.1 SOL paper size to production size.
 
 ## 2. Evidence under review
 
@@ -39,17 +47,17 @@ signal.
 
 | piece | what it does | state |
 |---|---|---|
-| `stream_migrate_lane.py` | PumpAPI `migrate` trigger, 30 SOL gate, 5 s entry window, 30 s horizon, paper ledger, Jupiter quote audit, Telegram, state persistence | paper-only; refuses any mode but `paper` |
-| `LiveSolanaExecutor` (`paper_bot/execution.py`) | Jupiter Swap V2 `GET /order` → local sign with `solders` → `POST /execute`; executed amounts used for fill accounting | unit-tested with mocked HTTP; no production track record |
-| `LiveQuoteProvider` | adapts the executor to the old engine's `entry_quote` / `exit_quote` interface | executes inside `entry_quote`; suitable for the old engine, not v4 |
+| `stream_migrate_lane.py` | PumpAPI `migrate` trigger, 30 SOL gate, 5 s entry window, 30 s horizon, paper ledger, Jupiter quote audit, Telegram, state persistence; live path prepares unsigned, guards, then executes | paper by default; `--mode live` requires `--execute` and `LIVE_TRADING_ENABLED=1` |
+| `LiveSolanaExecutor` (`paper_bot/execution.py`) | Jupiter Swap V2 `GET /order` → local sign with `solders` → `POST /execute`; executed amounts used for fill accounting | unit-tested with mocked HTTP; used by the lane's prepare/execute live adapter; no production track record |
+| `LiveQuoteProvider` | adapts the executor to the old engine's `entry_quote` / `exit_quote` interface | still executes inside `entry_quote`; kept for the old engine, not used by the migrate lane |
 | `paper_bot` engine | daily loss cap, risk-state persistence, recovery, reports | exists for the retired channel lane; not wired to the migrate lane |
 | `.env` | `SOLANA_PRIVATE_KEY`, `SOLANA_RPC_URL`, `JUPITER_API_KEY`, `LIVE_TRADING_ENABLED` | VPS only; never printed or committed |
 
 Already safe by construction:
 
 - The paper lane never imports or calls the signing path.
-- Live requires **both** `--mode live` and `LIVE_TRADING_ENABLED=1`; the config
-  fails closed on a missing key or RPC URL.
+- Live requires `--mode live`, `--execute` **and** `LIVE_TRADING_ENABLED=1`; the
+  config fails closed on a missing key or RPC URL.
 - The private key is used only to sign the Jupiter transaction and is never
   logged; the signing error paths do not echo payloads.
 - `_guard` enforces a per-trade notional cap and an optional mint allowlist.
@@ -60,6 +68,9 @@ Already safe by construction:
 
 Severity: **C**ritical blocks any live trade; **H**igh must be closed before the
 canary; **M**edium should be closed or explicitly accepted.
+
+The statuses in this table are the **original 2026-12-03 review**; §7.1 records
+what the adapter now closes. G3 and G5 are still partial.
 
 | id | sev | gap | why it matters | required before canary |
 |---|---|---|---|---|
@@ -97,6 +108,9 @@ execute(PreparedOrder) -> LiveFill
 sell_raw(mint, raw_amount, ...) -> LiveFill
     exact raw token amount at entry + 30 s
 ```
+
+This split is implemented in `stream_migrate_lane.py` /
+`paper_bot/execution.py`; §7.1 records the per-gap status.
 
 Integration rules:
 
@@ -157,13 +171,14 @@ the execution adapter is ready.
 - [x] Live audit row per trade: quote, fill, signature, fees, latency.
 - [x] Daily wallet-vs-ledger reconciliation with a mismatch alert.
 - [x] Close-only shutdown supervisor on `SIGTERM`, bounded and resumable.
-- [ ] Canary pre-registration committed before the first live trade.
+- [x] Canary pre-registration committed before the first live trade
+      (`CANARY_PREREGISTRATION.md`, 2026-12-04; activation on hold).
 - [ ] A named operator watches the first session; kill switch tested.
 
 ## 7.1 Adapter implementation status (2026-12-04)
 
 Implemented paper-first. Paper is still the default and its behaviour is
-pinned by the existing tests (898 passing). Live is not enabled anywhere:
+pinned by the existing tests (899 passing). Live is not enabled anywhere:
 `--mode live` additionally needs `--execute` **and**
 `LIVE_TRADING_ENABLED=1`.
 
@@ -183,15 +198,15 @@ pinned by the existing tests (898 passing). Live is not enabled anywhere:
 The canary in section 6 remains a **proposal**. No live mode was enabled, no key
 was read by the lane during tests, and no transaction was signed or broadcast.
 
-## 8. Decision requested
+## 8. Decision
 
-Choose one:
+The adapter was built (section 5) and G1/G2/G4/G6–G10 are closed (§7.1). Live is
+still **not** enabled, for two reasons:
 
-1. **Build the adapter and canary** (recommended if you want to trade this
-   edge): implement section 5, close G1–G6, then pre-register section 6.
-2. **Park v4** as the validated paper result and stop. The paper edge is real
-   but thin enough that live costs could erase it; not building live is a
-   legitimate outcome.
+1. G3 and G5 remain partial: the live sell's failure policy is not final, and
+   there is no pre-registered latency ceiling.
+2. The forward paper validation of the same v4 config failed (86 trades,
+   −0.5040 SOL, PF 0.561), so the paper edge has not reproduced forward.
 
 No keys are read, no transaction is signed, and no live mode is enabled by this
 review.

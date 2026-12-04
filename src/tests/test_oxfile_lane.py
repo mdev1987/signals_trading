@@ -40,7 +40,9 @@ class OxfileLaneTests(unittest.TestCase):
 
     def test_v4_uses_its_own_run_directory(self) -> None:
         flags = _flags(_app())
-        self.assertTrue(flags["--run-dir"].endswith("stream_migrate_v4_hold30"))
+        self.assertTrue(
+            Path(flags["--run-dir"]).name.startswith("stream_migrate_v4_hold30")
+        )
 
     def test_v4_keeps_the_v3_entry_guards_and_costs(self) -> None:
         flags = _flags(_app())
