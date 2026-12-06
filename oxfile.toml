@@ -37,19 +37,22 @@ version = 1
 # `docs/V5_PUMPAMM_PREREGISTRATION.md`.
 #
 # This app now writes the **v6 pre-registered sample**
-# `stream_migrate_v6_deadline150_20261206`: every v5 rule, with the entry
-# window cut from 5000 ms to 150 ms so that only fills within the latency budget
-# are taken. The 86 v5 fills slower than 150 ms lost -0.2556 SOL while the 214
-# faster ones made +1.0633 SOL. See
-# `docs/V6_ENTRY_DEADLINE_PREREGISTRATION.md`; it is never pooled. v3 (50
-# trades), v2 (33) and v1 (7) are frozen and never pooled with it.
+# `stream_migrate_v6_deadline150_20261206`: every v5 rule, with the first BUY
+# print required within 150 ms of the migration trigger
+# (`--entry-deadline-ms 150`). The 5 s `--entry-window-ms` is unchanged and only
+# governs how long the pending entry lives while Jupiter returns the entry
+# quote; a slow quote must not erase an already-accepted fast print. The 86 v5
+# fills slower than 150 ms lost -0.2556 SOL while the 214 faster ones made
+# +1.0633 SOL. See `docs/V6_ENTRY_DEADLINE_PREREGISTRATION.md`; it is never
+# pooled. v3 (50 trades), v2 (33) and v1 (7) are frozen and never pooled with
+# it.
 #
 # The retired Telegram lane is `paper-bot` in ./oxfile.paper-bot.retired.toml
 # and stays stopped.
 
 [[apps]]
 name = "stream-migrate"
-command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v6_deadline150_20261206 --min-liquidity-sol 30 --allowed-pools pump-amm --horizon-s 30 --freshness-ms 60000 --entry-window-ms 150 --min-notional-sol 0.01 --notional-sol 0.1 --fee 0.0125 --max-open 10 --cabalspy-sample 0 --record-min-liquidity-sol 0 --quote-checks --entry-quote-required --quote-slippage-bps 50 --quote-max-slippage-bps 1000 --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --notify"
+command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v6_deadline150_20261206 --min-liquidity-sol 30 --allowed-pools pump-amm --horizon-s 30 --freshness-ms 60000 --entry-window-ms 5000 --entry-deadline-ms 150 --min-notional-sol 0.01 --notional-sol 0.1 --fee 0.0125 --max-open 10 --cabalspy-sample 0 --record-min-liquidity-sol 0 --quote-checks --entry-quote-required --quote-slippage-bps 50 --quote-max-slippage-bps 1000 --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --notify"
 cwd = "/home/mdev/Programming/signals_trading"
 restart_policy = "always"
 max_restarts = 100

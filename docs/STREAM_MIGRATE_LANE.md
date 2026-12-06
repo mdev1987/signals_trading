@@ -679,7 +679,8 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
 * **2026-12-06** — **v6 entry-deadline variant pre-registered and started** in
   [`V6_ENTRY_DEADLINE_PREREGISTRATION.md`](V6_ENTRY_DEADLINE_PREREGISTRATION.md),
   before its first trade. It keeps every v5 rule and only sets
-  `--entry-window-ms 150` (5000 → 150); new run directory
+  `--entry-deadline-ms 150` (the first BUY print must arrive within 150 ms of
+  the trigger; the 5 s quote window is unchanged); new run directory
   `output/paper/stream_migrate_v6_deadline150_20261206` (oxmgr app 46); 300-trade
   checkpoint; never pooled. Known risk recorded up front: the gate loses the
   late +999 % jackpots that carried 2026-08-09.

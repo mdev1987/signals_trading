@@ -235,7 +235,8 @@ class LaneTests(unittest.TestCase):
             min_liquidity_sol=30.0,
             horizon_ms=60_000,
             freshness_ms=60_000,
-            entry_window_ms=150,
+            entry_window_ms=5_000,
+            entry_deadline_ms=150,
         )
         lane = StreamMigrateLane(config, {})
         lane.handle_raw(json.dumps(migrate()))
@@ -249,7 +250,8 @@ class LaneTests(unittest.TestCase):
             min_liquidity_sol=30.0,
             horizon_ms=60_000,
             freshness_ms=60_000,
-            entry_window_ms=150,
+            entry_window_ms=5_000,
+            entry_deadline_ms=150,
         )
         lane = StreamMigrateLane(config, {})
         lane.handle_raw(json.dumps(migrate()))
@@ -399,7 +401,6 @@ class QuoteGateTests(unittest.TestCase):
             self.assertEqual(lane.positions["MINT"].entry_ts, 1_000_100)
             self.assertAlmostEqual(lane.positions["MINT"].entry_px, 1.2e-6)
             self.assertAlmostEqual(quoted[0], lane.config.notional_sol)
-
             lane.handle_raw(json.dumps(buy(1_030_000, 2.4e-6)))
             lane.close_due(1_060_100)
             await asyncio.sleep(0.05)
@@ -418,6 +419,58 @@ class QuoteGateTests(unittest.TestCase):
                 [row["kind"] for row in rows], ["entry", "roundtrip", "exit"]
             )
             self.assertTrue(all(row["ok"] for row in rows))
+
+    def test_slow_quote_does_not_erase_a_fast_print(self) -> None:
+        class SlowRouted:
+            async def entry_quote(self, *args, **kwargs):
+                await asyncio.sleep(0.3)
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                )
+
+            async def exit_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=1,
+                    out_amount=1,
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=100_000_000,
+                )
+
+        async def scenario(tmp: str) -> None:
+            config = LaneConfig(
+                run_dir=Path(tmp),
+                record_filters=False,
+                quote_checks=True,
+                entry_quote_required=True,
+                quote_timeout_s=1.0,
+                entry_window_ms=5_000,
+                entry_deadline_ms=150,
+            )
+            lane = StreamMigrateLane(config, {})
+            lane.quotes = SlowRouted()  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            # A later print must not cancel the accepted fast print while the
+            # Jupiter quote is still in flight.
+            lane.handle_raw(json.dumps(buy(1_000_300, 1.1e-6)))
+            await asyncio.sleep(0.45)
+            self.assertIn("MINT", lane.positions)
+            self.assertEqual(lane.positions["MINT"].entry_ts, 1_000_100)
+            self.assertAlmostEqual(lane.positions["MINT"].entry_px, 1e-6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
 
     def test_pause_blocks_new_entries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

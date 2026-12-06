@@ -50,7 +50,10 @@ class OxfileLaneTests(unittest.TestCase):
 
     def test_v6_keeps_the_150_ms_entry_deadline(self) -> None:
         flags = _flags(_app())
-        self.assertEqual(flags["--entry-window-ms"], "150")
+        self.assertEqual(flags["--entry-deadline-ms"], "150")
+        # The quote window stays at v5's 5 s; it must outlive the print
+        # deadline so a slow Jupiter quote cannot erase a fast print.
+        self.assertEqual(flags["--entry-window-ms"], "5000")
         self.assertEqual(flags["--min-notional-sol"], "0.01")
 
     def test_v6_keeps_the_v3_entry_guards_and_costs(self) -> None:

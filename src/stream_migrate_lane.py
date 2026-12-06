@@ -5,9 +5,13 @@ Signal
     ``quoteInPool`` is at least ``--min-liquidity-sol``.
 
 Entry
-    The first ``buy`` print for that mint inside ``--entry-window-ms`` with a
-    canonical notional of at least ``--min-notional-sol``. Entry price is that
-    print's ``priceSol``. This mirrors ``docs/STREAM_MIGRATE_LANE.md``.
+    The first ``buy`` print for that mint inside ``--entry-deadline-ms``
+    (market time from the migration trigger) with a canonical notional of at
+    least ``--min-notional-sol``. Entry price is that print's ``priceSol``.
+    The print deadline is separate from ``--entry-window-ms``, which is how
+    long the pending entry lives while Jupiter returns the entry quote; a
+    slow quote must not erase an already-accepted print. This mirrors
+    ``docs/STREAM_MIGRATE_LANE.md``.
 
 Exit
     ``--horizon-s`` after entry, at the last print at or before the deadline.
@@ -190,6 +194,11 @@ class LaneConfig:
     horizon_ms: int = 60_000
     freshness_ms: int = 60_000
     entry_window_ms: int = 5_000
+    # Market-time deadline for the first qualifying BUY print, measured from
+    # the migration trigger. 0 disables it (the window is the deadline). The
+    # window itself still governs how long the pending entry lives while the
+    # Jupiter quote resolves.
+    entry_deadline_ms: int = 0
     min_notional_sol: float = 0.01
     notional_sol: float = 0.1
     starting_sol: float = 10.0
@@ -253,6 +262,9 @@ class PendingEntry:
     pool: str
     mcap_sol: float | None
     quote_mint: str = ""
+    # Set once a print has been accepted for quoting. Later prints must not
+    # expire or re-arm the entry while the Jupiter quote is in flight.
+    accepted_ts: int | None = None
 
 
 @dataclass(slots=True)
@@ -968,6 +980,7 @@ class StreamMigrateLane:
                 "horizon_ms": self.config.horizon_ms,
                 "freshness_ms": self.config.freshness_ms,
                 "entry_window_ms": self.config.entry_window_ms,
+                "entry_deadline_ms": self.config.entry_deadline_ms,
                 "min_notional_sol": self.config.min_notional_sol,
                 "notional_sol": self.config.notional_sol,
                 "fee": self.config.fee,
@@ -1085,10 +1098,23 @@ class StreamMigrateLane:
         pending = self.pending.get(mint)
         if pending is None:
             return
+        if pending.accepted_ts is not None:
+            # A print was already accepted and its quote is resolving; later
+            # prints (including ones past the deadline) must not expire it.
+            return
+        deadline_ts = pending.trigger_ts + (
+            self.config.entry_deadline_ms
+            if self.config.entry_deadline_ms > 0
+            else self.config.entry_window_ms
+        )
+        if ts > deadline_ts:
+            self._expire(pending)
+            return
         if ts > pending.expires_ts:
             self._expire(pending)
             return
         if notional >= self.config.min_notional_sol:
+            pending.accepted_ts = ts
             if self.config.mode == "live" or (
                 self.quotes is not None and self.config.entry_quote_required
             ):
@@ -2334,6 +2360,7 @@ class StreamMigrateLane:
         )
         if live:
             quote_mode = "prepare → guard → execute"
+        deadline_ms = self.config.entry_deadline_ms or self.config.entry_window_ms
         size_line = (
             f"📦 **Size** · `{self.config.notional_sol:g} SOL` · "
             f"cap `{self.config.live_max_notional_sol:g}` · "
@@ -2366,8 +2393,9 @@ class StreamMigrateLane:
                 f"🎯 **Trigger** · Migration · WSOL · "
                 f"≥`{self.config.min_liquidity_sol:g} SOL`",
                 f"🏊 **Pools** · `{', '.join(sorted(self.config.allowed_pools))}`",
-                f"⚡ **Entry** · First BUY ≤`{self.config.entry_window_ms / 1000:g} s` · "
+                f"⚡ **Entry** · First BUY ≤`{deadline_ms} ms` · "
                 f"≥`{self.config.min_notional_sol:g} SOL`",
+                f"⏱️ **Quote window** · `{self.config.entry_window_ms} ms`",
                 exit_line,
                 size_line,
                 f"💳 **Cash** · `{self.balance_sol():.4f} SOL` · "
@@ -2521,6 +2549,7 @@ class StreamMigrateLane:
                 "horizon_ms": self.config.horizon_ms,
                 "freshness_ms": self.config.freshness_ms,
                 "entry_window_ms": self.config.entry_window_ms,
+                "entry_deadline_ms": self.config.entry_deadline_ms,
                 "min_notional_sol": self.config.min_notional_sol,
                 "notional_sol": self.config.notional_sol,
                 "fee": self.config.fee,
@@ -2733,6 +2762,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--horizon-s", type=float, default=60.0)
     parser.add_argument("--freshness-ms", type=int, default=60_000)
     parser.add_argument("--entry-window-ms", type=int, default=5_000)
+    parser.add_argument(
+        "--entry-deadline-ms",
+        type=int,
+        default=0,
+        help="market-time deadline for the first BUY print (0 = entry window)",
+    )
     parser.add_argument("--min-notional-sol", type=float, default=0.01)
     parser.add_argument("--notional-sol", type=float, default=0.1)
     parser.add_argument(
@@ -2913,6 +2948,7 @@ def main(argv: list[str] | None = None) -> int:
         horizon_ms=int(args.horizon_s * 1000),
         freshness_ms=args.freshness_ms,
         entry_window_ms=args.entry_window_ms,
+        entry_deadline_ms=args.entry_deadline_ms,
         min_notional_sol=args.min_notional_sol,
         notional_sol=args.notional_sol,
         starting_sol=args.starting_sol,

@@ -63,7 +63,7 @@ v5, with exactly one change:
 | signal | `action == "migrate"`, `quoteMint == WSOL` |
 | gate | `quoteInPool >= 30 SOL` at the migrate event |
 | venue | `pool == "pump-amm"` only |
-| entry | **first `buy` within 150 ms**, notional `>= 0.01 SOL`, entry = that print (PIT) |
+| entry | **first `buy` within 150 ms of the trigger**, notional `>= 0.01 SOL`, entry = that print (PIT) |
 | quote | Jupiter entry quote required; v3 guards: impact ceiling 25 %, price gap 3× |
 | exit | last print at/before `entry + 30 s`, freshness 60 s, stale = −100 % write-off |
 | size | 0.1 SOL paper notional |
@@ -71,9 +71,21 @@ v5, with exactly one change:
 | limits | `max_open 10`, CabalSpy sampled out |
 | mode | paper only |
 
-Only `--entry-window-ms` changes (5000 → 150). No other threshold, guard, exit,
-size, fee or venue change. The lane already drops a pending entry whose window
-expires (`skips["entry_window_expired"]`), so this needs no code change.
+Only the entry timing changes: the first qualifying BUY print must arrive within
+**150 ms of the migration trigger** (`--entry-deadline-ms 150`). The 5 s
+`--entry-window-ms` stays at v5's value and governs only how long the pending
+entry lives while Jupiter returns the entry quote. The two clocks are separate
+on purpose: the delay that was measured and backtested is trigger→**print**, and
+a Jupiter quote routinely takes 200–300 ms, so folding the quote latency into
+the 150 ms deadline would expire every entry before it could open. No other
+threshold, guard, exit, size, fee or venue change.
+
+> Implementation note (2026-12-06, before the first trade): the first deploy set
+> `--entry-window-ms 150` alone. That expired each pending entry on the 250 ms
+> tick before the Jupiter quote returned, so the sample opened 0 trades in
+> 40 minutes and was restarted with the same run directory, 0 trades, using
+> `--entry-window-ms 5000 --entry-deadline-ms 150`. The frozen rule below is
+> what is deployed.
 
 ## Pre-registered checkpoint
 
@@ -106,6 +118,7 @@ expires (`skips["entry_window_expired"]`), so this needs no code change.
 ## Sample discipline
 
 - Run directory: `output/paper/stream_migrate_v6_deadline150_20261206`
-- Deployed command: `oxfile.toml` → `--entry-window-ms 150`
+- Deployed command: `oxfile.toml` → `--entry-deadline-ms 150`
+  (`--entry-window-ms` stays `5000` for the quote)
 - Never pooled with any other sample.
 - Paper only: no private key is read and nothing is signed or broadcast.
