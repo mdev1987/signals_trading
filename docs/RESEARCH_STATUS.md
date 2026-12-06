@@ -55,10 +55,17 @@ loss) and is frozen there with no edge verdict — the 150 ms gate itself worked
 every fill landed in 0–105 ms. All forward v4 samples are diagnostic and
 never pooled.
 
-The exit question is closed at 30 s: on 2,149 matched pump-amm trades **0 of the
-45 trades down ≥60 % at 30 s recover to ≥0 by 300 s** (median −87.6 %), so the
-50/50 exit of the [`v7 pre-registration`](V7_PARTIAL_EXIT_PREREGISTRATION.md) is
-−0.037 SOL worse on the cohort that causes the loss, and v7 was not deployed.
+The exit question is closed at 30 s, and the held-out test is why: the
+pre-registered 6-day comparison in
+[`V7_PARTIAL_EXIT_PREREGISTRATION.md`](V7_PARTIAL_EXIT_PREREGISTRATION.md)
+(3,531 matched pump-amm pairs) found **50/50 = +1.60 SOL vs 30 s = +4.91 SOL,
+delta −3.31 SOL**, with 50/50 better on only 2 of 6 days and −6.32 SOL excluding
+the top 10 contributions — **all three criteria fail**, so v7 was not deployed.
+This reverses the development grid (+4.53 vs +2.52) in
+[`EXIT_HORIZON_UPSIDE.md`](EXIT_HORIZON_UPSIDE.md), whose +999 % tail was 10
+trades. Independently, on 2,149 matched trades **0 of the 45 trades down ≥60 %
+at 30 s recover to ≥0 by 300 s** (median −87.6 %), so 50/50 cannot fix the
+cohort that causes the loss either.
 The [`v8 first-print gate`](V8_FIRST_PRINT_PREREGISTRATION.md) attacks entry
 instead: a mint whose first qualifying BUY print is < 0.5 SOL is abandoned, which
 on the 10 development days cut the ≤−60 % crash rate from 1.83 % to 1.25 % and

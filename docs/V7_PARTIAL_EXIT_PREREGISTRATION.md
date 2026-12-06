@@ -185,3 +185,36 @@ env PYTHONPATH=src .venv/bin/python src/migrate_exit_study.py \
 
 Then join against `study_oow.json` / `study_5d.json` in
 `/mnt/HDD/copy_work/v5/` and apply the three pass criteria above.
+
+## Result (2026-12-06, after the run) — **FAIL, v7 not deployed**
+
+Run output `/tmp/opencode/v7_holdout.json`. Join: 3,531 pump-amm pairs on
+`(mint, entry_ts)`, 0 `entry_px` mismatches, 0 marks above `+1000x` dropped.
+0.1 SOL, 1.25 %/side, +999 % cap.
+
+| day | n | 30 s | 50/50 | delta |
+|---|---:|---:|---:|---:|
+| 08-09 | 796 | +1.81 | +1.56 | −0.26 |
+| 10-03 | 959 | +1.28 | +0.08 | **−1.20** |
+| 10-05 | 870 | +0.63 | −0.89 | **−1.52** |
+| 11-18 | 348 | +1.12 | +1.18 | +0.06 |
+| 11-21 | 316 | +0.68 | +0.85 | +0.17 |
+| 11-22 | 242 | −0.61 | −1.18 | −0.57 |
+| **pooled** | 3,531 | **+4.91** | **+1.60** | **−3.31** |
+
+| criterion | result |
+|---|---|
+| (a) pooled `50/50 − 30 s` > 0 | **FAIL** (−3.311 SOL) |
+| (b) 50/50 ≥ 30 s on ≥ 4 of 6 days | **FAIL** (2 of 6) |
+| (c) excluding top 10, pooled delta ≥ 0 | **FAIL** (−6.319 SOL; top 10 = +3.008) |
+
+Median per-trade delta is `+0.13 pp`, so the blend is very slightly better on the
+typical trade and far worse overall: the loss is entirely in the tail, which is
+the opposite of the development story. The two days that drive the failure
+(10-03, 10-05) were not in the development grid that produced `+4.53`; adding
+them flipped the sign. This is exactly the concentration risk stated above
+(99 % of the development delta was 10 trades).
+
+Consequence, as pre-registered: **v7 is not deployed, and the horizon question is
+closed at 30 s.** v6/v8 keep the 30 s exit. No threshold was retried on these
+days. `EXIT_HORIZON_UPSIDE.md` now carries this result as its headline.
