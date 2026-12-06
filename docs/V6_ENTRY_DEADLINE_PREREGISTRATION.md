@@ -118,6 +118,36 @@ threshold, guard, exit, size, fee or venue change.
 - Entry-quote failures (110/558 in v5) now become skips instead of later fills;
   this is intended, but it removes trades the gate itself would have excluded.
 
+## Diagnostic: last-10-hours replay (2026-12-06, not a checkpoint)
+
+Read on the VPS from the ten completed hourly replay files
+**2026-12-05 17:00 → 2026-12-06 02:00 UTC**, `migrate_exit_study`,
+`pump-amm` only, 30 s horizon, 0.1 SOL, 1.25 %/side. Signal-only (the replay
+has no Jupiter entry-quote guard, so it is more pessimistic than the lane):
+
+| variant | trades | PnL | PF | win |
+|---|---:|---:|---:|---:|
+| base (5 s entry) | 157 | **−0.413** | 0.67 | 48.4 % |
+| ≤ 50 ms | 83 | −0.108 | 0.78 | 49.4 % |
+| ≤ 100 ms | 108 | −0.314 | 0.63 | 48.1 % |
+| ≤ 150 ms | 124 | **−0.455** | 0.57 | 46.0 % |
+| ≤ 200 ms | 137 | −0.553 | 0.54 | 44.5 % |
+
+A 15 s horizon is less bad (base −0.258, ≤150 ms −0.171) but still negative;
+10/20/30 % stops are worse (base −0.962 / −1.068 / −0.891). Horizons above
+30 s are not measurable with the current harness because the print window is
+capped at the baseline horizon. Per hour, the base was positive in only 3 of
+the 10 hours and never by more than +0.070 SOL.
+
+The **executed** paper set over the same window is also flat-to-negative:
+v5 72 trades −0.0163 (PF 0.97) and v6 12 trades −0.0972 (PF 0.42, one −87.5 %
+mark); combined 84 trades −0.1135 (PF 0.84). So the quote guard removes some
+of the replay's worst trades, but not enough to make the venue positive.
+
+**Conclusion:** the current regime has no demonstrated positive edge, and the
+entry-deadline gate is not the missing piece. v6 continues only as the
+pre-registered paper sample; no live promotion.
+
 ## Sample discipline
 
 - Run directory: `output/paper/stream_migrate_v6_deadline150_20261206b`
