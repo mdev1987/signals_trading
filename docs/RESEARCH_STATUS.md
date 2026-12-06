@@ -49,8 +49,24 @@ window is unchanged); it started **2026-12-06** in
 `output/paper/stream_migrate_v6_deadline150_20261206b` and is
 never pooled with v5. (The first v6 directory, `..._20261206`, was aborted
 after one trade when the 150 ms window also capped the quote; it has a
-`NOTE.md` and is never pooled.) All forward v4 samples are diagnostic and
+`NOTE.md` and is never pooled.) v6 was **stopped by decision at 63 of 300
+trades** (−0.2841 SOL, PF 0.52, win 57.1 %; three trades = −0.226 SOL of the
+loss) and is frozen there with no edge verdict — the 150 ms gate itself worked,
+every fill landed in 0–105 ms. All forward v4 samples are diagnostic and
 never pooled.
+
+The exit question is closed at 30 s: on 2,149 matched pump-amm trades **0 of the
+45 trades down ≥60 % at 30 s recover to ≥0 by 300 s** (median −87.6 %), so the
+50/50 exit of the [`v7 pre-registration`](V7_PARTIAL_EXIT_PREREGISTRATION.md) is
+−0.037 SOL worse on the cohort that causes the loss, and v7 was not deployed.
+The [`v8 first-print gate`](V8_FIRST_PRINT_PREREGISTRATION.md) attacks entry
+instead: a mint whose first qualifying BUY print is < 0.5 SOL is abandoned, which
+on the 10 development days cut the ≤−60 % crash rate from 1.83 % to 1.25 % and
+raised PF from 1.36 to 1.60 at 0.90 SOL lower PnL. It started **2026-12-06** as
+oxmgr app 51 in `output/paper/stream_migrate_v8_firstprint05_20261206`; it was
+selected on the same days it is measured on, so only the forward sample tests it.
+Its 300-trade checkpoint is behavioural; ~1,184 trades are needed for a t = 2
+read.
 The v3 sample
 (50 trades, −0.0731 SOL, `NOTE.md`), v2 (33, +0.1491 SOL) and the pre-quote v1
 prefix (7, −0.0814 SOL) are frozen and never pooled. The old channel lane is

@@ -690,3 +690,22 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   +10.4 %). That directory has a `NOTE.md` and is never pooled; the corrected
   build gates the print (`--entry-deadline-ms 150`) and keeps a 5 s quote
   window.
+* **2026-12-06** — **v6 stopped by decision at 63 of 300 trades**, no edge
+  verdict: **−0.2841 SOL, PF 0.52, win 57.1 %**, three trades (−87 %, −77 %,
+  −61 %) = −0.226 SOL of the loss. The 150 ms gate itself worked (all fills
+  0–105 ms). Frozen at 63, never extended, never pooled.
+* **2026-12-06** — **v7 (50/50 exit) dropped before deployment.** On 2,149
+  matched pump-amm trades, **0 of the 45 trades down ≥60 % at 30 s are back to
+  ≥0 by 300 s** (median −87.6 %); on that cohort 50/50 is −0.037 SOL worse
+  than the 30 s exit. See [`EXIT_HORIZON_UPSIDE.md`](EXIT_HORIZON_UPSIDE.md)
+  and [`V7_PARTIAL_EXIT_PREREGISTRATION.md`](V7_PARTIAL_EXIT_PREREGISTRATION.md).
+* **2026-12-06** — **v8 first-print gate pre-registered and started** in
+  [`V8_FIRST_PRINT_PREREGISTRATION.md`](V8_FIRST_PRINT_PREREGISTRATION.md),
+  before its first trade, as oxmgr app 51 in
+  `output/paper/stream_migrate_v8_firstprint05_20261206`. One change from v6:
+  `--min-first-print-sol 0.5` abandons the mint instead of quoting it when the
+  first qualifying BUY print is dust. On the 10 development days the ≤−60 %
+  crash rate fell 1.83 % → 1.25 % and PF rose 1.36 → 1.60, at 0.90 SOL lower
+  PnL; the gate was selected on those same days, so the forward lane is the only
+  clean test. Trades now record `entry_notional_sol` so the gate is auditable.
+  300-trade checkpoint is behavioural; the edge read needs ~1,184 trades.
