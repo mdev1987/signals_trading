@@ -38,10 +38,11 @@ class OxfileLaneTests(unittest.TestCase):
         flags = _flags(_app())
         self.assertEqual(flags["--horizon-s"], "30")
 
-    def test_v6_uses_its_own_run_directory(self) -> None:
+    def test_v6_uses_its_clean_run_directory(self) -> None:
         flags = _flags(_app())
-        self.assertTrue(
-            Path(flags["--run-dir"]).name.startswith("stream_migrate_v6_deadline150")
+        self.assertEqual(
+            Path(flags["--run-dir"]).name,
+            "stream_migrate_v6_deadline150_20261206b",
         )
 
     def test_v6_trades_only_pump_amm(self) -> None:

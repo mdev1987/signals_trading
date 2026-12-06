@@ -80,12 +80,15 @@ a Jupiter quote routinely takes 200–300 ms, so folding the quote latency into
 the 150 ms deadline would expire every entry before it could open. No other
 threshold, guard, exit, size, fee or venue change.
 
-> Implementation note (2026-12-06, before the first trade): the first deploy set
-> `--entry-window-ms 150` alone. That expired each pending entry on the 250 ms
-> tick before the Jupiter quote returned, so the sample opened 0 trades in
-> 40 minutes and was restarted with the same run directory, 0 trades, using
-> `--entry-window-ms 5000 --entry-deadline-ms 150`. The frozen rule below is
-> what is deployed.
+> Implementation note (2026-12-06, before the first clean trade): the first
+> deploy set `--entry-window-ms 150` alone. That expired each pending entry on
+> the 250 ms tick before the Jupiter quote returned, so the lane opened almost
+> nothing in 40 minutes. One trade slipped through when its quote returned
+> inside the window (71 ms print delay, +10.4 %); that aborted directory is
+> `stream_migrate_v6_deadline150_20261206` with a `NOTE.md`, and it is **never
+> pooled**. v6 was then deployed with the same run-directory name plus `b`,
+> `--entry-window-ms 5000 --entry-deadline-ms 150`, before its first trade. The
+> frozen rule below is what is deployed.
 
 ## Pre-registered checkpoint
 
@@ -117,7 +120,7 @@ threshold, guard, exit, size, fee or venue change.
 
 ## Sample discipline
 
-- Run directory: `output/paper/stream_migrate_v6_deadline150_20261206`
+- Run directory: `output/paper/stream_migrate_v6_deadline150_20261206b`
 - Deployed command: `oxfile.toml` → `--entry-deadline-ms 150`
   (`--entry-window-ms` stays `5000` for the quote)
 - Never pooled with any other sample.

@@ -45,9 +45,12 @@ within 150 ms of the trigger made **+1.0633 SOL (214 trades, 66.8 % wins)** whil
 slower fills lost **−0.2556 SOL (86 trades, 40.7 %)**. The
 [`v6 entry-deadline variant`](V6_ENTRY_DEADLINE_PREREGISTRATION.md) therefore
 keeps every v5 rule and only sets `--entry-deadline-ms 150` (the 5 s quote
-window is unchanged); it started
-**2026-12-06** in `output/paper/stream_migrate_v6_deadline150_20261206` and is
-never pooled with v5. All forward v4 samples are diagnostic and never pooled.
+window is unchanged); it started **2026-12-06** in
+`output/paper/stream_migrate_v6_deadline150_20261206b` and is
+never pooled with v5. (The first v6 directory, `..._20261206`, was aborted
+after one trade when the 150 ms window also capped the quote; it has a
+`NOTE.md` and is never pooled.) All forward v4 samples are diagnostic and
+never pooled.
 The v3 sample
 (50 trades, −0.0731 SOL, `NOTE.md`), v2 (33, +0.1491 SOL) and the pre-quote v1
 prefix (7, −0.0814 SOL) are frozen and never pooled. The old channel lane is

@@ -681,6 +681,12 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   before its first trade. It keeps every v5 rule and only sets
   `--entry-deadline-ms 150` (the first BUY print must arrive within 150 ms of
   the trigger; the 5 s quote window is unchanged); new run directory
-  `output/paper/stream_migrate_v6_deadline150_20261206` (oxmgr app 46); 300-trade
+  `output/paper/stream_migrate_v6_deadline150_20261206b`; 300-trade
   checkpoint; never pooled. Known risk recorded up front: the gate loses the
-  late +999 % jackpots that carried 2026-08-09.
+  late +999 % jackpots that carried 2026-08-09. The first v6 directory
+  `..._20261206` is **aborted**: deploying `--entry-window-ms 150` alone also
+  capped the quote, so a 250 ms tick expired the pending entry before Jupiter
+  returned (~220–250 ms) and it took one trade in 40 minutes (71 ms delay,
+  +10.4 %). That directory has a `NOTE.md` and is never pooled; the corrected
+  build gates the print (`--entry-deadline-ms 150`) and keeps a 5 s quote
+  window.
