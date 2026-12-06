@@ -214,8 +214,9 @@ def scan_day(
     entry_rule: str = "qualifying",
     limit_files: int = 0,
     keep_prints: bool = False,
+    replay_root: Path = REPLAY_ROOT,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    day_dir = REPLAY_ROOT / day
+    day_dir = replay_root / day
     files = sorted(day_dir.glob("*.jsonl.zst"))
     if limit_files:
         files = files[:limit_files]
@@ -422,6 +423,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             entry_rule=args.entry_rule,
             limit_files=args.limit_files,
             keep_prints=args.keep_prints,
+            replay_root=args.replay_root,
         )
         policies = {
             "baseline": _policy_stats(
@@ -460,6 +462,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "config": {
             "days": list(args.days),
+            "replay_root": str(args.replay_root),
             "min_liquidity_sol": args.min_liquidity_sol,
             "entry_window_ms": args.entry_window_ms,
             "horizon_ms": args.horizon_ms,
@@ -479,6 +482,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", nargs="+", default=list(DEFAULT_DAYS))
+    parser.add_argument(
+        "--replay-root",
+        type=Path,
+        default=REPLAY_ROOT,
+        help="directory holding <YYYY-MM-DD>/*.jsonl.zst (default: %(default)s)",
+    )
     parser.add_argument("--min-liquidity-sol", type=float, default=30.0)
     parser.add_argument("--entry-window-ms", type=int, default=5_000)
     parser.add_argument("--horizon-ms", type=int, default=60_000)
