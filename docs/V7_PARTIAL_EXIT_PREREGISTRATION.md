@@ -190,30 +190,36 @@ Then join against `study_oow.json` / `study_5d.json` in
 
 Run output `/tmp/opencode/v7_holdout.json`. Join: 3,531 pump-amm pairs on
 `(mint, entry_ts)`, 0 `entry_px` mismatches, 0 marks above `+1000x` dropped.
-0.1 SOL, 1.25 %/side, +999 % cap.
+0.1 SOL, 1.25 %/side, +999 % cap. Primary population is the pre-registered
+**150 ms** entry (2,716 of the 3,531 pairs).
 
 | day | n | 30 s | 50/50 | delta |
 |---|---:|---:|---:|---:|
-| 08-09 | 796 | +1.81 | +1.56 | −0.26 |
-| 10-03 | 959 | +1.28 | +0.08 | **−1.20** |
-| 10-05 | 870 | +0.63 | −0.89 | **−1.52** |
-| 11-18 | 348 | +1.12 | +1.18 | +0.06 |
-| 11-21 | 316 | +0.68 | +0.85 | +0.17 |
-| 11-22 | 242 | −0.61 | −1.18 | −0.57 |
-| **pooled** | 3,531 | **+4.91** | **+1.60** | **−3.31** |
+| 08-09 | 503 | −0.86 | −0.36 | +0.50 |
+| 10-03 | 772 | +1.76 | +0.03 | **−1.73** |
+| 10-05 | 721 | +1.01 | −0.40 | **−1.41** |
+| 11-18 | 290 | +1.89 | +1.96 | +0.08 |
+| 11-21 | 246 | +1.04 | +1.17 | +0.13 |
+| 11-22 | 184 | −0.57 | −1.06 | −0.49 |
+| **pooled** | 2,716 | **+4.28** | **+1.34** | **−2.94** |
 
 | criterion | result |
 |---|---|
-| (a) pooled `50/50 − 30 s` > 0 | **FAIL** (−3.311 SOL) |
-| (b) 50/50 ≥ 30 s on ≥ 4 of 6 days | **FAIL** (2 of 6) |
-| (c) excluding top 10, pooled delta ≥ 0 | **FAIL** (−6.319 SOL; top 10 = +3.008) |
+| (a) pooled `50/50 − 30 s` > 0 | **FAIL** (−2.938 SOL) |
+| (b) 50/50 ≥ 30 s on ≥ 4 of 6 days | **FAIL** (3 of 6) |
+| (c) excluding top 10, pooled delta ≥ 0 | **FAIL** (−5.546 SOL; top 10 = +2.608) |
 
-Median per-trade delta is `+0.13 pp`, so the blend is very slightly better on the
-typical trade and far worse overall: the loss is entirely in the tail, which is
-the opposite of the development story. The two days that drive the failure
-(10-03, 10-05) were not in the development grid that produced `+4.53`; adding
-them flipped the sign. This is exactly the concentration risk stated above
-(99 % of the development delta was 10 trades).
+Sensitivity, same direction: on the full 5 s entry set (3,531 pairs) the delta is
+**−3.311 SOL**, 2 of 6 days, ex-top-10 **−6.319**; on the v8-gated set (1,928
+pairs) it is **−0.410 SOL**, 3 of 6 days, ex-top-10 **−2.918**. No population
+passes, so the verdict does not depend on the entry-window choice.
+
+Median per-trade delta is small and positive, so the blend is very slightly
+better on the typical trade and far worse overall: the loss is entirely in the
+tail, the opposite of the development story. The two days that drive the failure
+(10-03, 10-05) were not in the development grid that produced `+4.53`. This is
+exactly the concentration risk stated above (99 % of the development delta was 10
+trades).
 
 Consequence, as pre-registered: **v7 is not deployed, and the horizon question is
 closed at 30 s.** v6/v8 keep the 30 s exit. No threshold was retried on these

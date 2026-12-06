@@ -58,14 +58,15 @@ never pooled.
 The exit question is closed at 30 s, and the held-out test is why: the
 pre-registered 6-day comparison in
 [`V7_PARTIAL_EXIT_PREREGISTRATION.md`](V7_PARTIAL_EXIT_PREREGISTRATION.md)
-(3,531 matched pump-amm pairs) found **50/50 = +1.60 SOL vs 30 s = +4.91 SOL,
-delta −3.31 SOL**, with 50/50 better on only 2 of 6 days and −6.32 SOL excluding
-the top 10 contributions — **all three criteria fail**, so v7 was not deployed.
-This reverses the development grid (+4.53 vs +2.52) in
-[`EXIT_HORIZON_UPSIDE.md`](EXIT_HORIZON_UPSIDE.md), whose +999 % tail was 10
-trades. Independently, on 2,149 matched trades **0 of the 45 trades down ≥60 %
-at 30 s recover to ≥0 by 300 s** (median −87.6 %), so 50/50 cannot fix the
-cohort that causes the loss either.
+(2,716 matched pump-amm pairs at the 150 ms entry) found **50/50 = +1.34 SOL vs
+30 s = +4.28 SOL, delta −2.94 SOL**, with 50/50 better on only 3 of 6 days and
+−5.55 SOL excluding the top 10 contributions — **all three criteria fail**, so v7
+was not deployed. The full 5 s set (−3.31 / 2 of 6 / −6.32) and the v8-gated set
+(−0.41 / 3 of 6 / −2.92) fail too. This reverses the development grid
+(+4.53 vs +2.52) in [`EXIT_HORIZON_UPSIDE.md`](EXIT_HORIZON_UPSIDE.md), whose
++999 % tail was 10 trades. Independently, on 2,149 matched trades **0 of the 45
+trades down ≥60 % at 30 s recover to ≥0 by 300 s** (median −87.6 %), so 50/50
+cannot fix the cohort that causes the loss either.
 The [`v8 first-print gate`](V8_FIRST_PRINT_PREREGISTRATION.md) attacks entry
 instead: a mint whose first qualifying BUY print is < 0.5 SOL is abandoned, which
 on the 10 development days cut the ≤−60 % crash rate from 1.83 % to 1.25 % and
@@ -73,7 +74,13 @@ raised PF from 1.36 to 1.60 at 0.90 SOL lower PnL. It started **2026-12-06** as
 oxmgr app 51 in `output/paper/stream_migrate_v8_firstprint05_20261206`; it was
 selected on the same days it is measured on, so only the forward sample tests it.
 Its 300-trade checkpoint is behavioural; ~1,184 trades are needed for a t = 2
-read.
+read. First live hours: 9 closed, +0.0842 SOL, 9/9 wins, gate audited (all rows
+carry `entry_notional_sol`, min 0.50), 20 of 29 first prints rejected as dust.
+The first-print distribution has been shrinking for weeks (median ~80 SOL in
+early October, 0.50 SOL on 11-20…11-22), so the absolute 0.5 cut now sits at the
+median; in the recent regime ≥0.5 gives PF 2.18 / crash 1.38 % against PF 0.73 /
+3.45 % below it, but the threshold is regime-dependent by construction. See
+[`V8_FIRST_PRINT_ADDENDUM.md`](V8_FIRST_PRINT_ADDENDUM.md).
 The v3 sample
 (50 trades, −0.0731 SOL, `NOTE.md`), v2 (33, +0.1491 SOL) and the pre-quote v1
 prefix (7, −0.0814 SOL) are frozen and never pooled. The old channel lane is

@@ -1,14 +1,17 @@
 # Longer horizons (60–300 s): does holding past the 30 s exit add PnL?
 
 > **Result: the upside did not replicate. Closed at 30 s.**
-> The primary held-out test (6 days, 3,531 matched pump-amm pairs, pre-registered
-> in [`V7_PARTIAL_EXIT_PREREGISTRATION.md`](V7_PARTIAL_EXIT_PREREGISTRATION.md))
-> found **50/50 = +1.60 SOL vs 30 s = +4.91 SOL, delta −3.31 SOL**: criterion (a)
-> failed, 50/50 beat 30 s on only **2 of 6 days** (b failed), and excluding the
-> top 10 contributions the delta is **−6.32 SOL** (c failed). The gain shown in
-> the development grid below was carried by a handful of trades and does not
-> survive out of sample. **The 30 s exit stands.** Read the sections below as the
-> development study that motivated the test, not as an estimate of edge.
+> The primary held-out test (6 days, 2,716 matched pump-amm pairs at the
+> pre-registered 150 ms entry — see
+> [`V7_PARTIAL_EXIT_PREREGISTRATION.md`](V7_PARTIAL_EXIT_PREREGISTRATION.md))
+> found **50/50 = +1.34 SOL vs 30 s = +4.28 SOL, delta −2.94 SOL**: criterion (a)
+> failed, 50/50 beat 30 s on only **3 of 6 days** (b failed), and excluding the
+> top 10 contributions the delta is **−5.55 SOL** (c failed). The full 5 s entry
+> set gives −3.31 SOL / 2 of 6 / −6.32 SOL, and the v8-gated set −0.41 / 3 of 6 /
+> −2.92, so no population passes. The gain shown in the development grid below
+> was carried by a handful of trades and does not survive out of sample. **The
+> 30 s exit stands.** Read the sections below as the development study that
+> motivated the test, not as an estimate of edge.
 
 Status: **research only. No lane, engine, sample or pre-registration change.**
 Run 2026-12-06 on `/mnt/HDD/PumpAPI_Replay_Zst`. Signal-only: the replay has no

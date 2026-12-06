@@ -709,3 +709,17 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   PnL; the gate was selected on those same days, so the forward lane is the only
   clean test. Trades now record `entry_notional_sol` so the gate is auditable.
   300-trade checkpoint is behavioural; the edge read needs ~1,184 trades.
+* **2026-12-06 18:35 UTC — v8 first 4.5 h live** (app 51): **9 closed, 0 open,
+  +0.0842 SOL, 9/9 wins**, returns +8.2 % to +20.2 %, all 9 rows carry
+  `entry_notional_sol` and the minimum is exactly 0.50 (gate audited, not just
+  configured). `skips["first_print_too_small"] = 20` of 29 first prints (~69 %),
+  and **no live first print reached 5 SOL** (max accepted 2.0), while the
+  development set has **50 % of fast entries at >= 10 SOL**. That is not a feed
+  bug: the first-print distribution has been shrinking for weeks (median ~80 SOL
+  in early October, **0.50 SOL on 11-20…11-22**), so the absolute 0.5 cut sits at
+  the *median* now and kept 75 % of the flow back then. In the recent regime the
+  gate is well supported — 11-20…11-22, ≥0.5: PF **2.18**, crash **1.38 %** vs
+  <0.5: PF 0.73, crash 3.45 % — but the threshold is regime-dependent by
+  construction. Details and the checkpoint reading rules:
+  [`V8_FIRST_PRINT_ADDENDUM.md`](V8_FIRST_PRINT_ADDENDUM.md). Nine trades say
+  nothing about edge; the checkpoint is 300.
