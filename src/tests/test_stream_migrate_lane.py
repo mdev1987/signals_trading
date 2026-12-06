@@ -228,6 +228,36 @@ class LaneTests(unittest.TestCase):
         self.assertNotIn("MINT", self.lane.pending)
         self.assertEqual(self.lane.skips["entry_window_expired"], 1)
 
+    def test_entry_deadline_150_ms_takes_a_fast_fill(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_window_ms=150,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+        self.assertIn("MINT", lane.positions)
+
+    def test_entry_deadline_150_ms_drops_a_late_fill(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_window_ms=150,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_200, 1e-6)))
+        self.assertNotIn("MINT", lane.positions)
+        self.assertNotIn("MINT", lane.pending)
+        self.assertEqual(lane.skips["entry_window_expired"], 1)
+
     def test_small_buy_does_not_enter(self) -> None:
         self.feed(migrate())
         self.feed(buy(1_000_100, 1e-6, notional=0.001))
