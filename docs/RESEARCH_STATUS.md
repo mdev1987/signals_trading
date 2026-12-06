@@ -1,11 +1,12 @@
-# Research status — 2026-12-04
+# Research status — 2026-12-06
 
-Status: **stream migrate lane validated on 5/5 archive days; v4 (30 s hold)
-passed its pre-registered paper checkpoint and is frozen, but both v4 forward
-paper samples failed or were stopped. A v5 `pump-amm`-only variant is
-pre-registered; no strategy is authorised for live trading.** This page is the
-entry point for anyone reopening the project; it records what was tested, what
-failed, and what would have to be true to start again.
+Status: **v4 and v5 passed their pre-registered paper checkpoints and are
+frozen. v5 (`pump-amm` only) closed 300 trades at +0.8077 SOL, PF 1.373,
+`tail40` 4.0 %, zero forced closes. A v6 variant that only cuts the entry
+window to 150 ms is pre-registered and now running; no strategy is authorised
+for live trading.** This page is the entry point for anyone reopening the
+project; it records what was tested, what failed, and what would have to be true
+to start again.
 
 ## What is deployed
 
@@ -34,11 +35,19 @@ were **−0.0036 SOL**. A five-hour archive replay
 its signal-only **+0.6649 SOL** is one **+0.9719 SOL stale-print artifact**
 (`14Vt4eAF`, quote/feed 65×, correctly rejected by the gap guard), and the
 signal is **−0.3069 SOL** without it. The executable paper set in that window
-lost **−0.5564 SOL over 44 trades**. The next sample is the pre-registered
-[`v5 pump-amm-only variant`](V5_PUMPAMM_PREREGISTRATION.md); it keeps every v4
-rule and drops the Meteora venue. It started **2026-12-04 08:29 UTC** in
-`output/paper/stream_migrate_v5_pumpamm_20261204` (oxmgr app 46). Both forward
-v4 samples are diagnostic and never pooled. The v3 sample
+lost **−0.5564 SOL over 44 trades**. The [`v5 pump-amm-only variant`](V5_PUMPAMM_PREREGISTRATION.md)
+kept every v4 rule and dropped the Meteora venue. It started **2026-12-04
+08:29 UTC** in `output/paper/stream_migrate_v5_pumpamm_20261204` (oxmgr app 46)
+and reached its **300-trade checkpoint on 2026-12-06**: **+0.8077 SOL, PF 1.373,
+`tail40` 4.00 %**, win rate 59.3 %, zero forced closes — it **passes** the
+promote rule and is **frozen at 301 closed trades**. Inside that sample, fills
+within 150 ms of the trigger made **+1.0633 SOL (214 trades, 66.8 % wins)** while
+slower fills lost **−0.2556 SOL (86 trades, 40.7 %)**. The
+[`v6 entry-deadline variant`](V6_ENTRY_DEADLINE_PREREGISTRATION.md) therefore
+keeps every v5 rule and only sets `--entry-window-ms 150`; it started
+**2026-12-06** in `output/paper/stream_migrate_v6_deadline150_20261206` and is
+never pooled with v5. All forward v4 samples are diagnostic and never pooled.
+The v3 sample
 (50 trades, −0.0731 SOL, `NOTE.md`), v2 (33, +0.1491 SOL) and the pre-quote v1
 prefix (7, −0.0814 SOL) are frozen and never pooled. The old channel lane is
 stopped (`oxmgr app 36`, status `stopped`), and no strategy is authorised for

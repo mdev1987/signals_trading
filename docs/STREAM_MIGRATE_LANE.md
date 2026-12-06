@@ -670,3 +670,16 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   first trade. It keeps every v4 rule and only sets `--allowed-pools pump-amm`;
   new run directory `output/paper/stream_migrate_v5_pumpamm_20261204`; 300-trade
   checkpoint; never pooled.
+* **2026-12-06** — **v5 closed its 300-trade checkpoint and passed**:
+  **+0.8077 SOL, PF 1.373, `tail40` 4.00 %**, win 59.3 %, zero forced closes
+  (300/300 horizon exits); median +6.31 %, p10 −18.93 %, p90 +29.78 %. The
+  lane was stopped at 301 closed trades and the v5 rule is frozen. The sample is
+  split cleanly by trigger→fill delay: **≤150 ms = 214 trades, +1.0633 SOL,
+  66.8 % wins**; **>150 ms = 86 trades, −0.2556 SOL, 40.7 % wins**.
+* **2026-12-06** — **v6 entry-deadline variant pre-registered and started** in
+  [`V6_ENTRY_DEADLINE_PREREGISTRATION.md`](V6_ENTRY_DEADLINE_PREREGISTRATION.md),
+  before its first trade. It keeps every v5 rule and only sets
+  `--entry-window-ms 150` (5000 → 150); new run directory
+  `output/paper/stream_migrate_v6_deadline150_20261206` (oxmgr app 46); 300-trade
+  checkpoint; never pooled. Known risk recorded up front: the gate loses the
+  late +999 % jackpots that carried 2026-08-09.

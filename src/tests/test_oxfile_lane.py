@@ -1,8 +1,8 @@
 """Pin the deployed lane definition in ``oxfile.toml``.
 
-The pre-registration in ``docs/V5_PUMPAMM_PREREGISTRATION.md`` says v5 keeps
-every v4 rule and only restricts the venue to ``pump-amm``. This test fails if
-the tracked app definition drifts from that contract.
+The pre-registration in ``docs/V6_ENTRY_DEADLINE_PREREGISTRATION.md`` says v6
+keeps every v5 rule and only cuts the entry window from 5000 ms to 150 ms. This
+test fails if the tracked app definition drifts from that contract.
 """
 
 from __future__ import annotations
@@ -34,29 +34,32 @@ def _flags(app: dict) -> dict[str, str]:
 
 
 class OxfileLaneTests(unittest.TestCase):
-    def test_v5_holds_for_thirty_seconds(self) -> None:
+    def test_v6_holds_for_thirty_seconds(self) -> None:
         flags = _flags(_app())
         self.assertEqual(flags["--horizon-s"], "30")
 
-    def test_v5_uses_its_own_run_directory(self) -> None:
+    def test_v6_uses_its_own_run_directory(self) -> None:
         flags = _flags(_app())
         self.assertTrue(
-            Path(flags["--run-dir"]).name.startswith("stream_migrate_v5_pumpamm")
+            Path(flags["--run-dir"]).name.startswith("stream_migrate_v6_deadline150")
         )
 
-    def test_v5_trades_only_pump_amm(self) -> None:
+    def test_v6_trades_only_pump_amm(self) -> None:
         flags = _flags(_app())
         self.assertEqual(flags["--allowed-pools"], "pump-amm")
 
-    def test_v5_keeps_the_v3_entry_guards_and_costs(self) -> None:
+    def test_v6_keeps_the_150_ms_entry_deadline(self) -> None:
+        flags = _flags(_app())
+        self.assertEqual(flags["--entry-window-ms"], "150")
+        self.assertEqual(flags["--min-notional-sol"], "0.01")
+
+    def test_v6_keeps_the_v3_entry_guards_and_costs(self) -> None:
         flags = _flags(_app())
         self.assertEqual(flags["--max-entry-price-impact-pct"], "25")
         self.assertEqual(flags["--max-entry-price-gap"], "3")
         self.assertEqual(flags["--min-liquidity-sol"], "30")
         self.assertEqual(flags["--notional-sol"], "0.1")
         self.assertEqual(flags["--fee"], "0.0125")
-        self.assertEqual(flags["--entry-window-ms"], "5000")
-        self.assertEqual(flags["--min-notional-sol"], "0.01")
         self.assertEqual(flags["--freshness-ms"], "60000")
 
     def test_lane_is_paper_only(self) -> None:
