@@ -265,6 +265,51 @@ class LaneTests(unittest.TestCase):
         self.feed(buy(1_000_100, 1e-6, notional=0.001))
         self.assertNotIn("MINT", self.lane.positions)
 
+    def test_first_print_gate_rejects_a_dust_first_buy(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_deadline_ms=150,
+            min_first_print_sol=0.5,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, notional=0.1)))
+        self.assertNotIn("MINT", lane.positions)
+        self.assertNotIn("MINT", lane.pending)
+        self.assertEqual(lane.skips["first_print_too_small"], 1)
+        # The abandoned mint must not be revived by a later large print.
+        lane.handle_raw(json.dumps(buy(1_000_120, 1e-6, notional=5.0)))
+        self.assertNotIn("MINT", lane.positions)
+
+    def test_first_print_gate_accepts_a_large_first_buy(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_deadline_ms=150,
+            min_first_print_sol=0.5,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, notional=0.5)))
+        self.assertIn("MINT", lane.positions)
+        self.assertAlmostEqual(
+            lane.positions["MINT"].entry_notional_sol or 0.0, 0.5
+        )
+        self.assertEqual(lane.skips["first_print_too_small"], 0)
+
+    def test_first_print_gate_is_off_by_default(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6, notional=0.05))
+        self.assertIn("MINT", self.lane.positions)
+        self.assertEqual(self.lane.skips["first_print_too_small"], 0)
+
     def test_stale_mark_writes_off(self) -> None:
         config = LaneConfig(
             run_dir=Path(self.tmp.name),

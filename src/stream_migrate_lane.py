@@ -8,6 +8,9 @@ Entry
     The first ``buy`` print for that mint inside ``--entry-deadline-ms``
     (market time from the migration trigger) with a canonical notional of at
     least ``--min-notional-sol``. Entry price is that print's ``priceSol``.
+    If ``--min-first-print-sol`` is set and that first qualifying print is
+    smaller, the mint is abandoned instead of quoted (a dust first buy is
+    usually a seller exiting into the migrate).
     The print deadline is separate from ``--entry-window-ms``, which is how
     long the pending entry lives while Jupiter returns the entry quote; a
     slow quote must not erase an already-accepted print. This mirrors
@@ -200,6 +203,10 @@ class LaneConfig:
     # Jupiter quote resolves.
     entry_deadline_ms: int = 0
     min_notional_sol: float = 0.01
+    # If the first qualifying BUY print is smaller than this, abandon the mint
+    # instead of quoting it. 0 disables the gate. A dust first buy is usually a
+    # seller exiting into the migrate, and those trades do not recover.
+    min_first_print_sol: float = 0.0
     notional_sol: float = 0.1
     starting_sol: float = 10.0
     fee: float = 0.0125
@@ -265,6 +272,9 @@ class PendingEntry:
     # Set once a print has been accepted for quoting. Later prints must not
     # expire or re-arm the entry while the Jupiter quote is in flight.
     accepted_ts: int | None = None
+    # Canonical SOL notional of the accepted print. Recorded on the trade so the
+    # `--min-first-print-sol` gate can be audited after the fact.
+    accepted_notional_sol: float | None = None
 
 
 @dataclass(slots=True)
@@ -282,6 +292,7 @@ class Position:
     last_ts: int
     quote_mint: str = ""
     entry_out_amount: int | None = None
+    entry_notional_sol: float | None = None
     # Live execution provenance. Paper positions leave these at their defaults.
     live: bool = False
     signal_ts: int | None = None
@@ -982,6 +993,7 @@ class StreamMigrateLane:
                 "entry_window_ms": self.config.entry_window_ms,
                 "entry_deadline_ms": self.config.entry_deadline_ms,
                 "min_notional_sol": self.config.min_notional_sol,
+                "min_first_print_sol": self.config.min_first_print_sol,
                 "notional_sol": self.config.notional_sol,
                 "fee": self.config.fee,
             },
@@ -1114,7 +1126,17 @@ class StreamMigrateLane:
             self._expire(pending)
             return
         if notional >= self.config.min_notional_sol:
+            if (
+                self.config.min_first_print_sol > 0
+                and notional < self.config.min_first_print_sol
+            ):
+                # The first qualifying buy is dust: the real flow is selling.
+                # Abandon the mint rather than quote into the dump.
+                self.skips["first_print_too_small"] += 1
+                self.pending.pop(mint, None)
+                return
             pending.accepted_ts = ts
+            pending.accepted_notional_sol = notional
             if self.config.mode == "live" or (
                 self.quotes is not None and self.config.entry_quote_required
             ):
@@ -1697,6 +1719,7 @@ class StreamMigrateLane:
             last_ts=fill_ts,
             quote_mint=pending.quote_mint,
             entry_out_amount=fill.quote.out_amount,
+            entry_notional_sol=pending.accepted_notional_sol,
             live=True,
             signal_ts=entry_ts,
             signal_px=entry_px,
@@ -1908,6 +1931,7 @@ class StreamMigrateLane:
             "delay_ms": position.delay_ms,
             "exit_reason": reason,
             "entry_out_amount": position.entry_out_amount,
+            "entry_notional_sol": position.entry_notional_sol,
             "entry_value_sol": entry_value,
             "exit_value_sol": exit_value_sol,
             "entry_signature": position.entry_signature,
@@ -1987,6 +2011,7 @@ class StreamMigrateLane:
                 if entry_quote and entry_quote.get("out_amount")
                 else None
             ),
+            entry_notional_sol=pending.accepted_notional_sol,
         )
         self.positions[position.mint] = position
         self.prints[position.mint].append((entry_ts, entry_px))
@@ -2052,6 +2077,7 @@ class StreamMigrateLane:
             "delay_ms": position.delay_ms,
             "exit_reason": reason,
             "entry_out_amount": position.entry_out_amount,
+            "entry_notional_sol": position.entry_notional_sol,
         }
         self._append_trade(trade)
         self.positions.pop(position.mint, None)
@@ -2394,7 +2420,12 @@ class StreamMigrateLane:
                 f"≥`{self.config.min_liquidity_sol:g} SOL`",
                 f"🏊 **Pools** · `{', '.join(sorted(self.config.allowed_pools))}`",
                 f"⚡ **Entry** · First BUY ≤`{deadline_ms} ms` · "
-                f"≥`{self.config.min_notional_sol:g} SOL`",
+                f"≥`{self.config.min_notional_sol:g} SOL`"
+                + (
+                    f" · first ≥`{self.config.min_first_print_sol:g} SOL`"
+                    if self.config.min_first_print_sol > 0
+                    else ""
+                ),
                 f"⏱️ **Quote window** · `{self.config.entry_window_ms} ms`",
                 exit_line,
                 size_line,
@@ -2551,6 +2582,7 @@ class StreamMigrateLane:
                 "entry_window_ms": self.config.entry_window_ms,
                 "entry_deadline_ms": self.config.entry_deadline_ms,
                 "min_notional_sol": self.config.min_notional_sol,
+                "min_first_print_sol": self.config.min_first_print_sol,
                 "notional_sol": self.config.notional_sol,
                 "fee": self.config.fee,
                 "record_filters": self.config.record_filters,
@@ -2769,6 +2801,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="market-time deadline for the first BUY print (0 = entry window)",
     )
     parser.add_argument("--min-notional-sol", type=float, default=0.01)
+    parser.add_argument(
+        "--min-first-print-sol",
+        type=float,
+        default=0.0,
+        help=(
+            "abandon a mint when its first qualifying BUY print is below this "
+            "many SOL (0 disables the gate)"
+        ),
+    )
     parser.add_argument("--notional-sol", type=float, default=0.1)
     parser.add_argument(
         "--starting-sol",
@@ -2950,6 +2991,7 @@ def main(argv: list[str] | None = None) -> int:
         entry_window_ms=args.entry_window_ms,
         entry_deadline_ms=args.entry_deadline_ms,
         min_notional_sol=args.min_notional_sol,
+        min_first_print_sol=args.min_first_print_sol,
         notional_sol=args.notional_sol,
         starting_sol=args.starting_sol,
         fee=args.fee,
