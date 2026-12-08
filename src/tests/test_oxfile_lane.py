@@ -1,8 +1,9 @@
 """Pin the deployed lane definition in ``oxfile.toml``.
 
-The pre-registration in ``docs/V6_ENTRY_DEADLINE_PREREGISTRATION.md`` says v6
-keeps every v5 rule and only cuts the entry window from 5000 ms to 150 ms. This
-test fails if the tracked app definition drifts from that contract.
+The pre-registration in ``docs/V8_FIRST_PRINT_PREREGISTRATION.md`` says v8 keeps
+every v6 rule and adds one: the mint is abandoned when its first qualifying BUY
+print is below 0.5 SOL. This test fails if the tracked app definition drifts
+from that contract.
 """
 
 from __future__ import annotations
@@ -42,8 +43,13 @@ class OxfileLaneTests(unittest.TestCase):
         flags = _flags(_app())
         self.assertEqual(
             Path(flags["--run-dir"]).name,
-            "stream_migrate_v6_deadline150_20261206b",
+            "stream_migrate_v8_firstprint05_20261206",
         )
+
+    def test_v8_gate_is_deployed(self) -> None:
+        flags = _flags(_app())
+        self.assertEqual(flags["--min-first-print-sol"], "0.5")
+        self.assertEqual(flags["--notional-sol"], "0.1")
 
     def test_v6_trades_only_pump_amm(self) -> None:
         flags = _flags(_app())

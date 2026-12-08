@@ -747,3 +747,13 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   candidates, 2 killed by `entry_quote_impact` and 2 by
   `first_print_too_small`. The run directory is now backed up locally with
   `deploy/vps.sh pull`; see `docs/VPS_MIGRATION.md` for moving hosts.
+* **2026-12-08 14:15 UTC — 112 closed, +0.6912 SOL, and the decision docs.**
+  Written with 112 of 300: `docs/V8_CHECKPOINT_300.md` maps the frozen
+  checkpoint to actions (no new thresholds; the in-sample `≥ 1.0` gate sweep is
+  explicitly refused), and `docs/V8_LIVE_CANARY_PREREGISTRATION.md` fixes a
+  30-trade live canary at **0.1 SOL / `max_open 1` / 0.15 SOL daily cap**, in
+  its own app and run directory, never pooled with the paper sample.
+  `src/v8_regime_monitor.py` prints the daily regime line (median gross vs
+  break-even, gate rejection share, crash rate, exit-quote gap) and fires the
+  pre-registered falsification tripwires; it is read-only and safe against a
+  live lane. It is not wired into the lane, so the running sample is untouched.
