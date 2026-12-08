@@ -11,6 +11,9 @@
 #   --run NAME         paper run directory to copy (default: newest output/paper/stream_migrate_*)
 #   --no-secrets       skip .env, config.ini and tg_session.session
 #   --no-run           skip the paper run directory
+#   --no-code          skip the tracked code (pull/push the sample only)
+#   --paper            ship secrets with SOLANA_PRIVATE_KEY and
+#                      LIVE_TRADING_ENABLED=0 stripped (push/migrate only)
 #   --delete           delete files on the destination that are absent here (code only)
 #   --dry-run          show what rsync would do
 #
@@ -19,8 +22,11 @@
 #   secrets       .env, config.ini, tg_session.session (gitignored, never committed)
 #   sample        one paper run directory, so a migrated lane resumes the same sample
 #
-# `migrate` also runs `uv sync`, points oxfile.toml at the destination directory
-# and applies it with oxmgr. It never touches a running app on the source host.
+# Push overwrites the destination secrets; pull never overwrites the local
+# ones (it writes <file>.remote instead), because the local and host copies
+# legitimately differ. `migrate` also runs `uv sync`, points oxfile.toml at the
+# destination directory and applies it with oxmgr. It never touches a running
+# app on the source host.
 
 set -euo pipefail
 
@@ -41,6 +47,8 @@ REMOTE_DIR="$DEFAULT_REMOTE_DIR"
 RUN=""
 USE_SECRETS=1
 USE_RUN=1
+USE_CODE=1
+PAPER=0
 DELETE=0
 DRY=0
 
@@ -50,6 +58,8 @@ while [[ $# -gt 0 ]]; do
     --run) RUN="$2"; shift 2 ;;
     --no-secrets) USE_SECRETS=0; shift ;;
     --no-run) USE_RUN=0; shift ;;
+    --no-code) USE_CODE=0; shift ;;
+    --paper) PAPER=1; shift ;;
     --delete) DELETE=1; shift ;;
     --dry-run) DRY=1; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -67,9 +77,16 @@ EXCLUDES=(
 )
 
 if [[ -z "$RUN" ]]; then
-  RUN="$(cd "$REPO_ROOT" && ls -1dt output/paper/stream_migrate_* 2>/dev/null | head -1 || true)"
-  RUN="${RUN#output/paper/}"
+  if [[ "$CMD" == "pull" ]]; then
+    # The sample lives on the remote host, so ask it which run is newest.
+    RUN="$(ssh "$HOST" "ls -1dt '$REMOTE_DIR'/output/paper/stream_migrate_* 2>/dev/null | head -1" 2>/dev/null | xargs -r basename || true)"
+    RUN="${RUN%.disabled}"
+  else
+    RUN="$(cd "$REPO_ROOT" && ls -1dt output/paper/stream_migrate_* 2>/dev/null | head -1 || true)"
+    RUN="${RUN#output/paper/}"
+  fi
 fi
+[[ -n "$RUN" ]] && echo "==> run: $RUN"
 
 sync_code() {
   local direction="$1"
@@ -90,17 +107,35 @@ sync_code() {
 
 sync_secrets() {
   local direction="$1"
-  local present=()
-  for f in "${SECRETS[@]}"; do
-    if [[ "$direction" == "push" && -f "$REPO_ROOT/$f" ]]; then present+=("$f"); fi
-    if [[ "$direction" == "pull" ]]; then present+=("$f"); fi
-  done
-  [[ ${#present[@]} -eq 0 ]] && { echo "==> secrets: none to copy"; return; }
-  echo "==> secrets ($direction): ${present[*]}"
+  local present=() f
   if [[ "$direction" == "push" ]]; then
-    rsync "${RSYNC_OPTS[@]}" "${present[@]}" "$HOST:$REMOTE_DIR/"
+    for f in "${SECRETS[@]}"; do [[ -f "$REPO_ROOT/$f" ]] && present+=("$f"); done
+    [[ ${#present[@]} -eq 0 ]] && { echo "==> secrets: none local, skipping"; return; }
+    echo "==> secrets -> $HOST: ${present[*]}"
+    if [[ $PAPER -eq 1 ]]; then
+      # Paper mode never needs a key: ship a copy with the signer and the live
+      # opt-in stripped, so a new host cannot trade even by accident.
+      local stage
+      stage="$(mktemp -d)"
+      for f in "${present[@]}"; do cp "$REPO_ROOT/$f" "$stage/$f"; done
+      if [[ -f "$stage/.env" ]]; then
+        sed -i -E 's/^SOLANA_PRIVATE_KEY=.*/SOLANA_PRIVATE_KEY=/; s/^LIVE_TRADING_ENABLED=.*/LIVE_TRADING_ENABLED=0/' "$stage/.env"
+        echo "    paper mode: SOLANA_PRIVATE_KEY and LIVE_TRADING_ENABLED neutralised"
+      fi
+      rsync "${RSYNC_OPTS[@]}" "${present[@]}" "$stage/" >/dev/null
+      for f in "${present[@]}"; do rsync "${RSYNC_OPTS[@]}" "$stage/$f" "$HOST:$REMOTE_DIR/$f"; done
+      rm -rf "$stage"
+    else
+      rsync "${RSYNC_OPTS[@]}" "${present[@]}" "$HOST:$REMOTE_DIR/"
+    fi
   else
-    rsync "${RSYNC_OPTS[@]}" "$HOST:$REMOTE_DIR/${present[@]}" "$REPO_ROOT/" || true
+    # Never overwrite a working local .env with the host's copy: the two can
+    # legitimately differ (e.g. the host is paper-only and holds no key).
+    echo "==> secrets <- $HOST (saved alongside, local copies untouched)"
+    for f in "${SECRETS[@]}"; do
+      rsync "${RSYNC_OPTS[@]}" "$HOST:$REMOTE_DIR/$f" "$REPO_ROOT/$f.remote" 2>/dev/null \
+        || echo "    $f: not present on host"
+    done
   fi
 }
 
@@ -154,13 +189,19 @@ pack() {
 
 case "$CMD" in
   push)
-    sync_code push; [[ $USE_SECRETS -eq 1 ]] && sync_secrets push; [[ $USE_RUN -eq 1 ]] && sync_run push
+    if [[ $USE_CODE -eq 1 ]]; then sync_code push; fi
+    if [[ $USE_SECRETS -eq 1 ]]; then sync_secrets push; fi
+    if [[ $USE_RUN -eq 1 ]]; then sync_run push; fi
     ;;
   pull)
-    sync_code pull; [[ $USE_SECRETS -eq 1 ]] && sync_secrets pull; [[ $USE_RUN -eq 1 ]] && sync_run pull
+    if [[ $USE_CODE -eq 1 ]]; then sync_code pull; fi
+    if [[ $USE_SECRETS -eq 1 ]]; then sync_secrets pull; fi
+    if [[ $USE_RUN -eq 1 ]]; then sync_run pull; fi
     ;;
   migrate)
-    sync_code push; [[ $USE_SECRETS -eq 1 ]] && sync_secrets push; [[ $USE_RUN -eq 1 ]] && sync_run push
+    sync_code push
+    if [[ $USE_SECRETS -eq 1 ]]; then sync_secrets push; fi
+    if [[ $USE_RUN -eq 1 ]]; then sync_run push; fi
     bootstrap
     ;;
   pack) pack ;;

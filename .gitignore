@@ -38,3 +38,7 @@ pool_compatibility_candidates_*.csv
 *_fills*.csv
 # Deployment bundles (contain secrets, never commit)
 signals_trading_*.tar.zst
+
+# Host copies pulled for backup (contain secrets, never commit)
+config.ini.remote
+tg_session.session.remote

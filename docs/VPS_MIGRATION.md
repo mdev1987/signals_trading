@@ -19,14 +19,24 @@ directory that holds the sample.
 
 Never commit `.env`, `config.ini` or `*.session`.
 
+The local and host `.env` copies are not identical in practice: the host is
+paper-only and carries no signer, while a workstation copy may have one. So
+`push` **overwrites** the destination secrets and `pull` never overwrites the
+local ones — it writes `.env.remote` and friends next to them, which are
+gitignored. Diff the two by key name before deciding which side wins.
+
 ## Routine sync (same host)
 
 ```bash
 ./deploy/vps.sh push  mdev@82.152.197.69          # code + secrets + newest stream_migrate run
+./deploy/vps.sh push  mdev@82.152.197.69 --paper  # same, but no signer / live opt-in on the host
 ./deploy/vps.sh pull  mdev@82.152.197.69          # bring the sample back as a local backup
-./deploy/vps.sh pull  mdev@82.152.197.69 --no-secrets --no-run   # code only
+./deploy/vps.sh pull  mdev@82.152.197.69 --no-secrets --no-code  # sample only
 ./deploy/vps.sh push  mdev@82.152.197.69 --dry-run               # show what would change
 ```
+
+`pull` asks the host which `stream_migrate_*` run is newest, so it works on a
+fresh workstation with no local run directory.
 
 `push` copies only files that git tracks, so it cannot resurrect a deleted
 `.venv` or drag `replay/` across. `--delete` prunes files on the destination
@@ -59,13 +69,18 @@ registers it. Logs go to `~/.local/share/oxmgr/logs/<app>.log`.
 ```bash
 ./deploy/vps.sh migrate mdev@NEW_HOST \
     --remote-dir /home/mdev/Programming/signals_trading \
-    --run stream_migrate_v8_firstprint05_20261206
+    --run stream_migrate_v8_firstprint05_20261206 \
+    --paper
 ```
 
 It pushes tracked files + secrets + that run directory, then on the new host
 runs `uv sync --frozen`, rewrites the absolute paths in `oxfile.toml` to
 `--remote-dir` (they are the only host-specific values in that file), and runs
 `oxmgr apply oxfile.toml`.
+
+`--paper` rewrites the copied `.env` so `SOLANA_PRIVATE_KEY` is empty and
+`LIVE_TRADING_ENABLED=0`. Use it for a research host: the lane is paper-only
+anyway, and it means an unattended restart still cannot trade.
 
 ### 3. Stop the old host first
 

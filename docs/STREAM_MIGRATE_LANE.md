@@ -738,3 +738,12 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   v6 on 12-06 was 63 trades, 57 % win, −0.28 SOL; v8 on 12-06 was 25 trades,
   96 % win, +0.18 SOL. The host stopped answering ssh after this snapshot;
   `trades.jsonl` and `quotes.jsonl` are preserved at `/mnt/HDD/copy_work/v8/`.
+* **2026-12-08 11:03 UTC — host reachable again, lane never restarted.** It had
+  been up 2 d 10 h with 0 restarts; the outage was the operator's network path
+  (a dead `tun0` plus sshd stalling at key exchange), not the VPS. The reading
+  is unchanged at **108 closed, +0.6671 SOL**, and `filters.jsonl` kept growing
+  throughout, so there is **no data gap**. No entries in the two hours after
+  09:05 is ordinary for the gate: in that window the sample had ~6 pump-amm
+  candidates, 2 killed by `entry_quote_impact` and 2 by
+  `first_print_too_small`. The run directory is now backed up locally with
+  `deploy/vps.sh pull`; see `docs/VPS_MIGRATION.md` for moving hosts.
