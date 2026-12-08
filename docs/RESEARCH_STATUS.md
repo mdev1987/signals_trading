@@ -219,7 +219,14 @@ another exit tweak — is the same market segment and inherits the same cliff.
 ## Housekeeping
 
 - Local repo and VPS are on the same commit; `output/`, `.env`, `config.ini`
-  and Telethon sessions are not tracked.
+  and Telethon sessions are not tracked. `deploy/vps.sh` moves the untracked
+  parts (secrets and the paper run directory) and `docs/VPS_MIGRATION.md` is
+  the host-move runbook.
+- v8 is live on the VPS (oxmgr app 51): **108 closed, +0.6671 SOL, PF 4.68,
+  88 % wins** at 2026-12-08 11:03 UTC, zero crashes, and **+0.4919 SOL** if
+  exits are marked at the Jupiter quote instead of the feed. The distribution
+  is far better than the pre-registered expectation, so treat it as a
+  favourable window until the 300-trade checkpoint.
 - The Stage A lane command is preserved in the archive as `oxfile.stage_a.toml`
   and is not the tracked `oxfile.toml`. Do not `--resume` the old lane.
 - One Telegram `getUpdates` poller at a time; none is running while parked.
