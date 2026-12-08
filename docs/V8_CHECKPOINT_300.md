@@ -89,3 +89,20 @@ speed it up: the gate is the thing being measured.
 The 1,184-trade edge read is then roughly three more weeks, and the canary in
 `docs/V8_LIVE_CANARY_PREREGISTRATION.md` runs in parallel because execution
 quality is a separate question.
+
+## Daily line
+
+`src/v8_regime_monitor.py` prints the regime line above; `--notify` sends it to
+the existing Telegram chat and `--json` emits it for a script. It is read-only,
+so it is safe to run against the live lane at any time. Suggested cron on the
+host, just after the UTC day closes:
+
+```bash
+# crontab -e  (user crontab, no root)
+10 0 * * * cd $HOME/Programming/signals_trading && \
+  .venv/bin/python src/v8_regime_monitor.py --notify \
+  >> $HOME/.local/share/oxmgr/logs/regime.log 2>&1
+```
+
+A non-zero exit means a **HARD** tripwire fired (crash rate or PF), so cron will
+report it and the Telegram line turns red.

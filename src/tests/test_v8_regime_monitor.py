@@ -206,5 +206,69 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["run"], "stream_migrate_test")
 
 
+class TelegramTests(unittest.TestCase):
+    def test_credentials_parse_and_ignore_comments(self) -> None:
+        from v8_regime_monitor import telegram_credentials
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / ".env"
+            env.write_text(
+                "# bot\nTELEGRAM_BOT_TOKEN=\"123:abc\"\nTELEGRAM_CHAT_ID=42\n"
+            )
+            self.assertEqual(telegram_credentials(env), ("123:abc", "42"))
+
+    def test_credentials_missing_chat_returns_none(self) -> None:
+        from v8_regime_monitor import telegram_credentials
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / ".env"
+            env.write_text("TELEGRAM_BOT_TOKEN=123:abc\n")
+            self.assertIsNone(telegram_credentials(env))
+            self.assertIsNone(telegram_credentials(Path(tmp) / "absent.env"))
+
+    def test_format_is_short_and_icon_led(self) -> None:
+        from v8_regime_monitor import format_telegram
+
+        cases = {
+            "closed": 112, "open": 0, "pnl": 0.6912, "profit_factor": 4.81,
+            "win": 0.884, "median": 0.099, "break_even": 0.0282, "crash": 0.0,
+            "gate_reject": 0.704, "exit_gap": -0.015, "tripwires": [],
+        }
+        text = format_telegram(cases, Path("stream_migrate_v8_test"))
+        self.assertIn("🟢", text)
+        self.assertIn("closed 112", text)
+        self.assertIn("median +9.9%", text)
+        self.assertLess(len(text), 600)
+
+        cases["tripwires"] = [("HARD", "crash rate 3.0% > 2.5% at 300")]
+        self.assertIn("🔴", format_telegram(cases, Path("run")))
+        cases["tripwires"] = [("WATCH", "exit quote -6.0% vs the feed mark")]
+        self.assertIn("🟡", format_telegram(cases, Path("run")))
+
+    def test_send_failure_never_raises(self) -> None:
+        from unittest import mock
+
+        from v8_regime_monitor import send_telegram
+
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
+            self.assertFalse(send_telegram("t", "c", "text"))
+
+    def test_notify_without_credentials_still_reports(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = write_run(Path(tmp), [trade()])
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(
+                    ["--run-dir", str(run), "--notify",
+                     "--notify-env", str(Path(tmp) / "absent.env")]
+                )
+        self.assertEqual(code, 0)
+        self.assertIn("no credentials", err.getvalue())
+        self.assertIn("closed 1", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

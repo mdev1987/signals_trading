@@ -19,6 +19,9 @@ alert on it.
     python3 src/v8_regime_monitor.py \
         --run-dir output/paper/stream_migrate_v8_firstprint05_20261206
 
+    # also send the short line to Telegram (TELEGRAM_* are read from .env)
+    python3 src/v8_regime_monitor.py --notify
+
 Tripwires, all taken from ``docs/V8_FIRST_PRINT_PREREGISTRATION.md``:
 
 HARD  crash rate (30 s return <= -60 %) above 2.5 % at >= 300 closed trades
@@ -335,6 +338,73 @@ def render(cases: dict[str, Any], run_dir: Path) -> str:
     return "\n".join(lines)
 
 
+def telegram_credentials(env_path: Path) -> tuple[str, str] | None:
+    """Return ``(token, chat_id)`` from an ``.env`` file, or None.
+
+    The monitor never prints either value; a missing credential simply means
+    ``--notify`` is a no-op with a warning.
+    """
+    if not env_path.exists():
+        return None
+    values: dict[str, str] = {}
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip().strip('"').strip("'")
+    token = values.get("TELEGRAM_BOT_TOKEN")
+    chat = values.get("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        return None
+    return token, chat
+
+
+def format_telegram(cases: dict[str, Any], run_dir: Path) -> str:
+    def pct(value: float | None) -> str:
+        return "n/a" if value is None else f"{value * 100:+.1f}%"
+
+    def ratio(value: float | None) -> str:
+        return "inf" if value is None else f"{value:.2f}"
+
+    hard = [text for sev, text in cases["tripwires"] if sev == "HARD"]
+    watch = [text for sev, text in cases["tripwires"] if sev == "WATCH"]
+    icon = "🔴" if hard else ("🟡" if watch else "🟢")
+    win = "n/a" if cases["win"] is None else f"{cases['win'] * 100:.1f}%"
+    reject = (
+        "n/a"
+        if cases["gate_reject"] is None
+        else f"{cases['gate_reject'] * 100:.1f}%"
+    )
+    lines = [
+        f"📊 *v8 regime* · `{run_dir.name}`",
+        f"closed {cases['closed']} · open {cases['open']} · "
+        f"{cases['pnl']:+.4f} SOL · PF {ratio(cases['profit_factor'])} · {win}",
+        f"median {pct(cases['median'])} vs break-even {pct(cases['break_even'])} · "
+        f"crash {pct(cases['crash'])}",
+        f"gate rejects {reject} · exit quote {pct(cases['exit_gap'])}",
+        f"{icon} " + ("; ".join(hard + watch) if hard or watch else "no tripwire"),
+    ]
+    return "\n".join(lines)
+
+
+def send_telegram(token: str, chat_id: str, text: str, timeout: float = 15.0) -> bool:
+    """Best-effort send. Never raises: a Telegram outage must not fail a report."""
+    import urllib.parse
+    import urllib.request
+
+    payload = urllib.parse.urlencode(
+        {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}
+    ).encode()
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    try:
+        with urllib.request.urlopen(url, payload, timeout=timeout) as response:
+            return 200 <= response.status < 300
+    except Exception as exc:  # noqa: BLE001 - report path must not raise
+        print(f"telegram send failed: {type(exc).__name__}", file=sys.stderr)
+        return False
+
+
 def default_run_dir() -> Path | None:
     paper = REPO_ROOT / "output" / "paper"
     if not paper.is_dir():
@@ -359,6 +429,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--notional-sol", type=float, default=0.1, help="notional per trade"
     )
     parser.add_argument("--json", action="store_true", help="emit JSON")
+    parser.add_argument(
+        "--notify",
+        action="store_true",
+        help="also send the short line to Telegram (TELEGRAM_* from .env)",
+    )
+    parser.add_argument(
+        "--notify-env",
+        type=Path,
+        default=REPO_ROOT / ".env",
+        help="env file with TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID",
+    )
     return parser
 
 
@@ -374,6 +455,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({**cases, "run": run_dir.name}, indent=1, default=str))
     else:
         print(render(cases, run_dir))
+    if args.notify:
+        credentials = telegram_credentials(args.notify_env)
+        if credentials is None:
+            print(
+                f"--notify: no credentials in {args.notify_env}",
+                file=sys.stderr,
+            )
+        elif not send_telegram(*credentials, format_telegram(cases, run_dir)):
+            print("--notify: delivery failed (report still printed)", file=sys.stderr)
     return 1 if any(sev == "HARD" for sev, _ in cases["tripwires"]) else 0
 
 
