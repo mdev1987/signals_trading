@@ -723,3 +723,18 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   construction. Details and the checkpoint reading rules:
   [`V8_FIRST_PRINT_ADDENDUM.md`](V8_FIRST_PRINT_ADDENDUM.md). Nine trades say
   nothing about edge; the checkpoint is 300.
+* **2026-12-08 10:10 UTC — v8 snapshot at 108 closed, then the host dropped.**
+  **+0.6671 SOL, PF 4.68, win 88.0 %, median +10.0 %, p10 −2.7 %**, zero
+  crashes, 108/108 horizon exits, all `pump-amm`. Per day: 12-06 +0.183 (25),
+  12-07 +0.416 (67), 12-08 +0.069 (16). The exit quote is **−1.5 % median**
+  against the feed mark (−10.8 % at p10), so marking exits at the Jupiter quote
+  gives **+0.4919 SOL, PF 3.47, 86.1 % win, t = +4.98** — still strongly
+  positive, so the result is not a feed-mark artifact. The entry quote is not
+  usable as a mark (median −23.1 % vs the feed, a 17 ms post-open quote), so
+  the conservative read is feed entry / quote exit. Two caveats stand: the
+  distribution (88 % win, +10 % median) looks nothing like the pre-registered
+  expectation (35.8 % win, +1.9 % median), so this is a favourable window
+  until proven otherwise, and the checkpoint is still 300. Same-day control:
+  v6 on 12-06 was 63 trades, 57 % win, −0.28 SOL; v8 on 12-06 was 25 trades,
+  96 % win, +0.18 SOL. The host stopped answering ssh after this snapshot;
+  `trades.jsonl` and `quotes.jsonl` are preserved at `/mnt/HDD/copy_work/v8/`.
