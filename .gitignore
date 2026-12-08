@@ -36,3 +36,5 @@ replay
 # Generated audit artifacts (not source)
 pool_compatibility_candidates_*.csv
 *_fills*.csv
+# Deployment bundles (contain secrets, never commit)
+signals_trading_*.tar.zst

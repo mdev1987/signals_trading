@@ -1,0 +1,127 @@
+# Moving the lane to another VPS
+
+The deployed lane is the oxmgr app `stream-migrate`, defined in
+`oxfile.toml`. Nothing about it is tied to a particular host except three
+things: the project directory, the gitignored secrets, and the paper run
+directory that holds the sample.
+
+`deploy/vps.sh` handles all three.
+
+## What lives where
+
+| item | tracked in git | how it moves |
+|---|---|---|
+| code, docs, `oxfile.toml`, `uv.lock` | yes | `git` / `deploy/vps.sh push` |
+| `.env`, `config.ini`, `tg_session.session` | **no** (gitignored) | `deploy/vps.sh` secrets step (rsync over ssh) |
+| `output/paper/stream_migrate_*` (the sample) | **no** (gitignored) | `deploy/vps.sh --run NAME` |
+| `.venv` | **no** | rebuilt with `uv sync --frozen` |
+| `replay/`, `*.jsonl.zst` | **no** | never copied |
+
+Never commit `.env`, `config.ini` or `*.session`.
+
+## Routine sync (same host)
+
+```bash
+./deploy/vps.sh push  mdev@82.152.197.69          # code + secrets + newest stream_migrate run
+./deploy/vps.sh pull  mdev@82.152.197.69          # bring the sample back as a local backup
+./deploy/vps.sh pull  mdev@82.152.197.69 --no-secrets --no-run   # code only
+./deploy/vps.sh push  mdev@82.152.197.69 --dry-run               # show what would change
+```
+
+`push` copies only files that git tracks, so it cannot resurrect a deleted
+`.venv` or drag `replay/` across. `--delete` prunes files on the destination
+that no longer exist here; leave it off unless you mean it.
+
+`pull` is the backup path: it copies the tracked files back and the newest
+paper run directory into `output/paper/`.
+
+## Move to a new VPS
+
+### 1. Prerequisites on the new host
+
+Ubuntu/Debian with `python3`, `git`, `rsync` and ssh access for the same user.
+Then:
+
+```bash
+# uv (Python toolchain + venv)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# oxmgr (the process supervisor that owns the lane).
+# If the new host cannot fetch it, copy the binary from the current host:
+#   scp mdev@old-host:/usr/bin/oxmgr /tmp/oxmgr && sudo install -m755 /tmp/oxmgr /usr/bin/oxmgr
+```
+
+The app definition is the single file `oxfile.toml`; `oxmgr apply oxfile.toml`
+registers it. Logs go to `~/.local/share/oxmgr/logs/<app>.log`.
+
+### 2. One command
+
+```bash
+./deploy/vps.sh migrate mdev@NEW_HOST \
+    --remote-dir /home/mdev/Programming/signals_trading \
+    --run stream_migrate_v8_firstprint05_20261206
+```
+
+It pushes tracked files + secrets + that run directory, then on the new host
+runs `uv sync --frozen`, rewrites the absolute paths in `oxfile.toml` to
+`--remote-dir` (they are the only host-specific values in that file), and runs
+`oxmgr apply oxfile.toml`.
+
+### 3. Stop the old host first
+
+Two processes must never point at the same run directory, and two lanes trading
+the same signal would double the sample. Before the new host goes live:
+
+```bash
+ssh mdev@OLD_HOST 'cd /home/mdev/Programming/signals_trading && oxmgr stop stream-migrate'
+```
+
+`oxmgr stop` sends SIGTERM: the lane persists `state.json` and writes a final
+summary, and never force-closes an open position. Check `open 0` in the old
+summary before moving on; if a position is open, wait for its 30 s horizon.
+
+### 4. Verify
+
+```bash
+ssh mdev@NEW_HOST 'cd /home/mdev/Programming/signals_trading && oxmgr list | grep stream-migrate'
+```
+
+Then check, in order:
+
+1. `oxmgr list` shows `running`, restarts `0`.
+2. The log shows `connected to wss://stream.pumpapi.io/`.
+3. `output/paper/<run>/summary.json` `closed` matches the old host's count, so
+   the sample resumed instead of starting fresh.
+4. The startup Telegram message arrived (icon-led, with the v8 line
+   `first ≥0.5 SOL`).
+5. `summary.json` `config.min_first_print_sol == 0.5` and `mode == "paper"`.
+
+If `closed` is 0, the run directory did not arrive or `oxfile.toml` points at a
+different one — stop the app and fix the path before letting it run.
+
+### 5. Backups
+
+```bash
+./deploy/vps.sh pull mdev@HOST --no-secrets      # sample -> local output/paper/
+./deploy/vps.sh pack                             # tarball: tracked + secrets + newest run
+```
+
+`pack` writes `signals_trading_<UTC>.tar.zst` in the repo root. Unpack on a new
+host and run the bootstrap steps above; the tarball contains the secrets, so
+treat it as sensitive and delete it after use.
+
+## Notes
+
+- **Telegram** uses the bot token over HTTPS, so it works unchanged from any
+  host. `tg_session.session` (Telethon) belongs to the retired channel lane;
+  do not run two processes with the same session at once.
+- **The replay data** is not part of the deployment and is not copied. Re-fetch
+  it on the new host if you want to run studies there.
+- **Clock**: the lane timestamps with the host clock and the feed is
+  millisecond-sensitive. Enable NTP (`timedatectl set-ntp true`) on the new
+  host before starting.
+- **Disk**: the lane itself needs a few hundred MB; `output/` grows with the
+  sample (the v8 run is a few MB). Keep at least 2 GB free for logs and
+  restarts.
+- **Do not** copy `.venv` between hosts; `uv sync --frozen` reproduces it from
+  `uv.lock` and the Python version in `pyproject.toml`.
