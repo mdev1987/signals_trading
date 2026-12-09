@@ -98,6 +98,21 @@ Logs: `~/.local/share/oxmgr/logs/stream-migrate.log`.
 Run directory: `output/paper/stream_migrate_v8_firstprint05_20261206/`
 (`summary.json`, `trades.jsonl`, `quotes.jsonl`, `filters.jsonl`, `state.json`).
 
+The console is meant to be readable: a startup banner, a `candidate` line when
+a migration passes the liquidity/pool/WSOL gate, `skip` lines for the first-print
+gate and expired windows, one `entry`/`exit` line per trade with the running
+balance and PF, and a `status` block every 5 minutes (`--status-every-s 60` for
+one a minute, `0` to turn it off):
+
+```
+status    up 2d12h | feed ok (0.3s) | msgs 18402 | migrations 57 (last 4m)
+          entries 5 | open 1 | pending 0 | closed 4 | pnl +0.0312 SOL | win 75.0% | PF 3.10 | bal 10.0312
+          skips  first_print_too_small 22, liquidity_or_pool 41
+```
+
+Exit codes are unchanged: `--log-level DEBUG` adds the per-print detail if you
+need it.
+
 The run directory is the sample. It resumes from `state.json` and de-duplicates
 trades by `(mint, entry_ts)`; **never point two processes at one run
 directory**, and do not edit anything in it.

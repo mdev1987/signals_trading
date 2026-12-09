@@ -11,6 +11,7 @@ import asyncio
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -166,6 +167,29 @@ class EnvFileTests(unittest.TestCase):
         self.assertEqual(env["TEST_LANE_PLAIN"], "value")
         # Only a matching pair is syntax; a lone quote is part of the value.
         self.assertEqual(env["TEST_LANE_UNBALANCED"], '"abc')
+
+
+class ConsoleLogTests(unittest.TestCase):
+    def test_status_block_reports_feed_and_skips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            lane.messages_seen = 120
+            lane.migrations_seen = 7
+            lane._last_msg_mono = time.monotonic()
+            lane._last_migrate_mono = time.monotonic()
+            lane.skips["first_print_too_small"] = 2
+            with self.assertLogs("stream_migrate", level="INFO") as captured:
+                lane.log_status()
+        text = "\n".join(captured.output)
+        self.assertIn("status    up", text)
+        self.assertIn("migrations 7", text)
+        self.assertIn("skips  first_print_too_small 2", text)
+
+    def test_status_interval_defaults_to_five_minutes(self) -> None:
+        args = build_parser().parse_args([])
+        self.assertEqual(args.status_every_s, 300.0)
 
 
 class LaneTests(unittest.TestCase):

@@ -258,6 +258,9 @@ class LaneConfig:
     # larger than this.
     live_wallet_drift_sol: float = 0.05
     live_reconcile_interval_s: float = 300.0
+    # Console status block cadence in seconds (0 disables). It only prints;
+    # it never affects entries, exits or the sample.
+    status_every_s: float = 300.0
 
 
 @dataclass(slots=True)
@@ -712,6 +715,14 @@ class StreamMigrateLane:
         self._last_summary = 0.0
         self._last_live_balance_check = 0.0
         self._started_at = int(time.time() * 1000)
+        # Console observability counters. These are not persisted: they answer
+        # "is the feed alive and what is the gate doing right now".
+        self.messages_seen = 0
+        self.migrations_seen = 0
+        self.candidates_seen = 0
+        self._last_msg_mono = 0.0
+        self._last_migrate_mono = 0.0
+        self._last_status_mono = time.monotonic()
 
     # -- persistence ------------------------------------------------------
     @property
@@ -974,9 +985,10 @@ class StreamMigrateLane:
                 )
                 self._close(position, exit_px, deadline, "resume_expired")
         LOGGER.info(
-            "resumed %d open positions, %d closed trades",
+            "resumed   %d open positions, %d closed trades, balance %.4f SOL",
             len(self.positions),
             len(self.trades),
+            self.balance_sol(),
         )
 
     def persist_state(self) -> None:
@@ -1022,6 +1034,8 @@ class StreamMigrateLane:
             return
         if not isinstance(event, dict):
             return
+        self.messages_seen += 1
+        self._last_msg_mono = time.monotonic()
         action = event.get("action")
         if action == "migrate":
             self._on_migrate(event)
@@ -1033,6 +1047,8 @@ class StreamMigrateLane:
         trigger_ts = event.get("timestamp")
         if not mint or not isinstance(trigger_ts, int):
             return
+        self.migrations_seen += 1
+        self._last_migrate_mono = time.monotonic()
         liquidity = to_float(event.get("quoteInPool"))
         pool = str(event.get("pool") or "")
         quote_mint = event.get("quoteMint")
@@ -1085,6 +1101,14 @@ class StreamMigrateLane:
             quote_mint=str(quote_mint),
         )
         self.pending[mint] = pending
+        self.candidates_seen += 1
+        LOGGER.info(
+            "candidate %s  %s  liq=%.1f SOL  mcap=%s",
+            mint,
+            pool,
+            liquidity,
+            f"{mcap:.1f} SOL" if mcap is not None else "n/a",
+        )
 
     def _on_trade(self, event: dict[str, Any]) -> None:
         mint = event.get("mint")
@@ -1134,6 +1158,12 @@ class StreamMigrateLane:
                 # Abandon the mint rather than quote into the dump.
                 self.skips["first_print_too_small"] += 1
                 self.pending.pop(mint, None)
+                LOGGER.info(
+                    "skip      %s  first buy %.3f SOL < %.2f SOL gate",
+                    mint,
+                    notional,
+                    self.config.min_first_print_sol,
+                )
                 return
             pending.accepted_ts = ts
             pending.accepted_notional_sol = notional
@@ -2018,12 +2048,14 @@ class StreamMigrateLane:
         balance_after = self.balance_sol()
         self.persist_state()
         LOGGER.info(
-            "entry %s pool=%s liq=%.1f delay=%dms px=%.9g",
+            "entry     %s  %s  liq=%.1f  first=%.3f SOL  delay=%d ms  px=%.6g  bal=%.4f",
             position.mint,
             position.pool,
             position.liquidity_sol,
+            position.entry_notional_sol or 0.0,
             position.delay_ms,
             position.entry_px,
+            balance_after,
         )
         if self.quotes is not None:
             if entry_quote is None:
@@ -2046,6 +2078,7 @@ class StreamMigrateLane:
     def _expire(self, pending: PendingEntry) -> None:
         if self.pending.pop(pending.mint, None) is not None:
             self.skips["entry_window_expired"] += 1
+            LOGGER.info("skip      %s  entry window expired", pending.mint)
 
     def _close(
         self,
@@ -2084,12 +2117,22 @@ class StreamMigrateLane:
         self.prints.pop(position.mint, None)
         balance_after = self.balance_sol()
         self.persist_state()
+        stats = self.stats()
+        wins = round((stats["win_rate"] or 0.0) * stats["closed"])
+        pf = stats["profit_factor"]
         LOGGER.info(
-            "exit %s reason=%s ret=%.1f%% pnl=%.4f SOL",
+            "exit      %s  %s  ret=%+.1f%%  pnl=%+.4f SOL  bal=%.4f  |  "
+            "%d closed  %dW/%dL  %+.4f SOL  PF %s",
             position.mint,
             reason,
             ret * 100.0,
             pnl,
+            balance_after,
+            stats["closed"],
+            wins,
+            stats["closed"] - wins,
+            stats["pnl_sol"],
+            f"{pf:.2f}" if pf is not None else "inf",
         )
         if self.quotes is not None:
             self._schedule_quote(self._quote_exit(position, trade))
@@ -2361,6 +2404,7 @@ class StreamMigrateLane:
             return
         if await self.notifier.start():
             self._notifier_ready = True
+            LOGGER.info("Telegram reporter started")
             await self.notifier.send_markdown(self._startup_message())
         else:
             LOGGER.warning("Telegram reporter failed to start")
@@ -2562,6 +2606,110 @@ class StreamMigrateLane:
             "started_at": self._started_at,
         }
 
+    # -- console observability --------------------------------------------
+    @staticmethod
+    def _fmt_duration(seconds: float) -> str:
+        total = int(max(0.0, seconds))
+        if total >= 86_400:
+            return f"{total // 86_400}d{(total % 86_400) // 3_600}h"
+        if total >= 3_600:
+            return f"{total // 3_600}h{(total % 3_600) // 60:02d}m"
+        if total >= 60:
+            return f"{total // 60}m{total % 60:02d}s"
+        return f"{total}s"
+
+    def log_banner(self) -> None:
+        """One readable block so the console shows what this process is."""
+        c = self.config
+        pools = ",".join(sorted(c.allowed_pools)) or "any"
+        if c.entry_quote_required:
+            quote_state = "required"
+        elif c.quote_checks:
+            quote_state = "on"
+        else:
+            quote_state = "off"
+        LOGGER.info("stream-migrate | %s mode", c.mode)
+        LOGGER.info("  run       %s", c.run_dir)
+        LOGGER.info(
+            "  size      %.3f SOL/trade | fee %.2f%%/side | max_open %d | start %.2f SOL",
+            c.notional_sol,
+            c.fee * 100.0,
+            c.max_open,
+            c.starting_sol,
+        )
+        LOGGER.info(
+            "  entry     %s | liq >= %.1f SOL | first buy >= %.2f SOL | deadline %d ms",
+            pools,
+            c.min_liquidity_sol,
+            c.min_first_print_sol,
+            c.entry_deadline_ms,
+        )
+        LOGGER.info(
+            "  exit      mark at %.0f s | stale print > %.0f s = -100%%",
+            c.horizon_ms / 1000.0,
+            c.freshness_ms / 1000.0,
+        )
+        LOGGER.info(
+            "  guards    quote %s | impact <= %s | gap <= %s | slippage %d..%d bps",
+            quote_state,
+            f"{c.max_entry_price_impact_pct:.0f}%"
+            if c.max_entry_price_impact_pct
+            else "off",
+            f"{c.max_entry_price_gap:.2f}%"
+            if c.max_entry_price_gap
+            else "off",
+            c.quote_slippage_bps,
+            c.quote_max_slippage_bps,
+        )
+        LOGGER.info("  telegram  %s", "on" if self._notifier_ready else "off")
+
+    def log_status(self) -> None:
+        """One status block: uptime, feed liveness, gate and sample totals."""
+        stats = self.stats()
+        mono = time.monotonic()
+        if self._last_msg_mono:
+            age = mono - self._last_msg_mono
+            feed = (
+                f"ok ({age:.1f}s)"
+                if age <= 60.0
+                else f"silent ({self._fmt_duration(age)})"
+            )
+        else:
+            feed = "waiting"
+        last_mig = (
+            self._fmt_duration(mono - self._last_migrate_mono)
+            if self._last_migrate_mono
+            else "none"
+        )
+        win = stats["win_rate"]
+        pf = stats["profit_factor"]
+        LOGGER.info(
+            "status    up %s | feed %s | msgs %d | migrations %d (last %s)",
+            self._fmt_duration(mono - self._started_mono),
+            feed,
+            self.messages_seen,
+            self.migrations_seen,
+            last_mig,
+        )
+        LOGGER.info(
+            "          entries %d | open %d | pending %d | closed %d | "
+            "pnl %+.4f SOL | win %s | PF %s | bal %.4f",
+            stats["closed"] + stats["open"],
+            stats["open"],
+            stats["pending"],
+            stats["closed"],
+            stats["pnl_sol"],
+            f"{win * 100.0:.1f}%" if win is not None else "n/a",
+            f"{pf:.2f}" if pf is not None else "inf",
+            self.balance_sol(),
+        )
+        skips = ", ".join(
+            f"{name} {count}"
+            for name, count in sorted(self.skips.items())
+            if count
+        )
+        LOGGER.info("          skips  %s", skips or "none")
+
     def write_summary(self, *, force: bool = False) -> None:
         now = time.monotonic()
         if not force and now - self._last_summary < 15.0:
@@ -2614,6 +2762,13 @@ class StreamMigrateLane:
             now = int(time.time() * 1000)
             self.expire_pending(now)
             self.close_due(now)
+            mono = time.monotonic()
+            if (
+                self.config.status_every_s > 0
+                and mono - self._last_status_mono >= self.config.status_every_s
+            ):
+                self._last_status_mono = mono
+                self.log_status()
             if (
                 self.config.mode == "live"
                 and now - self._last_live_balance_check >= 30_000
@@ -2659,6 +2814,7 @@ class StreamMigrateLane:
                     self._schedule_live_close(position)
         self.persist_state()
         await self.start_notifier()
+        self.log_banner()
         self._tick_task = asyncio.create_task(self.tick_loop())
         started = time.monotonic()
         backoff = 1.0
@@ -2676,7 +2832,10 @@ class StreamMigrateLane:
                         ping_timeout=20,
                         max_size=2**24,
                     ) as websocket:
-                        LOGGER.info("connected to %s", self.config.url)
+                        LOGGER.info(
+                            "connected to %s | listening for migrations",
+                            self.config.url,
+                        )
                         backoff = 1.0
                         async for raw in websocket:
                             self.handle_raw(raw)
@@ -2692,7 +2851,11 @@ class StreamMigrateLane:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # network/protocol errors are expected
-                    LOGGER.warning("stream error: %s", exc)
+                    LOGGER.warning(
+                        "feed disconnected (%s); reconnecting in %.0f s",
+                        exc,
+                        backoff,
+                    )
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, 30.0)
         finally:
@@ -2729,7 +2892,14 @@ class StreamMigrateLane:
         if self.live is not None:
             await self.live.close()
         self.release_instance_lock()
-        LOGGER.info("stopped: %s", _dumps(self.stats()))
+        stats = self.stats()
+        LOGGER.info(
+            "stopped   up %s | closed %d | pnl %+.4f SOL | balance %.4f SOL",
+            self._fmt_duration(time.monotonic() - self._started_mono),
+            stats["closed"],
+            stats["pnl_sol"],
+            self.balance_sol(),
+        )
         await self.stop_notifier(self._stop_reason)
 
 
@@ -2933,6 +3103,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Telegram notifications on start/pause/open/close/stop",
     )
+    parser.add_argument(
+        "--status-every-s",
+        type=float,
+        default=300.0,
+        help="print a console status block every N seconds (0 disables)",
+    )
     parser.add_argument("--log-level", default="INFO")
     return parser
 
@@ -2953,6 +3129,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--starting-sol must be positive")
     if args.notional_sol <= 0:
         raise SystemExit("--notional-sol must be positive")
+    if args.status_every_s < 0:
+        raise SystemExit("--status-every-s must be >= 0")
     if args.mode == "live":
         if args.notional_sol > args.live_max_notional_sol:
             raise SystemExit(
@@ -3009,6 +3187,7 @@ def main(argv: list[str] | None = None) -> int:
         record_filters=args.record_filters,
         record_min_liquidity_sol=args.record_min_liquidity_sol,
         cabalspy_sample=args.cabalspy_sample,
+        status_every_s=args.status_every_s,
         filter_concurrency=args.filter_concurrency,
         filter_timeout_s=args.filter_timeout_s,
         quote_checks=args.quote_checks,
