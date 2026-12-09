@@ -31,6 +31,14 @@ cp .env.example .env             # add JUPITER_API_KEY (paper only needs this)
 .venv/bin/python -m pytest src/tests -q
 ```
 
+No `uv`? The locked dependencies are exported to `deploy/requirements.txt`
+(Python >= 3.14, same as `pyproject.toml`):
+
+```bash
+python3.14 -m venv .venv
+.venv/bin/pip install -r deploy/requirements.txt
+```
+
 Paper lane, one process per run directory:
 
 ```bash

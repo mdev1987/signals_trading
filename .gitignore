@@ -45,3 +45,7 @@ tg_session.session.remote
 
 # Playwright/agent browser state
 .playwright-mcp/
+
+# Plain-python run (no oxmgr)
+logs/
+*.pid

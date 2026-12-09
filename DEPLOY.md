@@ -61,6 +61,31 @@ oxmgr start stream-migrate        # or: oxmgr apply oxfile.toml
 kill -USR1 <pid>                  # pause/resume new entries, keep exits
 ```
 
+Without oxmgr, run the same command under `nohup`/`setsid` and supervise it
+with systemd if you want restart-on-crash:
+
+```bash
+cd /home/mdev/Programming/signals_trading
+mkdir -p logs
+PYTHONPATH=src setsid .venv/bin/python src/stream_migrate_lane.py \
+    --run-dir output/paper/stream_migrate_v8_firstprint05_20261206 \
+    --min-liquidity-sol 30 --allowed-pools pump-amm \
+    --horizon-s 30 --freshness-ms 60000 \
+    --entry-window-ms 5000 --entry-deadline-ms 150 \
+    --min-notional-sol 0.01 --min-first-print-sol 0.5 \
+    --notional-sol 0.1 --fee 0.0125 --max-open 10 \
+    --cabalspy-sample 0 --record-min-liquidity-sol 0 \
+    --quote-checks --entry-quote-required \
+    --quote-slippage-bps 50 --quote-max-slippage-bps 1000 \
+    --max-entry-price-impact-pct 25 --max-entry-price-gap 3 \
+    --notify >> logs/stream-migrate.log 2>&1 &
+```
+
+The lane reads `.env` from the current directory (override with
+`--env-file`), and `PYTHONPATH=src` is what makes the `paper_bot` imports
+resolve. Stop it with `kill -TERM <pid>` (same graceful path as
+`oxmgr stop`).
+
 Logs: `~/.local/share/oxmgr/logs/stream-migrate.log`.
 Run directory: `output/paper/stream_migrate_v8_firstprint05_20261206/`
 (`summary.json`, `trades.jsonl`, `quotes.jsonl`, `filters.jsonl`, `state.json`).
