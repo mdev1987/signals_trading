@@ -757,3 +757,11 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   break-even, gate rejection share, crash rate, exit-quote gap) and fires the
   pre-registered falsification tripwires; it is read-only and safe against a
   live lane. It is not wired into the lane, so the running sample is untouched.
+* **2026-12-09 02:36 UTC — 153 closed, +1.1530 SOL, PF 5.09.** The lane is
+  still paper and still on the same run directory and app; 0 crashes, 0 open.
+  Win rate 88.2 %, median +10.1 %, t = +7.21, gate rejects 70.4 % of
+  candidates, break-even 2.82 % at 0.1 SOL. Hits keep arriving at ~2.2/hour,
+  so the 300-trade checkpoint is still ~2 days out. The sample now has
+  **153 trades, not the 108/117 in the earlier notes**; do not pool those
+  snapshots with it — they are strict prefixes of the same run.
+  `deploy/vps.sh pull --no-secrets --no-code` refreshes the local backup.

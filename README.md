@@ -18,7 +18,7 @@ the deployment.
 | | |
 |---|---|
 | lane | v8, paper, oxmgr app `stream-migrate` |
-| sample | 117 closed / 300 checkpoint, +0.72 SOL, PF 4.17, 0 crashes |
+| sample | 153 closed / 300 checkpoint, +1.15 SOL, PF 5.09, 0 crashes (2026-12-09) |
 | live trading | **off** — no key on the host, `LIVE_TRADING_ENABLED=0` |
 | next decision | 300 closed (~Dec 11–13), [`docs/V8_CHECKPOINT_300.md`](docs/V8_CHECKPOINT_300.md) |
 | live test | pre-registered, not started, [`docs/V8_LIVE_CANARY_PREREGISTRATION.md`](docs/V8_LIVE_CANARY_PREREGISTRATION.md) |

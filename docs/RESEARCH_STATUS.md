@@ -1,6 +1,14 @@
 # Research status — 2026-12-06
 
-Status: **v4 and v5 passed their pre-registered paper checkpoints and are
+**Current (2026-12-09):** the deployed lane is **v8** (`stream-migrate`, oxmgr
+app 51) and it is paper-only. It has **153 closed, +1.1530 SOL, PF 5.09,
+88.2 % win, median +10.1 %, zero crashes**. The frozen contract is
+[`V8_FIRST_PRINT_PREREGISTRATION.md`](V8_FIRST_PRINT_PREREGISTRATION.md), the
+300-trade decision is [`V8_CHECKPOINT_300.md`](V8_CHECKPOINT_300.md), and
+running/deploying it is in the root [`README.md`](../README.md). The narrative
+below is the research trail from 2026-12-06 and is kept as evidence.
+
+Historical status (2026-12-06): **v4 and v5 passed their pre-registered paper checkpoints and are
 frozen. v5 (`pump-amm` only) closed 300 trades at +0.8077 SOL, PF 1.373,
 `tail40` 4.0 %, zero forced closes. A v6 variant that only cuts the entry
 window to 150 ms is pre-registered and now running; no strategy is authorised
@@ -222,12 +230,10 @@ another exit tweak — is the same market segment and inherits the same cliff.
   and Telethon sessions are not tracked. `deploy/vps.sh` moves the untracked
   parts (secrets and the paper run directory) and `docs/VPS_MIGRATION.md` is
   the host-move runbook.
-- v8 is live on the VPS (oxmgr app 51): **112 closed, +0.6912 SOL** at
-  2026-12-08 11:03 UTC (108 closed / +0.6671 SOL in the last full report),
-  zero crashes, and **+0.4919 SOL** if exits are marked at the Jupiter quote
-  instead of the feed. The distribution is far better than the pre-registered
-  expectation, so treat it as a favourable window until the 300-trade
-  checkpoint (`docs/V8_CHECKPOINT_300.md`) says otherwise.
+- v8 is live on the VPS (oxmgr app 51): **153 closed, +1.1530 SOL, PF 5.09**
+  at 2026-12-09 02:36 UTC, zero crashes. The distribution is far better than
+  the pre-registered expectation, so treat it as a favourable window until the
+  300-trade checkpoint (`docs/V8_CHECKPOINT_300.md`) says otherwise.
 - The live question is separate and has never been measured:
   `docs/V8_LIVE_CANARY_PREREGISTRATION.md` fixes a 30-trade canary at 0.1 SOL,
   `max_open 1`, 0.15 SOL daily cap, in its own app and run directory. Nothing
