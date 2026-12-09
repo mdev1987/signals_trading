@@ -2744,7 +2744,16 @@ def load_env(path: Path) -> dict[str, str]:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
-            env[key.strip()] = value.strip()
+            key = key.strip()
+            if key.startswith("export "):
+                key = key[len("export ") :].strip()
+            value = value.strip()
+            # dotenv-style quoted values: the quotes are syntax, not data.
+            # Left in, a quoted bot token is sent with the quotes and Telegram
+            # answers "The token `\"...\"` was rejected by the server."
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                value = value[1:-1]
+            env[key] = value
     env.update(os.environ)
     return env
 

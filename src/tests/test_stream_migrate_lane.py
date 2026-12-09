@@ -29,6 +29,7 @@ from stream_migrate_lane import (  # noqa: E402
     format_close_message,
     format_open_message,
     is_liquidity_candidate,
+    load_env,
     main,
     parse_allowed_pools,
     pick_exit_price,
@@ -146,6 +147,25 @@ class PrimitiveTests(unittest.TestCase):
         self.assertIsNone(
             pick_exit_price(prints, 10_000, freshness_ms=4_000)
         )
+
+
+class EnvFileTests(unittest.TestCase):
+    def test_quotes_and_export_are_syntax_not_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text(
+                'TEST_LANE_TOKEN="123:abc"\n'
+                "export TEST_LANE_CHAT='42'\n"
+                "TEST_LANE_PLAIN=value\n"
+                'TEST_LANE_UNBALANCED="abc\n',
+                encoding="utf-8",
+            )
+            env = load_env(path)
+        self.assertEqual(env["TEST_LANE_TOKEN"], "123:abc")
+        self.assertEqual(env["TEST_LANE_CHAT"], "42")
+        self.assertEqual(env["TEST_LANE_PLAIN"], "value")
+        # Only a matching pair is syntax; a lone quote is part of the value.
+        self.assertEqual(env["TEST_LANE_UNBALANCED"], '"abc')
 
 
 class LaneTests(unittest.TestCase):
