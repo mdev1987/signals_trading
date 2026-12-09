@@ -44,6 +44,9 @@ Paper lane, one process per run directory:
     --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --notify
 ```
 
+Keep the same `--run-dir` across restarts (that is what resumes the sample and
+de-duplicates trades); a new name starts a new sample.
+
 Daily read, from a run directory (read-only, safe while the lane runs):
 
 ```bash
