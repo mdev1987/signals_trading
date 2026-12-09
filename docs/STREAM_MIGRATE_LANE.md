@@ -782,3 +782,19 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   and entries are blocked. (6) `--preset canary-v8` and
   `deploy/canary_v8.sh` pin the preregistered canary limits. The v8 paper
   sample is unchanged and remains unpooled.
+* **2026-12-09 — second audit pass, strategy still unchanged.** A review of
+  `940ca7d` found five gaps in the fixes above; all are closed in code only.
+  (1) The fingerprint now includes `url`, `quote_slippage_bps`,
+  `quote_max_slippage_bps` and `quote_timeout_s`, and live runs additionally
+  pin the execution envelope (notional, reserve, daily loss, slippage, priority
+  fee, Jito tip, close retry/stop, drift, reconcile interval). (2) A missing or
+  unreadable `state.json` is now refused whenever the directory already holds
+  trades, live intents or filter rows; a pre-fingerprint state needs
+  `--allow-legacy-state` after review. (3) `write_summary` persists `state.json`
+  on every tick, so the gate counters survive a flat restart, and they are also
+  recovered from `summary.json` and `quotes.jsonl`. (4) Recovered fills strip
+  the cluster fee, the configured Jito tip and token-account rent before
+  booking trade value, and `_attach_fee` books fee + tip once. (5) The canary
+  preset pins the safety envelope and refuses to start without an explicit
+  priority fee and tip; the launcher no longer forwards arbitrary flags.
+  Live trading remains disabled.

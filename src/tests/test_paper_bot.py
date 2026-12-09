@@ -32,6 +32,7 @@ from paper_bot.engine import (  # noqa: E402
 )
 from paper_bot.wallet import PaperWallet, WalletConfig  # noqa: E402
 from paper_bot.execution import (  # noqa: E402
+    ATA_RENT_SOL,
     WSOL_MINT,
     LiveExecutionConfig,
     LiveExecutionError,
@@ -3032,6 +3033,91 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(float(deltas["sol_delta"]), -0.101)
         self.assertEqual(int(deltas["token_delta"]), 1_000_000)
         self.assertAlmostEqual(float(deltas["fee_sol"]), 0.000005)
+
+    async def test_transaction_deltas_reports_a_created_token_account(self) -> None:
+        from solders.keypair import Keypair
+
+        pubkey = str(Keypair.from_base58_string(TEST_PRIVATE_KEY).pubkey())
+        result = {
+            "transaction": {"message": {"accountKeys": [{"pubkey": pubkey}]}},
+            "meta": {
+                "err": None,
+                "fee": 5_000,
+                "preBalances": [1_000_000_000],
+                "postBalances": [977_855_720],
+                "preTokenBalances": [],
+                "postTokenBalances": [
+                    {
+                        "mint": "MINT",
+                        "owner": pubkey,
+                        "accountIndex": 2,
+                        "uiTokenAmount": {"amount": "1000000"},
+                    }
+                ],
+            },
+        }
+        client = _FakeHttpClient(
+            [_FakeResponse(200, {"jsonrpc": "2.0", "id": 1, "result": result})]
+        )
+        executor = self.executor(
+            client, rpc_url="https://rpc.invalid", jito_tip_lamports=100_000
+        )
+        deltas = await executor.transaction_deltas("sig", "MINT")
+        assert deltas is not None
+        # SOL went out for the swap, the fee, the tip and ATA rent.
+        self.assertAlmostEqual(float(deltas["sol_delta"]), -0.02214428)
+        self.assertAlmostEqual(float(deltas["rent_sol"]), ATA_RENT_SOL)
+        self.assertAlmostEqual(float(deltas["tip_sol"]), 0.0001)
+        self.assertAlmostEqual(float(deltas["fee_sol"]), 0.000005)
+        # The swap itself is 0.02 SOL once every other movement is removed.
+        self.assertAlmostEqual(
+            -float(deltas["sol_delta"])
+            - float(deltas["fee_sol"])
+            - float(deltas["tip_sol"])
+            - float(deltas["rent_sol"]),
+            0.02,
+        )
+
+    async def test_transaction_deltas_reports_a_closed_token_account(self) -> None:
+        from solders.keypair import Keypair
+
+        pubkey = str(Keypair.from_base58_string(TEST_PRIVATE_KEY).pubkey())
+        result = {
+            "transaction": {"message": {"accountKeys": [{"pubkey": pubkey}]}},
+            "meta": {
+                "err": None,
+                "fee": 5_000,
+                "preBalances": [1_000_000_000],
+                "postBalances": [1_031_934_275],
+                "preTokenBalances": [
+                    {
+                        "mint": "MINT",
+                        "owner": pubkey,
+                        "accountIndex": 2,
+                        "uiTokenAmount": {"amount": "1000000"},
+                    }
+                ],
+                "postTokenBalances": [],
+            },
+        }
+        client = _FakeHttpClient(
+            [_FakeResponse(200, {"jsonrpc": "2.0", "id": 1, "result": result})]
+        )
+        executor = self.executor(
+            client, rpc_url="https://rpc.invalid", jito_tip_lamports=100_000
+        )
+        deltas = await executor.transaction_deltas("sig", "MINT")
+        assert deltas is not None
+        # Proceeds plus the rent refund, minus the fee and tip.
+        self.assertAlmostEqual(float(deltas["sol_delta"]), 0.031934275)
+        self.assertAlmostEqual(float(deltas["rent_sol"]), -ATA_RENT_SOL)
+        self.assertAlmostEqual(
+            float(deltas["sol_delta"])
+            + float(deltas["fee_sol"])
+            + float(deltas["tip_sol"])
+            + float(deltas["rent_sol"]),
+            0.03,
+        )
 
     async def test_transaction_deltas_is_unresolved_without_movement(self) -> None:
         from solders.keypair import Keypair

@@ -77,6 +77,7 @@ cd /home/mdev/Programming/signals_trading
 mkdir -p logs
 PYTHONPATH=src setsid .venv/bin/python src/stream_migrate_lane.py \
     --run-dir output/paper/stream_migrate_v8_firstprint05_20261206 \
+    --allow-legacy-state \
     --min-liquidity-sol 30 --allowed-pools pump-amm \
     --horizon-s 30 --freshness-ms 60000 \
     --entry-window-ms 5000 --entry-deadline-ms 150 \

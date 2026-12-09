@@ -37,9 +37,19 @@ fi
 
 export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 
+# The canonical v8 sample predates the strategy fingerprint. Resuming it is a
+# reviewed migration, so this wrapper opts in explicitly instead of making the
+# operator remember the flag. New run directories never need it.
+LEGACY_FLAG=()
+if [[ -f "$RUN_DIR/state.json" ]] && ! grep -q '"strategy"' "$RUN_DIR/state.json"; then
+  echo "run_lane: resuming a pre-fingerprint state with --allow-legacy-state" >&2
+  LEGACY_FLAG=(--allow-legacy-state)
+fi
+
 exec "$PY" "$ROOT/src/stream_migrate_lane.py" \
   --run-dir "$RUN_DIR" \
   --env-file "$ROOT/.env" \
+  ${LEGACY_FLAG[@]+"${LEGACY_FLAG[@]}"} \
   --mode paper \
   --min-liquidity-sol 30 --allowed-pools pump-amm \
   --horizon-s 30 --freshness-ms 60000 \

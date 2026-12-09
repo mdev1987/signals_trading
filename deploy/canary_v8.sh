@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # Start the frozen v8 live canary. This is NOT a paper launch.
 #
-#   RUN_DIR=/path/to/new/canary ENV_FILE=/path/to/.env bash deploy/canary_v8.sh
+#   RUN_DIR=/srv/canary/v8 \
+#   PRIORITY_FEE_LAMPORTS=<decided value> \
+#   JITO_TIP_LAMPORTS=<decided value, 0 for no tip> \
+#   ENV_FILE=/srv/canary/.env \
+#   bash deploy/canary_v8.sh
 #
-# Every strategy and live limit comes from --preset canary-v8 in
+# Every strategy and safety limit comes from --preset canary-v8 in
 # src/stream_migrate_lane.py, which is pinned to
 # docs/V8_LIVE_CANARY_PREREGISTRATION.md by tests. The operator supplies only
-# the run directory. The preset still requires --execute and
+# the run directory and the fee policy. The preset still requires --execute and
 # LIVE_TRADING_ENABLED=1 in the env file, so this script cannot arm itself.
+#
+# There is deliberately no "$@" forwarding: an extra flag must not be able to
+# weaken the reconciliation, shutdown or size envelope.
 
 set -euo pipefail
 
@@ -26,6 +33,16 @@ case "$RUN_DIR" in
     ;;
 esac
 
+if [[ -z "${PRIORITY_FEE_LAMPORTS:-}" ]]; then
+  echo "canary_v8: set PRIORITY_FEE_LAMPORTS explicitly; no default is assumed" >&2
+  exit 2
+fi
+
+if [[ -z "${JITO_TIP_LAMPORTS:-}" ]]; then
+  echo "canary_v8: set JITO_TIP_LAMPORTS explicitly (use 0 for no tip)" >&2
+  exit 2
+fi
+
 if [[ -n "${PYTHON:-}" ]]; then
   PY="$PYTHON"
 elif [[ -x "$ROOT/.venv/bin/python" ]]; then
@@ -42,6 +59,7 @@ exec "$PY" "$ROOT/src/stream_migrate_lane.py" \
   --run-dir "$RUN_DIR" \
   --env-file "${ENV_FILE:-$ROOT/.env}" \
   --preset canary-v8 \
+  --live-priority-fee-lamports "$PRIORITY_FEE_LAMPORTS" \
+  --live-jito-tip-lamports "$JITO_TIP_LAMPORTS" \
   --execute \
-  --notify \
-  "$@"
+  --notify

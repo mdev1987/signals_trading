@@ -240,6 +240,9 @@ class LaneConfig:
     # requires ``--execute`` and ``LIVE_TRADING_ENABLED=1`` in ``main``.
     mode: str = "paper"
     execute: bool = False
+    # Resume a pre-fingerprint state file only after auditing its stored
+    # config. Without this flag, legacy state with history is refused.
+    allow_legacy_state: bool = False
     live_max_notional_sol: float = 0.02
     live_min_sol_reserve: float = 0.05
     live_max_daily_loss_sol: float = 0.05
@@ -266,11 +269,14 @@ class LaneConfig:
 # Strategy-affecting settings. A change to any of these changes what the sample
 # measures, so a resumed run must refuse it rather than append trades produced
 # by a different contract to the same directory. Operational knobs (Telegram,
-# console cadence, filter sampling) are deliberately absent.
+# console cadence, filter sampling) are deliberately absent. ``tick_ms`` is
+# present because it sets how late a due exit can be observed and measured.
 STRATEGY_KEYS: tuple[str, ...] = (
+    "url",
     "min_liquidity_sol",
     "allowed_pools",
     "horizon_ms",
+    "tick_ms",
     "freshness_ms",
     "entry_window_ms",
     "entry_deadline_ms",
@@ -281,8 +287,29 @@ STRATEGY_KEYS: tuple[str, ...] = (
     "max_open",
     "quote_checks",
     "entry_quote_required",
+    "quote_slippage_bps",
+    "quote_max_slippage_bps",
+    "quote_timeout_s",
     "max_entry_price_impact_pct",
     "max_entry_price_gap",
+)
+
+# Execution settings that only exist in live mode. They are part of the live
+# fingerprint so a resumed canary cannot silently change its fee, tip or
+# safety envelope. Paper runs do not record or compare them.
+LIVE_STRATEGY_KEYS: tuple[str, ...] = (
+    "live_max_notional_sol",
+    "live_min_sol_reserve",
+    "live_max_daily_loss_sol",
+    "live_slippage_bps",
+    "live_max_slippage_bps",
+    "live_priority_fee_lamports",
+    "live_jito_tip_lamports",
+    "live_close_retry_s",
+    "live_close_on_stop",
+    "live_stop_close_s",
+    "live_wallet_drift_sol",
+    "live_reconcile_interval_s",
 )
 
 
@@ -290,6 +317,10 @@ STRATEGY_KEYS: tuple[str, ...] = (
 # docs/V8_LIVE_CANARY_PREREGISTRATION.md. ``--preset canary-v8`` applies these,
 # and ``test_canary_preset_matches_preregistration`` pins them, so the operator
 # cannot drift the canary onto the CLI defaults by forgetting a flag.
+#
+# The priority fee and Jito tip are deliberately absent: the preregistration
+# requires the fee to be chosen explicitly, and this code must not invent one.
+# ``apply_preset`` refuses the preset until both are supplied on the CLI.
 CANARY_V8: dict[str, Any] = {
     "mode": "live",
     "min_liquidity_sol": 30.0,
@@ -312,6 +343,13 @@ CANARY_V8: dict[str, Any] = {
     "live_max_daily_loss_sol": 0.15,
     "live_slippage_bps": 50,
     "live_max_slippage_bps": 100,
+    # Safety envelope. Pinned here so a forwarded CLI flag or a changed
+    # default cannot weaken the canary's reconciliation or shutdown contract.
+    "live_close_retry_s": 5.0,
+    "live_close_on_stop": True,
+    "live_stop_close_s": 30.0,
+    "live_wallet_drift_sol": 0.05,
+    "live_reconcile_interval_s": 300.0,
 }
 
 
@@ -975,40 +1013,51 @@ class StreamMigrateLane:
             )
 
     def strategy_config(self) -> dict[str, Any]:
-        """The subset of settings that defines the experiment."""
-        return {
-            "min_liquidity_sol": self.config.min_liquidity_sol,
-            "allowed_pools": sorted(self.config.allowed_pools),
-            "horizon_ms": self.config.horizon_ms,
-            "freshness_ms": self.config.freshness_ms,
-            "entry_window_ms": self.config.entry_window_ms,
-            "entry_deadline_ms": self.config.entry_deadline_ms,
-            "min_notional_sol": self.config.min_notional_sol,
-            "min_first_print_sol": self.config.min_first_print_sol,
-            "notional_sol": self.config.notional_sol,
-            "fee": self.config.fee,
-            "max_open": self.config.max_open,
-            "quote_checks": self.config.quote_checks,
-            "entry_quote_required": self.config.entry_quote_required,
-            "max_entry_price_impact_pct": self.config.max_entry_price_impact_pct,
-            "max_entry_price_gap": self.config.max_entry_price_gap,
-        }
+        """The subset of settings that defines the experiment.
+
+        Built from :data:`STRATEGY_KEYS` (plus :data:`LIVE_STRATEGY_KEYS` in
+        live mode) so the list of frozen fields and the payload cannot drift
+        apart. ``allowed_pools`` is normalised because a frozenset is not
+        JSON-serialisable.
+        """
+        keys = STRATEGY_KEYS
+        if self.config.mode == "live":
+            keys += LIVE_STRATEGY_KEYS
+        config: dict[str, Any] = {}
+        for key in keys:
+            value = getattr(self.config, key)
+            if key == "allowed_pools":
+                value = sorted(value)
+            config[key] = value
+        return config
 
     def _check_strategy(self, payload: dict[str, Any]) -> None:
         """Refuse to resume a sample produced by a different strategy.
 
         ``state.json`` records the strategy used for the trades already in the
         directory. Without this check, restarting with a different threshold,
-        horizon, fee or pool set silently mixes two experiments. Keys missing
-        from an older state file are not compared; the sample predates the
-        fingerprint, so only the fields it did record can be verified.
+        horizon, fee, pool set or quote configuration silently mixes two
+        experiments. A pre-fingerprint file is refused when the run has
+        history; it may only be resumed with ``--allow-legacy-state`` after the
+        stored config has been audited.
         """
-        stored = payload.get("strategy") or payload.get("config") or {}
+        stored_payload = payload.get("strategy")
+        legacy = not isinstance(stored_payload, dict) or not stored_payload
+        stored = stored_payload if isinstance(stored_payload, dict) else {}
+        if legacy:
+            stored = payload.get("config") or {}
+            has_history = bool(self.trades) or bool(payload.get("positions"))
+            if has_history and not self.config.allow_legacy_state:
+                raise SystemExit(
+                    "state.json has no strategy fingerprint but the run has "
+                    "history; audit the stored config and resume with "
+                    "--allow-legacy-state, or start a new --run-dir"
+                )
         current = self.strategy_config()
         differences = [
             f"{key}: stored {stored[key]!r} != started {current[key]!r}"
-            for key in STRATEGY_KEYS
-            if key in stored and stored[key] != current[key]
+            for key, value in current.items()
+            if key in stored and stored[key] != value
         ]
         if differences:
             raise SystemExit(
@@ -1016,12 +1065,95 @@ class StreamMigrateLane:
                 "--run-dir for a changed experiment:\n  "
                 + "\n  ".join(differences)
             )
-        missing = [key for key in STRATEGY_KEYS if key not in stored]
+        missing = [key for key in current if key not in stored]
         if missing and stored:
+            if self.config.mode == "live" and not self.config.allow_legacy_state:
+                # A live state must have a complete fingerprint: an unverified
+                # fee, tip or reconciliation setting is not safe to resume.
+                raise SystemExit(
+                    "live state.json predates the strategy fingerprint; "
+                    "audit the stored config and resume with "
+                    "--allow-legacy-state, or start a new --run-dir:\n  "
+                    + "\n  ".join(missing)
+                )
             LOGGER.warning(
                 "state.json predates the strategy fingerprint; not verified: %s",
                 ", ".join(missing),
             )
+
+    def _has_run_history(self, payload: dict[str, Any] | None = None) -> bool:
+        """True when the run directory already contains sample artifacts.
+
+        Used before a missing or unreadable ``state.json`` is allowed to start
+        fresh. If any of these exist, a new fingerprint must not be written
+        over the history: the operator restores the state or starts a new run
+        directory.
+        """
+        if self.trades:
+            return True
+        if payload and payload.get("positions"):
+            return True
+        # ``quotes.jsonl`` is an operational audit of quote attempts, not a
+        # sample artifact: its counters are restored from the file itself and
+        # it cannot make trades belong to a different strategy. Trades, live
+        # intents and recorded filter decisions can.
+        for path in (
+            self.trades_path,
+            self.intents_path,
+            self.config.run_dir / "filters.jsonl",
+        ):
+            try:
+                if path.exists() and path.stat().st_size > 0:
+                    return True
+            except OSError:
+                continue
+        if self.summary_path.exists():
+            try:
+                summary = json.loads(
+                    self.summary_path.read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError):
+                return True
+            stats = summary.get("stats") or {}
+            try:
+                if int(stats.get("closed") or 0) > 0:
+                    return True
+                if int(stats.get("open") or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                return True
+        return False
+
+    def _restore_counters_from_summary(self) -> None:
+        """Recover cumulative gate counters from ``summary.json``.
+
+        ``state.json`` is written on lifecycle events and every summary tick,
+        so the two can disagree after a hard kill. Both counters only grow, so
+        the larger value is the safe one.
+        """
+        if not self.summary_path.exists():
+            return
+        try:
+            summary = json.loads(self.summary_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        stats = summary.get("stats") or {}
+        accepted = stats.get("first_print_accepted")
+        try:
+            if accepted is not None:
+                self.first_print_accepted = max(
+                    self.first_print_accepted, int(accepted)
+                )
+        except (TypeError, ValueError):
+            pass
+        for reason, count in (stats.get("skips") or {}).items():
+            try:
+                value = int(count)
+            except (TypeError, ValueError):
+                continue
+            key = str(reason)
+            if value > self.skips.get(key, 0):
+                self.skips[key] = value
 
     def load_state(self, now_ms: int | None = None) -> None:
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
@@ -1054,10 +1186,20 @@ class StreamMigrateLane:
                     else:
                         self.quote_errors[kind] += 1
         if not self.state_path.exists():
+            if self._has_run_history():
+                raise SystemExit(
+                    "history exists in this run directory but state.json is "
+                    "missing; restore the state file or start a new --run-dir"
+                )
             return
         try:
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
+            if self._has_run_history():
+                raise SystemExit(
+                    "history exists in this run directory but state.json is "
+                    f"unreadable ({exc}); restore it or start a new --run-dir"
+                ) from exc
             LOGGER.warning("state.json unreadable, starting fresh: %s", exc)
             return
         state_mode = str(payload.get("mode") or "paper")
@@ -1075,6 +1217,7 @@ class StreamMigrateLane:
                 self.skips[str(reason)] += int(count)
             except (TypeError, ValueError):
                 continue
+        self._restore_counters_from_summary()
         now = int(time.time() * 1000) if now_ms is None else now_ms
         for raw in payload.get("positions", []):
             try:
@@ -1665,9 +1808,12 @@ class StreamMigrateLane:
 
         A confirmed signature proves the swap landed, but the prepared quote is
         not the executed amount. The token change gives the size; the taker's
-        SOL change (net of the cluster fee) gives the value. ``None`` means the
-        deltas do not describe this side of the swap, so the caller keeps the
-        outcome unresolved instead of reporting a full quote-sized fill.
+        SOL change gives the value after removing the non-swap movements:
+        cluster fee, Jito tip and net token-account rent. The fee ledger books
+        fee + tip separately, so removing them here prevents counting the tip
+        twice. ``None`` means the deltas do not describe this side of the swap,
+        so the caller keeps the outcome unresolved instead of reporting a full
+        quote-sized fill.
         """
         token_delta = int(deltas.get("token_delta") or 0)
         if prepared.side == "buy" and token_delta <= 0:
@@ -1677,13 +1823,16 @@ class StreamMigrateLane:
         size = abs(token_delta) / (10**prepared.token_decimals)
         sol_delta = float(deltas.get("sol_delta") or 0.0)
         fee_sol = float(deltas.get("fee_sol") or 0.0)
+        tip_sol = float(deltas.get("tip_sol") or 0.0)
+        rent_sol = float(deltas.get("rent_sol") or 0.0)
+        extra_out = fee_sol + tip_sol + rent_sol
         if prepared.side == "buy":
-            value_sol = max(0.0, -sol_delta - fee_sol)
+            value_sol = max(0.0, -sol_delta - extra_out)
             expected_size = prepared.out_amount / (10**prepared.token_decimals)
             in_amount = int(round(value_sol * 1_000_000_000))
             out_amount = abs(token_delta)
         else:
-            value_sol = max(0.0, sol_delta + fee_sol)
+            value_sol = max(0.0, sol_delta + extra_out)
             expected_size = prepared.in_amount / (10**prepared.token_decimals)
             in_amount = abs(token_delta)
             out_amount = int(round(value_sol * 1_000_000_000))
@@ -2891,10 +3040,10 @@ class StreamMigrateLane:
         if not force and now - self._last_summary < 15.0:
             return
         self._last_summary = now
-        if self.positions:
-            # Save the latest marks so a restart does not treat a live
-            # position as stale and write it off.
-            self.persist_state()
+        # Persist on every summary tick, not only while a position is open.
+        # The gate counters live in state.json, and a flat run that only updated
+        # summary.json would lose them on the next restart.
+        self.persist_state()
         payload = {
             "rule": "scanner_pumpfun_amm_migrate_liquidity_v1",
             "mode": self.config.mode,
@@ -3142,6 +3291,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--allow-legacy-state",
+        action="store_true",
+        help=(
+            "resume a pre-fingerprint state.json that has history; only after "
+            "auditing the stored config"
+        ),
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="required for --mode live; without it live refuses to start",
@@ -3316,6 +3473,16 @@ def apply_preset(args: argparse.Namespace) -> None:
         setattr(args, key, value)
     if args.run_dir == Path("output/paper/stream_migrate_v1"):
         raise SystemExit("--preset canary-v8 requires an explicit --run-dir")
+    if args.live_priority_fee_lamports is None:
+        raise SystemExit(
+            "--preset canary-v8 requires an explicit "
+            "--live-priority-fee-lamports; no default is assumed"
+        )
+    if args.live_jito_tip_lamports is None:
+        raise SystemExit(
+            "--preset canary-v8 requires an explicit "
+            "--live-jito-tip-lamports (use 0 for no tip)"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3406,6 +3573,7 @@ def main(argv: list[str] | None = None) -> int:
         notify=args.notify,
         mode=args.mode,
         execute=args.execute,
+        allow_legacy_state=args.allow_legacy_state,
         live_max_notional_sol=args.live_max_notional_sol,
         live_min_sol_reserve=args.live_min_sol_reserve,
         live_max_daily_loss_sol=args.live_max_daily_loss_sol,

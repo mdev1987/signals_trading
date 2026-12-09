@@ -1183,6 +1183,64 @@ class LiveLaneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
 
+    def test_confirmed_deltas_exclude_tip_and_rent_from_value(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_jito_tip_lamports=100_000)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                reconcile_state="confirmed",
+                fee_sol=0.000005,
+                deltas={
+                    "sol_delta": -0.02214428,
+                    "token_delta": 1_000_000_000,
+                    "fee_sol": 0.000005,
+                    "tip_sol": 0.0001,
+                    "rent_sol": 0.00203928,
+                },
+            )
+            lane._last_broadcast_signature = "sig"
+            state, fill = await lane._reconcile_broadcast(_prepared_order())
+            self.assertEqual(state, "confirmed")
+            assert fill is not None
+            # Swap value is 0.02 SOL; fee, tip and rent are not trade value.
+            self.assertAlmostEqual(fill.value_sol, 0.02)
+            fill = await lane._attach_fee(fill)
+            self.assertTrue(fill.fee_known)
+            # Fee ledger books cluster fee + tip once, not twice.
+            self.assertAlmostEqual(fill.fee_sol, 0.000105)
+            self.assertAlmostEqual(fill.value_sol + fill.fee_sol, 0.020105)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_confirmed_sell_deltas_strip_fee_tip_and_rent_refund(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_jito_tip_lamports=100_000)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                reconcile_state="confirmed",
+                deltas={
+                    "sol_delta": 0.03 - 0.000005 - 0.0001 + 0.00203928,
+                    "token_delta": -1_000_000_000,
+                    "fee_sol": 0.000005,
+                    "tip_sol": 0.0001,
+                    "rent_sol": -0.00203928,
+                },
+            )
+            lane._last_broadcast_signature = "sig"
+            prepared = _prepared_order(
+                action="exit",
+                side="sell",
+                in_amount=1_000_000_000,
+                out_amount=30_000_000,
+            )
+            state, fill = await lane._reconcile_broadcast(prepared)
+            self.assertEqual(state, "confirmed")
+            assert fill is not None
+            self.assertAlmostEqual(fill.value_sol, 0.03)
+            self.assertAlmostEqual(fill.size, 1_000.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
     def test_an_unknown_execute_blocks_new_entries(self) -> None:
         async def scenario(tmp: str) -> None:
             lane = _live_lane(tmp)
@@ -1499,9 +1557,191 @@ class IntegrityTests(unittest.TestCase):
         self.assertTrue(seen["held"])
         self.assertTrue(seen["blocked"])
 
+    def test_changed_quote_config_is_refused_on_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = dict(run_dir=Path(tmp), record_filters=False)
+            StreamMigrateLane(LaneConfig(**base), {}).persist_state()
+            changed = StreamMigrateLane(
+                LaneConfig(**base, quote_slippage_bps=250), {}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                changed.load_state(now_ms=1_000_000)
+            self.assertIn("quote_slippage_bps", str(raised.exception))
+
+    def test_changed_feed_url_is_refused_on_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = dict(run_dir=Path(tmp), record_filters=False)
+            StreamMigrateLane(LaneConfig(**base), {}).persist_state()
+            changed = StreamMigrateLane(
+                LaneConfig(**base, url="wss://other.invalid"), {}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                changed.load_state(now_ms=1_000_000)
+            self.assertIn("url", str(raised.exception))
+
+    def test_changed_live_execution_setting_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _live_lane(tmp).persist_state()
+            changed = _live_lane(tmp, live_priority_fee_lamports=5_000)
+            with self.assertRaises(SystemExit) as raised:
+                changed.load_state(now_ms=1_000_000)
+            self.assertIn("live_priority_fee_lamports", str(raised.exception))
+
+    def test_incomplete_live_fingerprint_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane.persist_state()
+            path = Path(tmp) / "state.json"
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            del payload["strategy"]["live_jito_tip_lamports"]
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            resumed = _live_lane(tmp)
+            with self.assertRaises(SystemExit) as raised:
+                resumed.load_state(now_ms=1_000_000)
+            self.assertIn("live_jito_tip_lamports", str(raised.exception))
+
+    def test_missing_state_with_history_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "trades.jsonl").write_text(
+                json.dumps({"mint": "MINT", "entry_ts": 1}) + "\n",
+                encoding="utf-8",
+            )
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                lane.load_state(now_ms=1_000_000)
+            self.assertIn("state.json is missing", str(raised.exception))
+
+    def test_corrupt_state_with_history_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "trades.jsonl").write_text(
+                json.dumps({"mint": "MINT", "entry_ts": 1}) + "\n",
+                encoding="utf-8",
+            )
+            (run / "state.json").write_text("{not json", encoding="utf-8")
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                lane.load_state(now_ms=1_000_000)
+            self.assertIn("unreadable", str(raised.exception))
+
+    def test_corrupt_state_without_history_starts_fresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "state.json").write_text("{not json", encoding="utf-8")
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            lane.load_state(now_ms=1_000_000)
+            self.assertEqual(lane.trades, [])
+
+    def test_legacy_state_with_history_requires_the_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "trades.jsonl").write_text(
+                json.dumps(
+                    {
+                        "mint": "MINT",
+                        "entry_ts": 1,
+                        "exit_ts": 2,
+                        "pnl_sol": 0.01,
+                        "return_pct": 1.0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (run / "state.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "mode": "paper",
+                        "config": {"min_liquidity_sol": 30.0},
+                        "positions": [],
+                        "stats": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            refused = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            with self.assertRaises(SystemExit):
+                refused.load_state(now_ms=1_000_000)
+
+            allowed = StreamMigrateLane(
+                LaneConfig(
+                    run_dir=run,
+                    record_filters=False,
+                    allow_legacy_state=True,
+                ),
+                {},
+            )
+            allowed.load_state(now_ms=1_000_000)
+            self.assertEqual(len(allowed.trades), 1)
+
+    def test_gate_counters_recover_from_a_newer_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            ).persist_state()
+            (run / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "stats": {
+                            "closed": 1,
+                            "first_print_accepted": 12,
+                            "skips": {"first_print_too_small": 8},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            resumed = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            resumed.load_state(now_ms=1_000_000)
+            self.assertEqual(resumed.first_print_accepted, 12)
+            self.assertEqual(resumed.skips["first_print_too_small"], 8)
+
+    def test_summary_persists_counters_while_flat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            lane.first_print_accepted = 5
+            lane.skips["first_print_too_small"] = 2
+            lane.write_summary(force=True)
+            payload = json.loads(
+                (Path(tmp) / "state.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload["first_print_accepted"], 5)
+            self.assertEqual(payload["skips"]["first_print_too_small"], 2)
+
 
 class CanaryPresetTests(unittest.TestCase):
     """--preset canary-v8 must match the preregistration exactly."""
+
+    @staticmethod
+    def _args(*extra: str):
+        return build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8",
+                "--run-dir",
+                "/tmp/canary",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+                *extra,
+            ]
+        )
 
     def test_canary_preset_matches_preregistration(self) -> None:
         self.assertEqual(CANARY_V8["mode"], "live")
@@ -1516,25 +1756,77 @@ class CanaryPresetTests(unittest.TestCase):
         self.assertEqual(CANARY_V8["max_entry_price_gap"], 3.0)
         self.assertEqual(CANARY_V8["live_max_notional_sol"], 0.1)
         self.assertEqual(CANARY_V8["live_max_daily_loss_sol"], 0.15)
+        # Safety envelope: these must not be weakenable by a forwarded flag.
+        self.assertEqual(CANARY_V8["live_min_sol_reserve"], 0.05)
+        self.assertEqual(CANARY_V8["live_wallet_drift_sol"], 0.05)
+        self.assertEqual(CANARY_V8["live_reconcile_interval_s"], 300.0)
+        self.assertEqual(CANARY_V8["live_close_on_stop"], True)
+        self.assertEqual(CANARY_V8["live_stop_close_s"], 30.0)
+        self.assertEqual(CANARY_V8["live_close_retry_s"], 5.0)
 
     def test_canary_preset_overwrites_cli_defaults(self) -> None:
-        args = build_parser().parse_args(
-            ["--preset", "canary-v8", "--run-dir", "/tmp/canary"]
-        )
+        args = self._args()
         apply_preset(args)
         for key, value in CANARY_V8.items():
             self.assertEqual(getattr(args, key), value)
         self.assertEqual(args.run_dir, Path("/tmp/canary"))
+        self.assertEqual(args.live_priority_fee_lamports, 2000)
+        self.assertEqual(args.live_jito_tip_lamports, 0)
+
+    def test_canary_preset_overrides_weakening_flags(self) -> None:
+        args = self._args(
+            "--live-reconcile-interval-s", "0", "--no-live-close-on-stop"
+        )
+        apply_preset(args)
+        self.assertEqual(args.live_reconcile_interval_s, 300.0)
+        self.assertTrue(args.live_close_on_stop)
 
     def test_canary_preset_requires_an_explicit_run_dir(self) -> None:
-        args = build_parser().parse_args(["--preset", "canary-v8"])
+        args = build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+            ]
+        )
         with self.assertRaises(SystemExit):
             apply_preset(args)
 
-    def test_canary_preset_does_not_arm_execution(self) -> None:
+    def test_canary_preset_requires_an_explicit_priority_fee(self) -> None:
         args = build_parser().parse_args(
-            ["--preset", "canary-v8", "--run-dir", "/tmp/canary"]
+            [
+                "--preset",
+                "canary-v8",
+                "--run-dir",
+                "/tmp/canary",
+                "--live-jito-tip-lamports",
+                "0",
+            ]
         )
+        with self.assertRaises(SystemExit) as raised:
+            apply_preset(args)
+        self.assertIn("priority-fee", str(raised.exception))
+
+    def test_canary_preset_requires_an_explicit_tip_policy(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8",
+                "--run-dir",
+                "/tmp/canary",
+                "--live-priority-fee-lamports",
+                "2000",
+            ]
+        )
+        with self.assertRaises(SystemExit) as raised:
+            apply_preset(args)
+        self.assertIn("jito-tip", str(raised.exception))
+
+    def test_canary_preset_does_not_arm_execution(self) -> None:
+        args = self._args()
         apply_preset(args)
         self.assertEqual(args.mode, "live")
         self.assertFalse(args.execute)

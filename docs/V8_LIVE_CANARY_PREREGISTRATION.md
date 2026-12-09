@@ -55,7 +55,8 @@ pre-registration. The only change is paper → live execution.
 | minimum wallet reserve | **0.05 SOL** |
 | daily realised loss cap | **0.15 SOL** |
 | slippage | 50 bps, ladder capped at 100 bps |
-| priority fee | set explicitly in the app command, not left to the default |
+| priority fee | explicit at launch, frozen in the run fingerprint |
+| Jito tip | explicit at launch (0 allowed), frozen in the run fingerprint |
 | wallet drift alert / entry block | 0.05 SOL |
 | wallet reconcile interval | 300 s |
 | close on `SIGTERM` | on, 30 s deadline |
@@ -154,12 +155,26 @@ The canary limits live in one place: `CANARY_V8` in
 `deploy/canary_v8.sh` is the only supported launcher:
 
 ```bash
-RUN_DIR=/srv/canary/v8 ENV_FILE=/srv/canary/.env bash deploy/canary_v8.sh
+RUN_DIR=/srv/canary/v8 \
+PRIORITY_FEE_LAMPORTS=<decided value> \
+JITO_TIP_LAMPORTS=<decided value, 0 for no tip> \
+ENV_FILE=/srv/canary/.env \
+bash deploy/canary_v8.sh
 ```
 
 The preset sets the 0.1 SOL notional, `max_open 1`, the 0.15 SOL daily loss cap,
-the 30 s horizon, the 0.5 SOL first-print gate, the 150 ms deadline, and the
-25 % / 3× entry guards. It still requires `--execute` and
-`LIVE_TRADING_ENABLED=1`, and it refuses the default paper run directory and
-the frozen paper samples. Do not add the limits as loose CLI flags; a test pins
-`CANARY_V8` to this document so the preset cannot drift.
+the 30 s horizon, the 0.5 SOL first-print gate, the 150 ms deadline, the
+25 % / 3× entry guards, the 0.05 SOL wallet drift alert / entry block, the 300 s
+reconcile interval, and the 30 s close-on-stop deadline. It still requires
+`--execute` and `LIVE_TRADING_ENABLED=1`, and it refuses the default paper run
+directory and the frozen paper samples. Do not add the limits as loose CLI
+flags; a test pins `CANARY_V8` to this document so the preset cannot drift.
+
+The priority fee and the Jito tip are deliberately **not** in `CANARY_V8`: the
+preregistration requires the fee to be chosen explicitly, so the preset refuses
+to start until both `--live-priority-fee-lamports` and
+`--live-jito-tip-lamports` are supplied. The launcher takes them from
+`PRIORITY_FEE_LAMPORTS` and `JITO_TIP_LAMPORTS` and does not forward extra
+arguments, so a stray flag cannot weaken the reconciliation or shutdown
+contract. Whatever values are chosen are frozen in the run's strategy
+fingerprint and a later restart with different values is refused.

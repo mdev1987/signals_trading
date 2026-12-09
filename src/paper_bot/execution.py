@@ -49,6 +49,10 @@ LOGGER = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://api.jup.ag/swap/v2"
 LAMPORTS_PER_SOL = 1_000_000_000
+# Rent-exempt minimum for a 165-byte SPL token account (an ATA). The exact
+# value is fixed by the runtime; used only to strip account creation/closing
+# from a recovered swap's SOL delta.
+ATA_RENT_SOL = 0.00203928
 
 # Marks the live path in logs and reports without exposing key material.
 LIVE_QUOTE_SOURCE = "jupiter_live"
@@ -871,12 +875,22 @@ class LiveSolanaExecutor:
     ) -> dict[str, float | int] | None:
         """Actual SOL and token movement for ``mint`` in a confirmed tx.
 
-        Returns ``{"sol_delta", "token_delta", "fee_sol"}`` for the taker
-        wallet, or ``None`` when the transaction or its balance entries are
-        unavailable. ``sol_delta`` is the taker's net lamport change (negative
-        on a buy), ``token_delta`` the raw base-unit change (positive on a
-        buy), and ``fee_sol`` the cluster fee. Callers must treat ``None`` as
-        unresolved rather than as a zero fill.
+        Returns the taker's net lamport change (negative on a buy), the raw
+        token change (positive on a buy), and the non-swap SOL components that
+        must not be booked as trade value:
+
+        - ``fee_sol``: cluster fee from ``meta.fee`` (includes priority fee);
+        - ``tip_sol``: the configured Jito tip, a transfer inside the tx;
+        - ``rent_sol``: net token-account rent paid (positive when an ATA was
+          created, negative when one was closed).
+
+        ``None`` means the transaction or its balance entries are unavailable.
+        Callers must treat that as unresolved, not as a zero fill.
+
+        A Jupiter-built swap moves taker lamports only for the swap, the
+        cluster fee, the configured tip and token-account rent, which is what
+        this decomposition assumes. A transfer added to the same transaction by
+        something else would remain in ``sol_delta``.
         """
         if not signature:
             return None
@@ -926,10 +940,11 @@ class LiveSolanaExecutor:
         except (TypeError, ValueError):
             return None
 
-        def token_total(rows: object) -> int | None:
+        def token_accounts(rows: object) -> tuple[int, set[int]] | None:
             if not isinstance(rows, list):
                 return None
             total = 0
+            indices: set[int] = set()
             for row in rows:
                 if not isinstance(row, dict) or row.get("mint") != mint:
                     continue
@@ -941,23 +956,36 @@ class LiveSolanaExecutor:
                     )
                 except (KeyError, TypeError, ValueError):
                     return None
-            return total
+                index = row.get("accountIndex")
+                if isinstance(index, int):
+                    indices.add(index)
+            return total, indices
 
-        pre_tokens = token_total(meta.get("preTokenBalances"))
-        post_tokens = token_total(meta.get("postTokenBalances"))
-        if pre_tokens is None or post_tokens is None:
+        pre = token_accounts(meta.get("preTokenBalances"))
+        post = token_accounts(meta.get("postTokenBalances"))
+        if pre is None or post is None:
             return None
+        pre_tokens, pre_indices = pre
+        post_tokens, post_indices = post
         if pre_tokens == 0 and post_tokens == 0:
             # No token movement for this mint: not the swap we are recovering.
             return None
+        # An account present only after the tx was created (rent paid); one
+        # present only before it was closed (rent refunded). This keeps the
+        # refundable deposit out of trade PnL on both sides.
+        created = len(post_indices - pre_indices)
+        closed = len(pre_indices - post_indices)
         try:
             fee_lamports = int(meta.get("fee") or 0)
         except (TypeError, ValueError):
             fee_lamports = 0
+        tip_lamports = int(self.config.jito_tip_lamports or 0)
         return {
             "sol_delta": sol_delta,
             "token_delta": post_tokens - pre_tokens,
             "fee_sol": max(0.0, fee_lamports / LAMPORTS_PER_SOL),
+            "tip_sol": max(0.0, tip_lamports / LAMPORTS_PER_SOL),
+            "rent_sol": (created - closed) * ATA_RENT_SOL,
         }
 
     async def reconcile(self, signature: str | None) -> str:

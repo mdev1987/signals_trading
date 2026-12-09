@@ -117,5 +117,10 @@ Routine sync:
 - **Never point two processes at one run directory.** Both paper and live now
   take `lane.lock`; the second process is refused. The lane also de-duplicates
   by `(mint, entry_ts)`, but two lanes on one signal still double the sample.
+- **A run directory belongs to one strategy.** `state.json` records a
+  fingerprint of every setting that changes candidate acceptance, quoting,
+  entry timing or exit measurement. A resume with a different value is refused,
+  and a missing or unreadable `state.json` is refused when the directory already
+  has history. A pre-fingerprint run needs an audited `--allow-legacy-state`.
 - `.env`, `config.ini`, sessions and `output/` are gitignored and must stay out
   of git.

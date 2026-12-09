@@ -178,7 +178,7 @@ the execution adapter is ready.
 ## 7.1 Adapter implementation status (2026-12-04)
 
 Implemented paper-first. Paper is still the default and its behaviour is
-pinned by the existing tests (899 passing). Live is not enabled anywhere:
+pinned by the existing tests (966 passing). Live is not enabled anywhere:
 `--mode live` additionally needs `--execute` **and**
 `LIVE_TRADING_ENABLED=1`.
 
@@ -187,10 +187,10 @@ pinned by the existing tests (899 passing). Live is not enabled anywhere:
 | G1 | **closed** | `LiveSolanaExecutor.prepare_buy` / `prepare_sell_raw` build the unsigned order; the lane runs `_entry_quote_rejection`, then `execute_prepared`. `test_guard_rejection_costs_one_quote_and_no_execution` proves zero execution. |
 | G2 | **closed for entries** | `intents.jsonl` records `prepared → broadcast → confirmed/failed/unknown`; the local signature is persisted before `POST /execute`. A timeout is reconciled via `getSignatureStatuses`. A confirmed signature is then rebuilt from `getTransaction` SOL/token balance deltas; if those are unreadable the state is `confirmed_unverified`, and `not_found`/`unknown`/`confirmed_unverified` block new entries instead of retrying. |
 | G3 | **partial** | The 30 s exit is a real sell of `entry_out_amount` (raw units) and retries every 5 s while the position is sellable. `fill_ratio` flags a partial fill on the trade, but sizing still assumes the full quote; an unresolved exit blocks retries for operator reconciliation. |
-| G4 | **closed** | Live PnL is `(exit − exit_fee) − (entry + entry_fee)` from executed `inputAmountResult` / `outputAmountResult` and `getTransaction.meta.fee`. A fee lookup that fails is marked `fees_known=false` rather than silently counted as zero. |
+| G4 | **closed** | Live PnL is `(exit − exit_fee) − (entry + entry_fee)`. Recovered fills use the transaction's own token delta for size and SOL delta net of the cluster fee, the configured Jito tip and token-account rent, so no SOL movement is counted as both trade value and fee. A fee lookup that fails is marked `fees_known=false` rather than silently counted as zero. |
 | G5 | **partial** | Quote latency (`latency_ms`), local signing time (`sign_ms`) and broadcast time (`broadcast_ms`) are recorded on every fill and in `intents.jsonl`. A pre-registered normal/latency ceiling is still missing before the canary. |
 | G6 | **closed** | `sol_balance()` is checked against `live_min_sol_reserve` before execution; `max_open`, the per-trade cap and the daily realised-loss cap are enforced. |
-| G7 | **closed** | `flock` on `run_dir/lane.lock`, taken in paper and live mode; startup recovers confirmed intents and refuses to sell an ambiguous one. A bounded close-only supervisor runs on `SIGTERM` (`--live-close-on-stop`, default on), and positions it cannot sell are persisted for the next start. |
+| G7 | **closed** | `flock` on `run_dir/lane.lock`, taken in paper and live mode; startup recovers confirmed intents and refuses to sell an ambiguous one. A bounded close-only supervisor runs on `SIGTERM` (`--live-close-on-stop`, default on), and positions it cannot sell are persisted for the next start. `--preset canary-v8` pins the reconcile interval, drift threshold and close-on-stop deadline, so a forwarded flag cannot weaken them. |
 | G8 | **closed** | `prepare_sell_raw` sends the exact raw amount; the float path remains only for callers of `sell()`. |
 | G9 | **closed** | The lane passes `live_max_slippage_bps` (default 100) to the executor; the CLI refuses a ladder above 10,000 bps. |
 | G10 | **closed** | Every live intent and trade carries signature, request id, amounts and quote. `--live-reconcile-interval-s` compares the chain balance with the process ledger; drift beyond `--live-wallet-drift-sol` blocks entries and sends an alert. |
