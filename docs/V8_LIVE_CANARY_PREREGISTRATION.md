@@ -146,3 +146,20 @@ first. Never point two processes at one run directory.
 The canary is its own app, its own run directory and its own line in every
 report. It is never merged with paper v8 or any earlier sample, and a passing
 canary never authorises live scaling on its own.
+
+## 8. Launch configuration
+
+The canary limits live in one place: `CANARY_V8` in
+`src/stream_migrate_lane.py`. `--preset canary-v8` applies the whole set, and
+`deploy/canary_v8.sh` is the only supported launcher:
+
+```bash
+RUN_DIR=/srv/canary/v8 ENV_FILE=/srv/canary/.env bash deploy/canary_v8.sh
+```
+
+The preset sets the 0.1 SOL notional, `max_open 1`, the 0.15 SOL daily loss cap,
+the 30 s horizon, the 0.5 SOL first-print gate, the 150 ms deadline, and the
+25 % / 3× entry guards. It still requires `--execute` and
+`LIVE_TRADING_ENABLED=1`, and it refuses the default paper run directory and
+the frozen paper samples. Do not add the limits as loose CLI flags; a test pins
+`CANARY_V8` to this document so the preset cannot drift.

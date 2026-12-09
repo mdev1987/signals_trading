@@ -59,6 +59,7 @@ def write_run(
     *,
     quotes: list[dict] | None = None,
     skips: dict[str, int] | None = None,
+    first_print_accepted: int | None = None,
 ) -> Path:
     run = root / "stream_migrate_test"
     run.mkdir(parents=True)
@@ -69,13 +70,20 @@ def write_run(
         with (run / "quotes.jsonl").open("w") as handle:
             for row in quotes:
                 handle.write(json.dumps(row) + "\n")
+    stats: dict = {
+        "closed": len(trades),
+        "open": 0,
+        "skips": skips or {},
+    }
+    if first_print_accepted is not None:
+        stats["first_print_accepted"] = first_print_accepted
     (run / "summary.json").write_text(
         json.dumps(
             {
                 "rule": "test",
                 "mode": "paper",
                 "config": {"fee": 0.0125, "notional_sol": 0.1},
-                "stats": {"closed": len(trades), "open": 0, "skips": skips or {}},
+                "stats": stats,
             }
         )
     )
@@ -99,6 +107,29 @@ class SummariseTests(unittest.TestCase):
         self.assertAlmostEqual(cases["median"], 0.10)
         self.assertAlmostEqual(cases["profit_factor"], 0.015 / 0.001)
         self.assertEqual([d["day"] for d in cases["days"]], ["2026-11-30", "2026-12-01"])
+
+    def test_gate_reject_uses_accepted_first_prints(self) -> None:
+        # 192 candidates passed the gate but failed a Jupiter entry check.
+        # Those must stay in the denominator; only the gate sees the gate.
+        with tempfile.TemporaryDirectory() as tmp:
+            run = write_run(
+                Path(tmp),
+                [trade()],
+                skips={"first_print_too_small": 363},
+                first_print_accepted=545,
+            )
+            cases = summarise(run, 0.0125, 0.1)
+        self.assertAlmostEqual(cases["gate_reject"], 363 / (363 + 545))
+
+    def test_gate_reject_falls_back_to_closed_for_legacy_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = write_run(
+                Path(tmp),
+                [trade()],
+                skips={"first_print_too_small": 363},
+            )
+            cases = summarise(run, 0.0125, 0.1)
+        self.assertAlmostEqual(cases["gate_reject"], 363 / (363 + 1))
 
     def test_config_overrides_the_cli_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

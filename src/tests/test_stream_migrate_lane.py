@@ -20,11 +20,13 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from stream_migrate_lane import (  # noqa: E402
+    CANARY_V8,
     WSOL_MINT,
     FilterRecorder,
     LaneConfig,
     PendingEntry,
     StreamMigrateLane,
+    apply_preset,
     build_parser,
     canonical_notional_sol,
     format_close_message,
@@ -325,6 +327,7 @@ class LaneTests(unittest.TestCase):
         self.assertNotIn("MINT", lane.positions)
         self.assertNotIn("MINT", lane.pending)
         self.assertEqual(lane.skips["first_print_too_small"], 1)
+        self.assertEqual(lane.first_print_accepted, 0)
         # The abandoned mint must not be revived by a later large print.
         lane.handle_raw(json.dumps(buy(1_000_120, 1e-6, notional=5.0)))
         self.assertNotIn("MINT", lane.positions)
@@ -347,6 +350,7 @@ class LaneTests(unittest.TestCase):
             lane.positions["MINT"].entry_notional_sol or 0.0, 0.5
         )
         self.assertEqual(lane.skips["first_print_too_small"], 0)
+        self.assertEqual(lane.first_print_accepted, 1)
 
     def test_first_print_gate_is_off_by_default(self) -> None:
         self.feed(migrate())
@@ -615,6 +619,17 @@ class QuoteGuardTests(unittest.TestCase):
     def test_impact_below_the_ceiling_passes(self) -> None:
         self.assertIsNone(self._reject(price_impact_pct=-11.0))
 
+    def test_missing_impact_fails_closed(self) -> None:
+        self.assertEqual(
+            self._reject(price_impact_pct=None), "entry_quote_impact_missing"
+        )
+
+    def test_malformed_impact_fails_closed(self) -> None:
+        self.assertEqual(
+            self._reject(price_impact_pct="nan-ish"),
+            "entry_quote_impact_missing",
+        )
+
     def test_off_market_quote_is_rejected_both_ways(self) -> None:
         self.assertEqual(
             self._reject(price_sol=10e-6), "entry_quote_price_gap"
@@ -773,6 +788,7 @@ class _FakeLiveExecutor:
         entry_fill: LiveFill | None = None,
         exit_fill: LiveFill | None = None,
         fee_sol: float | None = None,
+        deltas: dict[str, float | int] | None = None,
     ) -> None:
         self.entry = entry
         self.exit_order = exit_order
@@ -782,6 +798,7 @@ class _FakeLiveExecutor:
         self.entry_fill = entry_fill
         self.exit_fill = exit_fill
         self.fee_sol = fee_sol
+        self.deltas = deltas
         self.prepare_buy_calls: list[tuple[str, float]] = []
         self.prepare_sell_calls: list[tuple[str, int]] = []
         self.executed: list[str] = []
@@ -823,6 +840,11 @@ class _FakeLiveExecutor:
 
     async def transaction_fee(self, signature: str | None) -> float | None:
         return self.fee_sol
+
+    async def transaction_deltas(
+        self, signature: str | None, mint: str
+    ) -> dict[str, float | int] | None:
+        return self.deltas
 
     async def token_balance_raw(self, mint: str) -> int:
         return 0
@@ -1083,6 +1105,11 @@ class LiveLaneTests(unittest.TestCase):
                 execute_error=LiveExecutionError(
                     "live_execute_timeout", "no response"
                 ),
+                deltas={
+                    "sol_delta": -0.0201,
+                    "token_delta": 1_000_000_000,
+                    "fee_sol": 0.0001,
+                },
             )
             lane.live = fake  # type: ignore[assignment]
             lane.handle_raw(json.dumps(migrate()))
@@ -1096,6 +1123,62 @@ class LiveLaneTests(unittest.TestCase):
             confirmed = _intents(tmp)[-1]
             self.assertEqual(confirmed["event"], "confirmed")
             self.assertEqual(confirmed["reconcile"], "confirmed")
+            self.assertAlmostEqual(
+                lane.positions["MINT"].entry_value_sol or 0.0, 0.02
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_a_confirmed_tx_with_unreadable_deltas_is_unresolved(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                reconcile_state="confirmed",
+                execute_error=LiveExecutionError(
+                    "live_execute_timeout", "no response"
+                ),
+                deltas=None,
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+
+            # The signature proves the swap ran, but without the balance
+            # deltas the fill is unknown: do not book the prepared amount.
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(lane.trades, [])
+            self.assertEqual(
+                lane.live_blocked_reason, "unresolved_live_execute_timeout"
+            )
+            last = _intents(tmp)[-1]
+            self.assertEqual(last["event"], "unknown")
+            self.assertEqual(last["reconcile"], "confirmed_unverified")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_confirmed_deltas_give_the_executed_size_and_ratio(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                reconcile_state="confirmed",
+                deltas={
+                    "sol_delta": -0.1001,
+                    "token_delta": 500_000_000,
+                    "fee_sol": 0.0001,
+                },
+            )
+            lane._last_broadcast_signature = "sig"
+            state, fill = await lane._reconcile_broadcast(_prepared_order())
+            self.assertEqual(state, "confirmed")
+            assert fill is not None
+            self.assertAlmostEqual(fill.size, 500.0)
+            self.assertAlmostEqual(fill.value_sol, 0.1)
+            self.assertAlmostEqual(fill.fill_ratio or 0.0, 0.5)
+            self.assertEqual(fill.quote.source, "solana_confirmed_deltas")
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
@@ -1320,6 +1403,141 @@ class LiveLaneTests(unittest.TestCase):
             live = _live_lane(tmp)
             with self.assertRaises(SystemExit):
                 live.load_state(now_ms=1_000_200)
+
+
+class IntegrityTests(unittest.TestCase):
+    """The sample is only valid if every trade used the same contract."""
+
+    def test_changed_strategy_is_refused_on_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = dict(run_dir=Path(tmp), record_filters=False)
+            StreamMigrateLane(LaneConfig(**base), {}).persist_state()
+            changed = StreamMigrateLane(
+                LaneConfig(**base, min_first_print_sol=1.0), {}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                changed.load_state(now_ms=1_000_000)
+            self.assertIn("min_first_print_sol", str(raised.exception))
+
+    def test_identical_strategy_resumes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            ).persist_state()
+            resumed = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            resumed.load_state(now_ms=1_000_000)
+            self.assertEqual(resumed.trades, [])
+
+    def test_legacy_state_without_a_fingerprint_still_loads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "state.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "mode": "paper",
+                        "config": {"min_liquidity_sol": 30.0},
+                        "positions": [],
+                        "stats": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            with self.assertLogs("stream_migrate", level="WARNING") as logs:
+                lane.load_state(now_ms=1_000_000)
+            self.assertTrue(
+                any("predates" in line for line in logs.output), logs.output
+            )
+
+    def test_first_print_counter_survives_a_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            lane.first_print_accepted = 7
+            lane.skips["first_print_too_small"] = 3
+            lane.persist_state()
+            resumed = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            resumed.load_state(now_ms=1_000_000)
+            self.assertEqual(resumed.first_print_accepted, 7)
+            self.assertEqual(resumed.skips["first_print_too_small"], 3)
+
+    def test_paper_run_holds_the_run_directory_lock(self) -> None:
+        async def scenario(tmp: str) -> dict[str, bool]:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            seen = {"held": False, "blocked": False}
+
+            async def check_lock() -> None:
+                seen["held"] = lane._lock_handle is not None
+                other = StreamMigrateLane(
+                    LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+                )
+                try:
+                    other.acquire_instance_lock()
+                except SystemExit:
+                    seen["blocked"] = True
+                else:
+                    other.release_instance_lock()
+
+            lane.start_notifier = check_lock  # type: ignore[method-assign]
+            lane.log_banner = lambda: None  # type: ignore[method-assign]
+            lane._stop.set()
+            await lane.run()
+            return seen
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = asyncio.run(scenario(tmp))
+        self.assertTrue(seen["held"])
+        self.assertTrue(seen["blocked"])
+
+
+class CanaryPresetTests(unittest.TestCase):
+    """--preset canary-v8 must match the preregistration exactly."""
+
+    def test_canary_preset_matches_preregistration(self) -> None:
+        self.assertEqual(CANARY_V8["mode"], "live")
+        self.assertEqual(CANARY_V8["min_liquidity_sol"], 30.0)
+        self.assertEqual(CANARY_V8["allowed_pools"], frozenset({"pump-amm"}))
+        self.assertEqual(CANARY_V8["horizon_s"], 30.0)
+        self.assertEqual(CANARY_V8["entry_deadline_ms"], 150)
+        self.assertEqual(CANARY_V8["min_first_print_sol"], 0.5)
+        self.assertEqual(CANARY_V8["notional_sol"], 0.1)
+        self.assertEqual(CANARY_V8["max_open"], 1)
+        self.assertEqual(CANARY_V8["max_entry_price_impact_pct"], 25.0)
+        self.assertEqual(CANARY_V8["max_entry_price_gap"], 3.0)
+        self.assertEqual(CANARY_V8["live_max_notional_sol"], 0.1)
+        self.assertEqual(CANARY_V8["live_max_daily_loss_sol"], 0.15)
+
+    def test_canary_preset_overwrites_cli_defaults(self) -> None:
+        args = build_parser().parse_args(
+            ["--preset", "canary-v8", "--run-dir", "/tmp/canary"]
+        )
+        apply_preset(args)
+        for key, value in CANARY_V8.items():
+            self.assertEqual(getattr(args, key), value)
+        self.assertEqual(args.run_dir, Path("/tmp/canary"))
+
+    def test_canary_preset_requires_an_explicit_run_dir(self) -> None:
+        args = build_parser().parse_args(["--preset", "canary-v8"])
+        with self.assertRaises(SystemExit):
+            apply_preset(args)
+
+    def test_canary_preset_does_not_arm_execution(self) -> None:
+        args = build_parser().parse_args(
+            ["--preset", "canary-v8", "--run-dir", "/tmp/canary"]
+        )
+        apply_preset(args)
+        self.assertEqual(args.mode, "live")
+        self.assertFalse(args.execute)
 
 
 if __name__ == "__main__":

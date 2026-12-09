@@ -866,6 +866,100 @@ class LiveSolanaExecutor:
             return None
         return max(0.0, lamports / LAMPORTS_PER_SOL)
 
+    async def transaction_deltas(
+        self, signature: str | None, mint: str
+    ) -> dict[str, float | int] | None:
+        """Actual SOL and token movement for ``mint`` in a confirmed tx.
+
+        Returns ``{"sol_delta", "token_delta", "fee_sol"}`` for the taker
+        wallet, or ``None`` when the transaction or its balance entries are
+        unavailable. ``sol_delta`` is the taker's net lamport change (negative
+        on a buy), ``token_delta`` the raw base-unit change (positive on a
+        buy), and ``fee_sol`` the cluster fee. Callers must treat ``None`` as
+        unresolved rather than as a zero fill.
+        """
+        if not signature:
+            return None
+        try:
+            result = await self._rpc(
+                "getTransaction",
+                [
+                    signature,
+                    {
+                        "encoding": "jsonParsed",
+                        "commitment": "confirmed",
+                        "maxSupportedTransactionVersion": 0,
+                    },
+                ],
+            )
+        except LiveExecutionError:
+            return None
+        if not isinstance(result, dict):
+            return None
+        meta = result.get("meta")
+        if not isinstance(meta, dict) or meta.get("err"):
+            return None
+        _, pubkey = self._key()
+        message = (result.get("transaction") or {}).get("message") or {}
+        account_keys = message.get("accountKeys") or []
+        index = None
+        for position, entry in enumerate(account_keys):
+            key = entry.get("pubkey") if isinstance(entry, dict) else entry
+            if key == pubkey:
+                index = position
+                break
+        if index is None:
+            return None
+        pre_balances = meta.get("preBalances")
+        post_balances = meta.get("postBalances")
+        if (
+            not isinstance(pre_balances, list)
+            or not isinstance(post_balances, list)
+            or index >= len(pre_balances)
+            or index >= len(post_balances)
+        ):
+            return None
+        try:
+            sol_delta = (
+                int(post_balances[index]) - int(pre_balances[index])
+            ) / LAMPORTS_PER_SOL
+        except (TypeError, ValueError):
+            return None
+
+        def token_total(rows: object) -> int | None:
+            if not isinstance(rows, list):
+                return None
+            total = 0
+            for row in rows:
+                if not isinstance(row, dict) or row.get("mint") != mint:
+                    continue
+                if row.get("owner") != pubkey:
+                    continue
+                try:
+                    total += int(
+                        row["uiTokenAmount"]["amount"]  # type: ignore[index]
+                    )
+                except (KeyError, TypeError, ValueError):
+                    return None
+            return total
+
+        pre_tokens = token_total(meta.get("preTokenBalances"))
+        post_tokens = token_total(meta.get("postTokenBalances"))
+        if pre_tokens is None or post_tokens is None:
+            return None
+        if pre_tokens == 0 and post_tokens == 0:
+            # No token movement for this mint: not the swap we are recovering.
+            return None
+        try:
+            fee_lamports = int(meta.get("fee") or 0)
+        except (TypeError, ValueError):
+            fee_lamports = 0
+        return {
+            "sol_delta": sol_delta,
+            "token_delta": post_tokens - pre_tokens,
+            "fee_sol": max(0.0, fee_lamports / LAMPORTS_PER_SOL),
+        }
+
     async def reconcile(self, signature: str | None) -> str:
         """Classify a broadcast whose outcome is not known."""
         if not signature:

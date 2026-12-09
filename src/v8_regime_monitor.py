@@ -146,10 +146,20 @@ def exit_quote_gap(
 
 
 def gate_reject_share(summary: dict[str, Any]) -> float | None:
+    """Share of first prints rejected by the dust gate.
+
+    The denominator must be the prints the gate actually saw. ``closed`` is
+    wrong because a candidate that passes the gate can still be dropped by the
+    Jupiter entry filters, which inflated the rejection rate. ``first_print_
+    accepted`` is incremented at the gate, before quoting. Older state files
+    lack it; those fall back to ``closed`` and the figure is a lower bound.
+    """
     stats = summary.get("stats", {})
-    rejected = stats.get("skips", {}).get("first_print_too_small", 0)
-    taken = stats.get("closed", 0)
-    total = rejected + taken
+    rejected = int(stats.get("skips", {}).get("first_print_too_small", 0) or 0)
+    accepted = stats.get("first_print_accepted")
+    if accepted is None:
+        accepted = stats.get("closed", 0)
+    total = rejected + int(accepted or 0)
     if total <= 0:
         return None
     return rejected / total

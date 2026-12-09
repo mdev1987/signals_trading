@@ -759,9 +759,26 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   live lane. It is not wired into the lane, so the running sample is untouched.
 * **2026-12-09 02:36 UTC — 153 closed, +1.1530 SOL, PF 5.09.** The lane is
   still paper and still on the same run directory and app; 0 crashes, 0 open.
-  Win rate 88.2 %, median +10.1 %, t = +7.21, gate rejects 70.4 % of
-  candidates, break-even 2.82 % at 0.1 SOL. Hits keep arriving at ~2.2/hour,
+  Win rate 88.2 %, median +10.1 %, t = +7.21, gate rejection **at most 51 %**
+  on this sample (the exact rate was not persisted; see the 12-09 audit entry
+  below), break-even 2.82 % at 0.1 SOL. Hits keep arriving at ~2.2/hour,
   so the 300-trade checkpoint is still ~2 days out. The sample now has
   **153 trades, not the 108/117 in the earlier notes**; do not pool those
   snapshots with it — they are strict prefixes of the same run.
   `deploy/vps.sh pull --no-secrets --no-code` refreshes the local backup.
+* **2026-12-09 — infrastructure audit, strategy unchanged.** A source review of
+  `3416674` found six issues; all were fixed without touching the v8 entry,
+  horizon, fee, size or gates. (1) `state.json` now carries a strategy
+  fingerprint and `load_state` refuses a resume whose strategy differs; a
+  legacy file without the block still loads but logs the unverified keys.
+  (2) Paper mode now takes `lane.lock`, like live. (3) `first_print_accepted`
+  is counted at the gate and persisted; `v8_regime_monitor` uses it, so the
+  rejection rate is no longer diluted by Jupiter entry drops — the frozen
+  sample predates the counter and only supports "at most 51.3 %". (4) A
+  missing or malformed `price_impact_pct` now fails closed as
+  `entry_quote_impact_missing`. (5) An ambiguous live broadcast is rebuilt
+  from the confirmed transaction's SOL/token balance deltas, not the prepared
+  quote; if the deltas cannot be read the state stays `confirmed_unverified`
+  and entries are blocked. (6) `--preset canary-v8` and
+  `deploy/canary_v8.sh` pin the preregistered canary limits. The v8 paper
+  sample is unchanged and remains unpooled.

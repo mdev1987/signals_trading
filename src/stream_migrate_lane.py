@@ -263,6 +263,58 @@ class LaneConfig:
     status_every_s: float = 300.0
 
 
+# Strategy-affecting settings. A change to any of these changes what the sample
+# measures, so a resumed run must refuse it rather than append trades produced
+# by a different contract to the same directory. Operational knobs (Telegram,
+# console cadence, filter sampling) are deliberately absent.
+STRATEGY_KEYS: tuple[str, ...] = (
+    "min_liquidity_sol",
+    "allowed_pools",
+    "horizon_ms",
+    "freshness_ms",
+    "entry_window_ms",
+    "entry_deadline_ms",
+    "min_notional_sol",
+    "min_first_print_sol",
+    "notional_sol",
+    "fee",
+    "max_open",
+    "quote_checks",
+    "entry_quote_required",
+    "max_entry_price_impact_pct",
+    "max_entry_price_gap",
+)
+
+
+# Frozen v8 live-canary parameters. Source of truth:
+# docs/V8_LIVE_CANARY_PREREGISTRATION.md. ``--preset canary-v8`` applies these,
+# and ``test_canary_preset_matches_preregistration`` pins them, so the operator
+# cannot drift the canary onto the CLI defaults by forgetting a flag.
+CANARY_V8: dict[str, Any] = {
+    "mode": "live",
+    "min_liquidity_sol": 30.0,
+    "allowed_pools": frozenset({"pump-amm"}),
+    "horizon_s": 30.0,
+    "freshness_ms": 60_000,
+    "entry_window_ms": 5_000,
+    "entry_deadline_ms": 150,
+    "min_notional_sol": 0.01,
+    "min_first_print_sol": 0.5,
+    "notional_sol": 0.1,
+    "fee": 0.0125,
+    "max_open": 1,
+    "quote_checks": True,
+    "entry_quote_required": True,
+    "max_entry_price_impact_pct": 25.0,
+    "max_entry_price_gap": 3.0,
+    "live_max_notional_sol": 0.1,
+    "live_min_sol_reserve": 0.05,
+    "live_max_daily_loss_sol": 0.15,
+    "live_slippage_bps": 50,
+    "live_max_slippage_bps": 100,
+}
+
+
 @dataclass(slots=True)
 class PendingEntry:
     mint: str
@@ -658,6 +710,10 @@ class StreamMigrateLane:
         self.trades: list[dict[str, Any]] = []
         self.seen_trades: set[tuple[str, int]] = set()
         self.skips: dict[str, int] = defaultdict(int)
+        # Accepted first prints, counted when the gate passes and before the
+        # Jupiter route is checked. Kept separate from ``closed`` so the gate
+        # rejection rate is not diluted by entries the execution filters drop.
+        self.first_print_accepted = 0
         self.recorder = (
             FilterRecorder(config, env) if config.record_filters else None
         )
@@ -683,7 +739,7 @@ class StreamMigrateLane:
         self.live_blocked_reason: str | None = None
         self._live_balance: float | None = None
         self._live_starting_balance: float | None = None
-        self._live_lock_handle: Any | None = None
+        self._lock_handle: Any | None = None
         self._live_close_tasks: set[str] = set()
         self._last_broadcast_signature: str | None = None
         self.wallet_drift_sol: float | None = None
@@ -746,7 +802,12 @@ class StreamMigrateLane:
         return self.config.run_dir / "intents.jsonl"
 
     def acquire_instance_lock(self) -> None:
-        """Refuse a second live process on the same run directory."""
+        """Refuse a second lane process on the same run directory.
+
+        Paper mode previously skipped this, so two paper processes could append
+        to one ``trades.jsonl`` and overwrite each other's ``state.json``. Both
+        modes now take the lock before any state is read or written.
+        """
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
         path = self.config.run_dir / "lane.lock"
         handle = path.open("a+", encoding="utf-8")
@@ -759,16 +820,16 @@ class StreamMigrateLane:
         handle.truncate()
         handle.write(str(os.getpid()))
         handle.flush()
-        self._live_lock_handle = handle
+        self._lock_handle = handle
 
     def release_instance_lock(self) -> None:
-        handle = self._live_lock_handle
+        handle = self._lock_handle
         if handle is None:
             return
         with contextlib.suppress(OSError):
             fcntl.flock(handle, fcntl.LOCK_UN)
         handle.close()
-        self._live_lock_handle = None
+        self._lock_handle = None
 
     def _append_intent(self, row: dict[str, Any]) -> None:
         """Append one live intent transition; called before broadcast."""
@@ -913,6 +974,55 @@ class StreamMigrateLane:
                 ", ".join(unresolved[:3]),
             )
 
+    def strategy_config(self) -> dict[str, Any]:
+        """The subset of settings that defines the experiment."""
+        return {
+            "min_liquidity_sol": self.config.min_liquidity_sol,
+            "allowed_pools": sorted(self.config.allowed_pools),
+            "horizon_ms": self.config.horizon_ms,
+            "freshness_ms": self.config.freshness_ms,
+            "entry_window_ms": self.config.entry_window_ms,
+            "entry_deadline_ms": self.config.entry_deadline_ms,
+            "min_notional_sol": self.config.min_notional_sol,
+            "min_first_print_sol": self.config.min_first_print_sol,
+            "notional_sol": self.config.notional_sol,
+            "fee": self.config.fee,
+            "max_open": self.config.max_open,
+            "quote_checks": self.config.quote_checks,
+            "entry_quote_required": self.config.entry_quote_required,
+            "max_entry_price_impact_pct": self.config.max_entry_price_impact_pct,
+            "max_entry_price_gap": self.config.max_entry_price_gap,
+        }
+
+    def _check_strategy(self, payload: dict[str, Any]) -> None:
+        """Refuse to resume a sample produced by a different strategy.
+
+        ``state.json`` records the strategy used for the trades already in the
+        directory. Without this check, restarting with a different threshold,
+        horizon, fee or pool set silently mixes two experiments. Keys missing
+        from an older state file are not compared; the sample predates the
+        fingerprint, so only the fields it did record can be verified.
+        """
+        stored = payload.get("strategy") or payload.get("config") or {}
+        current = self.strategy_config()
+        differences = [
+            f"{key}: stored {stored[key]!r} != started {current[key]!r}"
+            for key in STRATEGY_KEYS
+            if key in stored and stored[key] != current[key]
+        ]
+        if differences:
+            raise SystemExit(
+                "state.json was produced by a different strategy; use a new "
+                "--run-dir for a changed experiment:\n  "
+                + "\n  ".join(differences)
+            )
+        missing = [key for key in STRATEGY_KEYS if key not in stored]
+        if missing and stored:
+            LOGGER.warning(
+                "state.json predates the strategy fingerprint; not verified: %s",
+                ", ".join(missing),
+            )
+
     def load_state(self, now_ms: int | None = None) -> None:
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
         if self.trades_path.exists():
@@ -956,6 +1066,15 @@ class StreamMigrateLane:
                 f"state.json is {state_mode} mode; refusing to load it in "
                 f"{self.config.mode} mode"
             )
+        self._check_strategy(payload)
+        self.first_print_accepted = int(
+            payload.get("first_print_accepted") or 0
+        )
+        for reason, count in (payload.get("skips") or {}).items():
+            try:
+                self.skips[str(reason)] += int(count)
+            except (TypeError, ValueError):
+                continue
         now = int(time.time() * 1000) if now_ms is None else now_ms
         for raw in payload.get("positions", []):
             try:
@@ -997,6 +1116,9 @@ class StreamMigrateLane:
             "mode": self.config.mode,
             "updated_at": int(time.time() * 1000),
             "live_blocked_reason": self.live_blocked_reason,
+            "strategy": self.strategy_config(),
+            "first_print_accepted": self.first_print_accepted,
+            "skips": dict(self.skips),
             "config": {
                 "min_liquidity_sol": self.config.min_liquidity_sol,
                 "allowed_pools": sorted(self.config.allowed_pools),
@@ -1165,6 +1287,7 @@ class StreamMigrateLane:
                     self.config.min_first_print_sol,
                 )
                 return
+            self.first_print_accepted += 1
             pending.accepted_ts = ts
             pending.accepted_notional_sol = notional
             if self.config.mode == "live" or (
@@ -1275,8 +1398,18 @@ class StreamMigrateLane:
         """
         ceiling = self.config.max_entry_price_impact_pct
         impact = row.get("price_impact_pct")
-        if ceiling > 0 and impact is not None and impact <= -ceiling:
-            return "entry_quote_impact"
+        if ceiling > 0:
+            # Fail closed: a route whose impact the provider could not report
+            # is not a route this guard has cleared. Missing or malformed data
+            # used to pass, which made the ceiling conditional on the API.
+            if impact is None:
+                return "entry_quote_impact_missing"
+            try:
+                impact_value = float(impact)
+            except (TypeError, ValueError):
+                return "entry_quote_impact_missing"
+            if impact_value <= -ceiling:
+                return "entry_quote_impact"
         gap = self.config.max_entry_price_gap
         quote_px = row.get("price_sol")
         if gap > 0 and quote_px and entry_px > 0:
@@ -1522,33 +1655,56 @@ class StreamMigrateLane:
             }
         )
 
-    def _fill_from_prepared(
-        self, prepared: PreparedOrder, signature: str | None
-    ) -> LiveFill:
-        """Reconstruct a fill from a prepared order after a timeout.
+    def _fill_from_chain(
+        self,
+        prepared: PreparedOrder,
+        signature: str | None,
+        deltas: dict[str, float | int],
+    ) -> LiveFill | None:
+        """Rebuild a fill from the confirmed transaction's balance deltas.
 
-        Used only when the RPC says the broadcast signature confirmed. The
-        swap ran, so the quoted amounts are the best available accounting; a
-        second sell or buy is never attempted.
+        A confirmed signature proves the swap landed, but the prepared quote is
+        not the executed amount. The token change gives the size; the taker's
+        SOL change (net of the cluster fee) gives the value. ``None`` means the
+        deltas do not describe this side of the swap, so the caller keeps the
+        outcome unresolved instead of reporting a full quote-sized fill.
         """
+        token_delta = int(deltas.get("token_delta") or 0)
+        if prepared.side == "buy" and token_delta <= 0:
+            return None
+        if prepared.side == "sell" and token_delta >= 0:
+            return None
+        size = abs(token_delta) / (10**prepared.token_decimals)
+        sol_delta = float(deltas.get("sol_delta") or 0.0)
+        fee_sol = float(deltas.get("fee_sol") or 0.0)
         if prepared.side == "buy":
-            size = prepared.out_amount / (10**prepared.token_decimals)
-            value_sol = prepared.in_amount / 1_000_000_000
+            value_sol = max(0.0, -sol_delta - fee_sol)
+            expected_size = prepared.out_amount / (10**prepared.token_decimals)
+            in_amount = int(round(value_sol * 1_000_000_000))
+            out_amount = abs(token_delta)
         else:
-            size = prepared.in_amount / (10**prepared.token_decimals)
-            value_sol = prepared.out_amount / 1_000_000_000
+            value_sol = max(0.0, sol_delta + fee_sol)
+            expected_size = prepared.in_amount / (10**prepared.token_decimals)
+            in_amount = abs(token_delta)
+            out_amount = int(round(value_sol * 1_000_000_000))
+        if size <= 0 or value_sol <= 0:
+            return None
+        fill_ratio = (size / expected_size) if expected_size > 0 else None
         quote = FillQuote(
-            price_sol=value_sol / size if size else prepared.price_sol,
-            source="jupiter_live_reconciled",
-            in_amount=prepared.in_amount,
-            out_amount=prepared.out_amount,
+            price_sol=value_sol / size,
+            source="solana_confirmed_deltas",
+            in_amount=in_amount,
+            out_amount=out_amount,
             price_impact_pct=prepared.price_impact_pct,
             router=prepared.router or "jupiter",
             request_id=prepared.request_id,
             latency_ms=prepared.latency_ms,
             quoted_at_ms=prepared.quoted_at_ms,
             slippage_bps=prepared.slippage_bps,
-            raw={"prepared": prepared.raw, "reconciled": True},
+            raw={
+                "prepared": prepared.raw,
+                "confirmed_deltas": dict(deltas),
+            },
         )
         return LiveFill(
             price_sol=quote.price_sol,
@@ -1558,7 +1714,7 @@ class StreamMigrateLane:
             quote=quote,
             latency_ms=prepared.latency_ms,
             confirmed_at_ms=int(time.time() * 1000),
-            fill_ratio=1.0,
+            fill_ratio=fill_ratio,
         )
 
     async def _attach_fee(self, fill: LiveFill) -> LiveFill:
@@ -1583,14 +1739,27 @@ class StreamMigrateLane:
     async def _reconcile_broadcast(
         self, prepared: PreparedOrder
     ) -> tuple[str, LiveFill | None]:
-        """Classify an ambiguous broadcast and rebuild a fill if it landed."""
+        """Classify an ambiguous broadcast and rebuild a fill if it landed.
+
+        A confirmed signature is not enough to book a trade: the prepared
+        amounts may differ from the executed amounts. The fill is rebuilt from
+        the transaction's own balance deltas. If those are unavailable the
+        state stays ``confirmed_unverified`` and no fill is returned, so the
+        caller blocks entries rather than recording a quote as a full fill.
+        """
         if self.live is None:
             return "unknown", None
         signature = self._last_broadcast_signature
         state = await self.live.reconcile(signature)
-        if state == "confirmed":
-            return state, self._fill_from_prepared(prepared, signature)
-        return state, None
+        if state != "confirmed":
+            return state, None
+        deltas = await self.live.transaction_deltas(signature, prepared.mint)
+        if deltas is None:
+            return "confirmed_unverified", None
+        fill = self._fill_from_chain(prepared, signature, deltas)
+        if fill is None:
+            return "confirmed_unverified", None
+        return state, fill
 
     async def _execute_live_prepared(
         self,
@@ -1646,10 +1815,16 @@ class StreamMigrateLane:
                 state, recovered = await self._reconcile_broadcast(prepared)
                 if recovered is not None:
                     recovered = await self._attach_fee(recovered)
+            unresolved = {
+                "unknown",
+                "pending",
+                "not_found",
+                "confirmed_unverified",
+            }
             event = (
                 "confirmed"
                 if recovered is not None
-                else ("unknown" if state in {"unknown", "pending", "not_found"} else "failed")
+                else ("unknown" if state in unresolved else "failed")
             )
             self._append_intent(
                 {
@@ -1669,7 +1844,7 @@ class StreamMigrateLane:
             if recovered is not None:
                 LOGGER.warning(
                     "live %s for %s timed out but signature confirmed; "
-                    "accounted from the prepared order",
+                    "accounted from on-chain deltas",
                     action,
                     mint,
                 )
@@ -2585,6 +2760,7 @@ class StreamMigrateLane:
                 else None
             ),
             "skips": dict(self.skips),
+            "first_print_accepted": self.first_print_accepted,
             "filter_credits_spent": (
                 self.recorder.credits_spent if self.recorder else 0.0
             ),
@@ -2791,29 +2967,34 @@ class StreamMigrateLane:
 
     async def run(self) -> None:
         self._started_mono = time.monotonic()
-        if self.config.mode == "live":
-            self.acquire_instance_lock()
-            if self.live is None:
-                self.release_instance_lock()
-                raise SystemExit("live mode requires a live executor")
-            try:
-                self._live_balance = await self.live.sol_balance()
-                self._live_starting_balance = self._live_balance
-            except LiveExecutionError as exc:
-                self.release_instance_lock()
-                raise SystemExit(
-                    f"live startup balance check failed: {exc.reason}"
-                ) from exc
-        self._started_at = int(time.time() * 1000)
-        self.load_state()
-        if self.config.mode == "live":
-            self.recover_live_intents()
-            now = int(time.time() * 1000)
-            for position in list(self.positions.values()):
-                if position.entry_ts + self.config.horizon_ms <= now:
-                    self._schedule_live_close(position)
-        self.persist_state()
-        await self.start_notifier()
+        # Both modes take the run-directory lock. A second paper process would
+        # otherwise append to the same sample and race on state.json. The lock
+        # is released if startup fails, before any state is rewritten.
+        self.acquire_instance_lock()
+        try:
+            if self.config.mode == "live":
+                if self.live is None:
+                    raise SystemExit("live mode requires a live executor")
+                try:
+                    self._live_balance = await self.live.sol_balance()
+                    self._live_starting_balance = self._live_balance
+                except LiveExecutionError as exc:
+                    raise SystemExit(
+                        f"live startup balance check failed: {exc.reason}"
+                    ) from exc
+            self._started_at = int(time.time() * 1000)
+            self.load_state()
+            if self.config.mode == "live":
+                self.recover_live_intents()
+                now = int(time.time() * 1000)
+                for position in list(self.positions.values()):
+                    if position.entry_ts + self.config.horizon_ms <= now:
+                        self._schedule_live_close(position)
+            self.persist_state()
+            await self.start_notifier()
+        except BaseException:
+            self.release_instance_lock()
+            raise
         self.log_banner()
         self._tick_task = asyncio.create_task(self.tick_loop())
         started = time.monotonic()
@@ -2950,6 +3131,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode", default="paper", choices=("paper", "live")
+    )
+    parser.add_argument(
+        "--preset",
+        choices=("canary-v8",),
+        default=None,
+        help=(
+            "apply a frozen launch configuration; canary-v8 sets the "
+            "preregistered live-canary limits and still requires --execute"
+        ),
     )
     parser.add_argument(
         "--execute",
@@ -3113,8 +3303,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def apply_preset(args: argparse.Namespace) -> None:
+    """Overwrite strategy flags with a frozen preset.
+
+    Applied after parsing so a preset cannot be silently half-applied. A
+    preset that changes the experiment still refuses the default run directory
+    and a strategy-mismatched state file at load time.
+    """
+    if args.preset != "canary-v8":
+        return
+    for key, value in CANARY_V8.items():
+        setattr(args, key, value)
+    if args.run_dir == Path("output/paper/stream_migrate_v1"):
+        raise SystemExit("--preset canary-v8 requires an explicit --run-dir")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    apply_preset(args)
     env = load_env(args.env_file)
     if args.mode == "live":
         if not args.execute:

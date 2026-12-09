@@ -114,8 +114,8 @@ Routine sync:
   merged.
 - **Never retune a frozen threshold on its own sample.** A different gate, exit
   or size is a new pre-registration and a new run directory.
-- **Never point two processes at one run directory.** The lane locks it and
-  de-duplicates by `(mint, entry_ts)`, but two lanes on one signal still double
-  the sample.
+- **Never point two processes at one run directory.** Both paper and live now
+  take `lane.lock`; the second process is refused. The lane also de-duplicates
+  by `(mint, entry_ts)`, but two lanes on one signal still double the sample.
 - `.env`, `config.ini`, sessions and `output/` are gitignored and must stay out
   of git.

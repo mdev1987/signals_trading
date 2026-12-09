@@ -42,6 +42,12 @@ negative mean at n = 300 is weak evidence, but extending a negative sample for
 another 900 trades is a bad use of three weeks. Rule 8 does not by itself stop
 anything; it is the tripwire for the known fragility of an absolute gate.
 
+The rejection share is
+`first_print_too_small / (first_print_too_small + first_print_accepted)`. Before
+2026-12-09 the monitor used closed trades as the denominator, which counted
+candidates dropped later by Jupiter as gate rejections. Do not compare a new
+rate against a figure computed the old way.
+
 ## What to record at 300
 
 Run the monitor and paste its output into the lane changelog unchanged:

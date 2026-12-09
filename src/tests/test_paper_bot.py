@@ -2987,6 +2987,101 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await executor.transaction_fee(None))
         self.assertIsNone(await executor.transaction_fee(""))
 
+    async def test_transaction_deltas_reads_the_taker_change(self) -> None:
+        from solders.keypair import Keypair
+
+        pubkey = str(Keypair.from_base58_string(TEST_PRIVATE_KEY).pubkey())
+        client = _FakeHttpClient(
+            [
+                _FakeResponse(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "transaction": {
+                                "message": {
+                                    "accountKeys": [
+                                        {"pubkey": pubkey},
+                                        {"pubkey": "someone-else"},
+                                    ]
+                                }
+                            },
+                            "meta": {
+                                "err": None,
+                                "fee": 5_000,
+                                "preBalances": [1_000_000_000, 0],
+                                "postBalances": [899_000_000, 0],
+                                "preTokenBalances": [],
+                                "postTokenBalances": [
+                                    {
+                                        "mint": "MINT",
+                                        "owner": pubkey,
+                                        "uiTokenAmount": {"amount": "1000000"},
+                                    }
+                                ],
+                            },
+                        },
+                    },
+                )
+            ]
+        )
+        executor = self.executor(client, rpc_url="https://rpc.invalid")
+        deltas = await executor.transaction_deltas("sig", "MINT")
+        assert deltas is not None
+        self.assertAlmostEqual(float(deltas["sol_delta"]), -0.101)
+        self.assertEqual(int(deltas["token_delta"]), 1_000_000)
+        self.assertAlmostEqual(float(deltas["fee_sol"]), 0.000005)
+
+    async def test_transaction_deltas_is_unresolved_without_movement(self) -> None:
+        from solders.keypair import Keypair
+
+        pubkey = str(Keypair.from_base58_string(TEST_PRIVATE_KEY).pubkey())
+        result = {
+            "transaction": {"message": {"accountKeys": [{"pubkey": pubkey}]}},
+            "meta": {
+                "err": None,
+                "fee": 5_000,
+                "preBalances": [1_000_000_000],
+                "postBalances": [1_000_000_000],
+                "preTokenBalances": [],
+                "postTokenBalances": [],
+            },
+        }
+        client = _FakeHttpClient(
+            [_FakeResponse(200, {"jsonrpc": "2.0", "id": 1, "result": result})]
+        )
+        executor = self.executor(client, rpc_url="https://rpc.invalid")
+        self.assertIsNone(await executor.transaction_deltas("sig", "MINT"))
+        self.assertIsNone(await executor.transaction_deltas(None, "MINT"))
+
+    async def test_transaction_deltas_refuses_a_failed_transaction(self) -> None:
+        from solders.keypair import Keypair
+
+        pubkey = str(Keypair.from_base58_string(TEST_PRIVATE_KEY).pubkey())
+        result = {
+            "transaction": {"message": {"accountKeys": [{"pubkey": pubkey}]}},
+            "meta": {
+                "err": {"InstructionError": [0, "Custom"]},
+                "fee": 5_000,
+                "preBalances": [1_000_000_000],
+                "postBalances": [899_000_000],
+                "preTokenBalances": [],
+                "postTokenBalances": [
+                    {
+                        "mint": "MINT",
+                        "owner": pubkey,
+                        "uiTokenAmount": {"amount": "1000000"},
+                    }
+                ],
+            },
+        }
+        client = _FakeHttpClient(
+            [_FakeResponse(200, {"jsonrpc": "2.0", "id": 1, "result": result})]
+        )
+        executor = self.executor(client, rpc_url="https://rpc.invalid")
+        self.assertIsNone(await executor.transaction_deltas("sig", "MINT"))
+
 
 class QuoteRobustnessTests(unittest.IsolatedAsyncioTestCase):
     """A pool seconds old is often unindexed; both sides must survive that."""

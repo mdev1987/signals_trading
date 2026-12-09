@@ -49,3 +49,4 @@ tg_session.session.remote
 # Plain-python run (no oxmgr)
 logs/
 *.pid
+report.md
