@@ -1,8 +1,8 @@
 [project]
 name = "signals-trading"
 version = "0.1.0"
-description = "Point-in-time Solana signal research and the AVE hot-money Telegram bot"
-readme = "docs/README.md"
+description = "Solana pump.fun signal research and the paper-traded stream-migrate lane"
+readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "base58>=2.1.1",

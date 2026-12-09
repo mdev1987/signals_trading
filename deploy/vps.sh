@@ -4,6 +4,7 @@
 #   ./deploy/vps.sh push   user@host [options]
 #   ./deploy/vps.sh pull   user@host [options]
 #   ./deploy/vps.sh migrate user@host [options]
+#   ./deploy/vps.sh bootstrap user@host [options]
 #   ./deploy/vps.sh pack   [options]
 #
 # Options
@@ -16,6 +17,8 @@
 #                      LIVE_TRADING_ENABLED=0 stripped (push/migrate only)
 #   --delete           delete files on the destination that are absent here (code only)
 #   --dry-run          show what rsync would do
+#   --oxmgr-bin PATH   ship this oxmgr binary to the host and install it
+#   --no-apply         bootstrap prerequisites only, do not apply oxfile.toml
 #
 # What is copied
 #   code + docs   every tracked file (git ls-files), never .venv, caches, .git or replay data
@@ -51,6 +54,8 @@ USE_CODE=1
 PAPER=0
 DELETE=0
 DRY=0
+OXMGR_BIN=""
+NO_APPLY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -60,6 +65,8 @@ while [[ $# -gt 0 ]]; do
     --no-run) USE_RUN=0; shift ;;
     --no-code) USE_CODE=0; shift ;;
     --paper) PAPER=1; shift ;;
+    --oxmgr-bin) OXMGR_BIN="$2"; shift 2 ;;
+    --no-apply) NO_APPLY=1; shift ;;
     --delete) DELETE=1; shift ;;
     --dry-run) DRY=1; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -155,22 +162,20 @@ sync_run() {
 
 bootstrap() {
   echo "==> bootstrap $HOST:$REMOTE_DIR"
-  ssh "$HOST" 'bash -s' <<EOF
-set -euo pipefail
-cd "$REMOTE_DIR"
-command -v uv    >/dev/null || { echo "uv is missing: curl -LsSf https://astral.sh/uv/install.sh | sh"; exit 1; }
-command -v oxmgr >/dev/null || { echo "oxmgr is missing (see docs/VPS_MIGRATION.md)"; exit 1; }
-uv sync --frozen
-old="\$(grep -m1 '^cwd = ' oxfile.toml | sed 's/^cwd = "//; s/"\$//')"
-if [ -n "\$old" ] && [ "\$old" != "$REMOTE_DIR" ]; then
-  echo "==> repointing oxfile.toml: \$old -> $REMOTE_DIR"
-  sed -i "s#\$old#$REMOTE_DIR#g" oxfile.toml
-fi
-oxmgr apply oxfile.toml
-sleep 8
-oxmgr list | grep stream-migrate || true
-tail -n 3 "\$HOME/.local/share/oxmgr/logs/stream-migrate.log" 2>/dev/null || true
-EOF
+  if [[ -n "$OXMGR_BIN" ]]; then
+    echo "==> shipping oxmgr from $OXMGR_BIN"
+    rsync "${RSYNC_OPTS[@]}" "$OXMGR_BIN" "$HOST:/tmp/oxmgr.new"
+  fi
+  local args=(--remote-dir "$REMOTE_DIR")
+  [[ $PAPER -eq 1 ]] && args+=(--paper)
+  [[ $NO_APPLY -eq 1 ]] && args+=(--no-apply)
+  if [[ -n "$OXMGR_BIN" ]]; then
+    args+=(--oxmgr-bin /tmp/oxmgr.new)
+  fi
+  local quoted=""
+  local a
+  for a in "${args[@]}"; do quoted+=" $(printf '%q' "$a")"; done
+  ssh "$HOST" "bash -s --$quoted" < "$REPO_ROOT/deploy/bootstrap.sh"
 }
 
 pack() {
@@ -204,6 +209,7 @@ case "$CMD" in
     if [[ $USE_RUN -eq 1 ]]; then sync_run push; fi
     bootstrap
     ;;
+  bootstrap) bootstrap ;;
   pack) pack ;;
   *) echo "unknown command: $CMD" >&2; exit 2 ;;
 esac

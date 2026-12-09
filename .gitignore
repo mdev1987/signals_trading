@@ -42,3 +42,6 @@ signals_trading_*.tar.zst
 # Host copies pulled for backup (contain secrets, never commit)
 config.ini.remote
 tg_session.session.remote
+
+# Playwright/agent browser state
+.playwright-mcp/

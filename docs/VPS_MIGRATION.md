@@ -49,20 +49,21 @@ paper run directory into `output/paper/`.
 
 ### 1. Prerequisites on the new host
 
-Ubuntu/Debian with `python3`, `git`, `rsync` and ssh access for the same user.
-Then:
+Ubuntu/Debian, ssh access for the deploy user, and `sudo` for the one-time
+system bits. You do **not** need to install `uv`, Python packages or `oxmgr`
+by hand: `deploy/bootstrap.sh` installs `uv` and builds the venv, and `migrate`
+can ship the `oxmgr` binary for it.
+
+`oxmgr` is not in apt — it is a single static binary. Copy it from the host
+that already runs the lane:
 
 ```bash
-# uv (Python toolchain + venv)
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# oxmgr (the process supervisor that owns the lane).
-# If the new host cannot fetch it, copy the binary from the current host:
-#   scp mdev@old-host:/usr/bin/oxmgr /tmp/oxmgr && sudo install -m755 /tmp/oxmgr /usr/bin/oxmgr
+scp mdev@OLD_HOST:/usr/bin/oxmgr /tmp/oxmgr
 ```
 
-The app definition is the single file `oxfile.toml`; `oxmgr apply oxfile.toml`
-registers it. Logs go to `~/.local/share/oxmgr/logs/<app>.log`.
+If the new host will not have passwordless sudo, the daemon still runs for the
+session but will not come back after a reboot; fix later with
+`sudo oxmgr service install`.
 
 ### 2. One command
 
@@ -70,17 +71,27 @@ registers it. Logs go to `~/.local/share/oxmgr/logs/<app>.log`.
 ./deploy/vps.sh migrate mdev@NEW_HOST \
     --remote-dir /home/mdev/Programming/signals_trading \
     --run stream_migrate_v8_firstprint05_20261206 \
+    --oxmgr-bin /tmp/oxmgr \
     --paper
 ```
 
-It pushes tracked files + secrets + that run directory, then on the new host
-runs `uv sync --frozen`, rewrites the absolute paths in `oxfile.toml` to
-`--remote-dir` (they are the only host-specific values in that file), and runs
-`oxmgr apply oxfile.toml`.
+It pushes tracked files + secrets + that run directory, then runs
+`deploy/bootstrap.sh` on the host: installs `uv`, installs `oxmgr` from the
+shipped binary, `uv sync --frozen`, rewrites the absolute paths in `oxfile.toml`
+to `--remote-dir` (they are the only host-specific values in that file),
+installs the daemon service, and runs `oxmgr apply oxfile.toml`.
 
 `--paper` rewrites the copied `.env` so `SOLANA_PRIVATE_KEY` is empty and
-`LIVE_TRADING_ENABLED=0`. Use it for a research host: the lane is paper-only
-anyway, and it means an unattended restart still cannot trade.
+`LIVE_TRADING_ENABLED=0`, then verifies both before continuing. Use it for a
+research host: the lane is paper-only anyway, and it means an unattended
+restart still cannot trade.
+
+To re-run only the host setup on a host that already has the project:
+
+```bash
+./deploy/vps.sh bootstrap mdev@HOST            # code stays as it is
+./deploy/vps.sh bootstrap mdev@HOST --paper    # also neutralise the signer
+```
 
 ### 3. Stop the old host first
 
