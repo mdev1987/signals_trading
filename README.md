@@ -57,6 +57,10 @@ Paper lane, one process per run directory:
 Keep the same `--run-dir` across restarts (that is what resumes the sample and
 de-duplicates trades); a new name starts a new sample.
 
+On a panel/process manager with a short startup field (Pterodactyl, Botkeep),
+use `bash deploy/run_lane.sh` — it sets `PYTHONPATH=src`, picks the interpreter
+and passes this exact flag set, so nothing gets truncated.
+
 Daily read, from a run directory (read-only, safe while the lane runs):
 
 ```bash

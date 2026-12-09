@@ -62,7 +62,15 @@ kill -USR1 <pid>                  # pause/resume new entries, keep exits
 ```
 
 Without oxmgr, run the same command under `nohup`/`setsid` and supervise it
-with systemd if you want restart-on-crash:
+with systemd if you want restart-on-crash. On a panel with a short startup
+field (Pterodactyl, Botkeep), use the wrapper instead of pasting the long line:
+
+```bash
+bash deploy/run_lane.sh            # RUN_DIR=... PYTHON=... to override
+```
+
+The wrapper does the `cd`, `PYTHONPATH=src`, interpreter choice and the full
+flag set below.
 
 ```bash
 cd /home/mdev/Programming/signals_trading
