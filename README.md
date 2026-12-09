@@ -41,7 +41,9 @@ Paper lane, one process per run directory:
     --entry-deadline-ms 150 --min-notional-sol 0.01 --min-first-print-sol 0.5 \
     --notional-sol 0.1 --fee 0.0125 --max-open 10 \
     --quote-checks --entry-quote-required --quote-slippage-bps 50 \
-    --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --notify
+    --quote-max-slippage-bps 1000 \
+    --max-entry-price-impact-pct 25 --max-entry-price-gap 3 \
+    --cabalspy-sample 0 --record-min-liquidity-sol 0 --notify
 ```
 
 Keep the same `--run-dir` across restarts (that is what resumes the sample and
