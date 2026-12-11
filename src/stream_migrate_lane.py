@@ -264,6 +264,11 @@ class LaneConfig:
     # is live-only; paper keeps its persisted, resumable positions.
     live_close_on_stop: bool = True
     live_stop_close_s: float = 30.0
+    # Close the empty token account after a full live exit to reclaim its
+    # 0.00203928 SOL rent. Off by default: it spends a network fee and is a
+    # maintenance action, not part of the strategy. The position is already
+    # sold, so a failed reclaim never blocks entries or changes trade PnL.
+    live_reclaim_ata_rent: bool = False
     # Wallet-vs-ledger drift tolerated before entries are blocked. Token-account
     # rent and a Jito tip are not part of the executed swap amount, so a little
     # unexplained drift is normal; a real double-spend or missing sale is far
@@ -321,6 +326,7 @@ LIVE_STRATEGY_KEYS: tuple[str, ...] = (
     "live_close_retry_s",
     "live_close_on_stop",
     "live_stop_close_s",
+    "live_reclaim_ata_rent",
     "live_wallet_drift_sol",
     "live_reconcile_interval_s",
     "live_max_fee_sol",
@@ -368,6 +374,8 @@ CANARY_V8: dict[str, Any] = {
     "live_close_retry_s": 5.0,
     "live_close_on_stop": True,
     "live_stop_close_s": 30.0,
+    # Pinned off: the frozen canary's rent handling must not change silently.
+    "live_reclaim_ata_rent": False,
     "live_wallet_drift_sol": 0.05,
     "live_reconcile_interval_s": 300.0,
     "live_max_fee_sol": 0.0025,
@@ -823,6 +831,9 @@ class StreamMigrateLane:
         self._lock_handle: Any | None = None
         self._live_close_tasks: set[str] = set()
         self._live_close_handles: set[asyncio.Task[None]] = set()
+        # ATA rent reclaim runs after a full exit, off unless enabled.
+        self._reclaim_tasks: set[str] = set()
+        self._reclaim_handles: set[asyncio.Task[None]] = set()
         # Background RPC refreshes (balance/wallet reconcile). Tracked so
         # shutdown can cancel them before the HTTP client is closed.
         self._rpc_tasks: set[asyncio.Task[None]] = set()
@@ -2497,6 +2508,126 @@ class StreamMigrateLane:
             exit_broadcast_ms=fill.broadcast_ms,
             exit_fill_ratio=fill.fill_ratio,
         )
+        self._schedule_live_reclaim(position.mint, fill.fill_ratio)
+
+    def _schedule_live_reclaim(
+        self, mint: str, fill_ratio: float | None
+    ) -> None:
+        """Queue an ATA rent reclaim after a full exit.
+
+        Off by default. A partial fill can leave tokens in the account, so a
+        close is only scheduled when the sell consumed the whole balance. The
+        task is fire-and-forget: the trade is already booked and a reclaim
+        failure must never affect it.
+        """
+        if not self.config.live_reclaim_ata_rent or self.live is None:
+            return
+        if (fill_ratio or 1.0) < 0.99:
+            return
+        if mint in self._reclaim_tasks:
+            return
+        self._reclaim_tasks.add(mint)
+        task = asyncio.create_task(self._reclaim_live(mint))
+        self._reclaim_handles.add(task)
+
+        def _done(_task: asyncio.Task[None], mint: str = mint) -> None:
+            self._reclaim_tasks.discard(mint)
+            self._reclaim_handles.discard(_task)
+
+        task.add_done_callback(_done)
+
+    def _pending_reclaim_mints(self) -> list[str]:
+        """Mints from completed trades that have no terminal reclaim row.
+
+        A crash between the sell and the reclaim leaves the ATA open. On the
+        next start the flag re-queues those mints, skipping any mint whose
+        journal already records a close, a skip or a failure, and any mint that
+        is still an open position. The close itself re-checks the balance.
+        """
+        if not self.config.live_reclaim_ata_rent:
+            return []
+        done: set[str] = set()
+        if self.intents_path.exists():
+            try:
+                lines = self.intents_path.read_text(
+                    encoding="utf-8"
+                ).splitlines()
+            except OSError:
+                lines = []
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if row.get("event") in (
+                    "ata_closed",
+                    "ata_close_skipped",
+                    "ata_close_failed",
+                ):
+                    done.add(str(row.get("mint") or ""))
+        pending: list[str] = []
+        for trade in self.trades:
+            mint = str(trade.get("mint") or "")
+            if not mint or mint in done or mint in self.positions:
+                continue
+            if mint not in pending:
+                pending.append(mint)
+        return pending
+
+    async def _reclaim_live(self, mint: str) -> None:
+        if self.live is None:
+            return
+        now = int(time.time() * 1000)
+        try:
+            result = await self.live.close_account_and_confirm(
+                mint, timeout_s=max(1.0, self.config.live_stop_close_s)
+            )
+        except Exception as exc:  # noqa: BLE001 - maintenance must not crash
+            self._append_intent(
+                {
+                    "event": "ata_close_failed",
+                    "mint": mint,
+                    "reason": type(exc).__name__,
+                    "at": now,
+                }
+            )
+            LOGGER.warning("ata reclaim failed for %s: %s", mint, exc)
+            return
+        row = {
+            "event": (
+                "ata_closed" if result.state == "closed" else "ata_close_skipped"
+            ),
+            "mint": mint,
+            "state": result.state,
+            "signature": result.signature,
+            "slot": result.slot,
+            "fee_sol": result.fee_sol,
+            "refund_sol": result.refund_sol,
+            "net_sol": result.net_sol,
+            "refund_known": result.refund_sol is not None,
+            "detail": result.detail,
+            "at": int(time.time() * 1000),
+        }
+        self._append_intent(row)
+        if (
+            result.state == "closed"
+            and result.net_sol is not None
+            and self._live_balance is not None
+        ):
+            # The refund (minus fee) landed in the wallet; keep the ledger
+            # aligned so the drift check does not flag it as unexplained.
+            self._live_balance += result.net_sol
+            self.persist_state()
+        LOGGER.info(
+            "ata reclaim %s state=%s net=%s fee=%s refund=%s",
+            mint,
+            result.state,
+            result.net_sol,
+            result.fee_sol,
+            result.refund_sol,
+        )
 
     async def _close_on_stop(self) -> None:
         """Best-effort close of open live positions on a clean shutdown.
@@ -3522,6 +3653,9 @@ class StreamMigrateLane:
                 for position in list(self.positions.values()):
                     if position.entry_ts + self.config.horizon_ms <= now:
                         self._schedule_live_close(position)
+                # A crash can leave a sold mint's ATA open; requeue it.
+                for mint in self._pending_reclaim_mints():
+                    self._schedule_live_reclaim(mint, 1.0)
             self.persist_state()
             await self.start_notifier()
         except BaseException:
@@ -3592,6 +3726,18 @@ class StreamMigrateLane:
         # stopped, before the executor and its HTTP client go away.
         if self._live_close_handles:
             pending = list(self._live_close_handles)
+            _done, still_running = await asyncio.wait(
+                pending,
+                timeout=max(1.0, self.config.live_stop_close_s),
+            )
+            for task in still_running:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        # Let in-flight rent reclaims finish (or cancel them) before the HTTP
+        # client closes. They are maintenance only; a cancelled one can be
+        # retried with the sweep CLI.
+        if self._reclaim_handles:
+            pending = list(self._reclaim_handles)
             _done, still_running = await asyncio.wait(
                 pending,
                 timeout=max(1.0, self.config.live_stop_close_s),
@@ -3846,6 +3992,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="deadline for the shutdown close; unsold positions resume later",
     )
     parser.add_argument(
+        "--live-reclaim-ata-rent",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="close the empty token account after a full exit to reclaim rent",
+    )
+    parser.add_argument(
         "--live-wallet-drift-sol",
         type=float,
         default=0.05,
@@ -3955,6 +4107,7 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         live_close_retry_s=args.live_close_retry_s,
         live_close_on_stop=args.live_close_on_stop,
         live_stop_close_s=args.live_stop_close_s,
+        live_reclaim_ata_rent=args.live_reclaim_ata_rent,
         live_wallet_drift_sol=args.live_wallet_drift_sol,
         live_reconcile_interval_s=args.live_reconcile_interval_s,
         live_max_fee_sol=args.live_max_fee_sol,

@@ -33,6 +33,22 @@ ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
 ATA_RENT_SOL = 0.00203928
 CLOSE_ACCOUNT_INSTRUCTION = 9
 
+# Preflight messages that mean the account is already gone. Closing an absent
+# account is a no-op, not an error: a previous sweep, or a Jupiter route that
+# closed it, already returned the rent.
+_ABSENT_ACCOUNT_MARKERS = (
+    "could not find account",
+    "account not found",
+    "accountnotfound",
+    "invalid param",
+)
+
+
+def is_absent_account_error(message: str) -> bool:
+    """True when a close failure means the token account does not exist."""
+    lowered = (message or "").lower()
+    return any(marker in lowered for marker in _ABSENT_ACCOUNT_MARKERS)
+
 
 def token_program() -> "Pubkey":
     from solders.pubkey import Pubkey

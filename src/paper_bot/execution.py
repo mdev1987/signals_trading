@@ -200,6 +200,35 @@ class LiveFill:
 
 
 @dataclass(frozen=True, slots=True)
+class CloseResult:
+    """Outcome of closing one empty token account.
+
+    ``state`` is one of:
+
+    * ``closed`` — the account was closed and confirmed; refund fields are
+      filled when the transaction could be read, otherwise ``None``.
+    * ``already_closed`` — the account did not exist (nothing to reclaim).
+    * ``not_empty`` — the account still holds tokens; it was not touched.
+    * ``failed`` — the close transaction failed or could not be sent.
+    * ``unconfirmed`` — sent but not confirmed before the deadline. Safe to
+      retry: a still-open account fails the next preflight, a closed one is
+      reported as ``already_closed``.
+    """
+
+    mint: str
+    state: str
+    signature: str | None = None
+    slot: int | None = None
+    # Cluster fee actually charged (includes priority fee).
+    fee_sol: float | None = None
+    # Gross rent returned to the owner (the closed account's lamport balance).
+    refund_sol: float | None = None
+    # Net wallet movement: refund minus fee.
+    net_sol: float | None = None
+    detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class PreparedOrder:
     """An unsigned Jupiter order plus the quote needed to guard it.
 
@@ -881,6 +910,132 @@ class LiveSolanaExecutor:
                 "live_rpc_send", "sendTransaction returned no signature"
             )
         return signature
+
+    async def close_account_and_confirm(
+        self, mint: str, *, timeout_s: float = 30.0, poll_s: float = 1.0
+    ) -> CloseResult:
+        """Close an empty ATA, confirm it, and read the real refund.
+
+        Idempotent by construction: it checks the token balance first and
+        refuses to touch a non-empty account, and a missing account is reported
+        as ``already_closed``. The confirmation loop is bounded; an
+        ``unconfirmed`` result is safe to retry later because the next
+        preflight distinguishes an open account from a closed one.
+        """
+        from rent_reclaim import is_absent_account_error
+
+        try:
+            raw = await self.token_balance_raw(mint)
+        except LiveExecutionError as exc:
+            return CloseResult(mint=mint, state="failed", detail=exc.reason)
+        if raw > 0:
+            return CloseResult(
+                mint=mint, state="not_empty", detail=f"{raw} raw units"
+            )
+        try:
+            signature = await self.close_token_account(mint)
+        except LiveExecutionError as exc:
+            if is_absent_account_error(str(exc)):
+                return CloseResult(
+                    mint=mint, state="already_closed", detail=exc.reason
+                )
+            return CloseResult(mint=mint, state="failed", detail=exc.reason)
+
+        deadline = time.monotonic() + max(1.0, timeout_s)
+        status: dict[str, Any] = {"state": "not_found"}
+        while True:
+            try:
+                status = await self.signature_status(signature)
+            except LiveExecutionError as exc:
+                status = {"state": "unknown", "err": exc.reason}
+            if status.get("state") in ("confirmed", "failed"):
+                break
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(max(0.2, poll_s))
+
+        if status.get("state") == "failed":
+            return CloseResult(
+                mint=mint,
+                state="failed",
+                signature=signature,
+                detail=str(status.get("err")),
+            )
+        if status.get("state") != "confirmed":
+            return CloseResult(
+                mint=mint,
+                state="unconfirmed",
+                signature=signature,
+                detail=str(status.get("state")),
+            )
+        fee_sol, refund_sol, net_sol = await self._close_economics(signature)
+        return CloseResult(
+            mint=mint,
+            state="closed",
+            signature=signature,
+            slot=status.get("slot"),
+            fee_sol=fee_sol,
+            refund_sol=refund_sol,
+            net_sol=net_sol,
+        )
+
+    async def _close_economics(
+        self, signature: str
+    ) -> tuple[float | None, float | None, float | None]:
+        """Fee, gross rent refund and net wallet delta for a close transaction.
+
+        A ``CloseAccount`` transaction only moves rent and pays the fee, so the
+        owner's lamport delta is ``refund - fee``. Reading it from the on-chain
+        balances keeps the ledger honest even if rent changes: nothing is
+        assumed from the current constant.
+        """
+        try:
+            result = await self._rpc(
+                "getTransaction",
+                [
+                    signature,
+                    {
+                        "encoding": "jsonParsed",
+                        "commitment": "confirmed",
+                        "maxSupportedTransactionVersion": 0,
+                    },
+                ],
+            )
+        except LiveExecutionError:
+            return None, None, None
+        if not isinstance(result, dict):
+            return None, None, None
+        meta = result.get("meta")
+        if not isinstance(meta, dict) or meta.get("err"):
+            return None, None, None
+        _, pubkey = self._key()
+        message = (result.get("transaction") or {}).get("message") or {}
+        account_keys = message.get("accountKeys") or []
+        index = None
+        for position, entry in enumerate(account_keys):
+            key = entry.get("pubkey") if isinstance(entry, dict) else entry
+            if key == pubkey:
+                index = position
+                break
+        if index is None:
+            return None, None, None
+        pre_balances = meta.get("preBalances")
+        post_balances = meta.get("postBalances")
+        if (
+            not isinstance(pre_balances, list)
+            or not isinstance(post_balances, list)
+            or index >= len(pre_balances)
+            or index >= len(post_balances)
+        ):
+            return None, None, None
+        try:
+            net_sol = (
+                int(post_balances[index]) - int(pre_balances[index])
+            ) / LAMPORTS_PER_SOL
+            fee_sol = max(0.0, int(meta.get("fee") or 0) / LAMPORTS_PER_SOL)
+        except (TypeError, ValueError):
+            return None, None, None
+        return fee_sol, net_sol + fee_sol, net_sol
 
     async def signature_status(self, signature: str) -> dict[str, Any]:
         result = await self._rpc(

@@ -86,8 +86,9 @@ it is the difference between a flat design and a losing one.
   worse. The quote's own `price_impact_pct` median was **−1.66 %/side** for the
   trades that entered, which would put the route above the pool floor — but see
   §5 for why that number cannot be trusted.
-* **Not settled:** ATA rent recovery in the live adapter. The paper lane does
-  not create accounts, so it cannot show whether an exit closes one.
+* **Not settled:** whether an exit closes the account. The paper lane does not
+  create accounts, so it cannot observe this. `docs/EXECUTION_COST_SPIKE.md`
+  below records the live-adapter path that now handles it.
 
 ## 5. Why the quotes are not fills
 
@@ -133,8 +134,12 @@ fill-vs-quote term, and it is deliberately out of scope here.
   transaction per empty account. The default is a dry run that signs nothing.
   On the 37-trade v8 sample it plans **37 accounts and 0.0755 SOL** of rent.
   `CloseAccount` fails on a non-zero balance, so it cannot sell or move tokens.
-  The live adapter also exposes `LiveSolanaExecutor.close_token_account()` for
-  a future auto-close; it is not called by the lane.
+  The sweep confirms each close and journals the **actual** fee, gross refund
+  and net wallet movement (`--journal PATH`); it is idempotent, so an
+  unconfirmed close is safe to retry. The lane can also auto-close after a
+  full exit when `--live-reclaim-ata-rent` is set (off by default, and the
+  frozen canary pins it off). A partial exit is never closed, and a reclaim
+  failure cannot affect the already-booked trade.
 * **Measure the route, not the buffer.** On the next paper run, record the
   direct pump-amm quote alongside the aggregator quote and log the fill. The
   question is not "is the fee 1.25 %?" (it is ~0.55 %) but "does dflow/okx

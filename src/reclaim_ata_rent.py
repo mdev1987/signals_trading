@@ -26,20 +26,13 @@ import asyncio
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
-from rent_reclaim import ATA_RENT_SOL, plan_reclaim
+from rent_reclaim import plan_reclaim
 
 DEFAULT_ENV_FILE = Path(".env")
-# The preflight rejects a close for an account that does not exist. Those are
-# already closed (or were never created) and are not failures.
-_ABSENT_MARKERS = (
-    "could not find account",
-    "account not found",
-    "accountnotfound",
-    "invalid param",
-)
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -123,9 +116,34 @@ def _print_plan(plan: dict[str, Any], *, execute: bool) -> None:
         )
 
 
-def _absent(exc: Exception) -> bool:
-    message = str(exc).lower()
-    return any(marker in message for marker in _ABSENT_MARKERS)
+def _append_journal(path: Path, row: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def _result_row(result: Any) -> dict[str, Any]:
+    if result.state == "closed":
+        event = "ata_closed"
+    elif result.state in ("already_closed", "not_empty"):
+        event = "ata_close_skipped"
+    elif result.state == "unconfirmed":
+        event = "ata_close_unconfirmed"
+    else:
+        event = "ata_close_failed"
+    return {
+        "event": event,
+        "state": result.state,
+        "mint": result.mint,
+        "signature": result.signature,
+        "slot": result.slot,
+        "fee_sol": result.fee_sol,
+        "refund_sol": result.refund_sol,
+        "net_sol": result.net_sol,
+        "refund_known": result.refund_sol is not None,
+        "detail": result.detail,
+        "at": int(time.time() * 1000),
+    }
 
 
 async def _execute(
@@ -135,11 +153,12 @@ async def _execute(
     rpc_url: str | None,
     pace_s: float,
     timeout_s: float,
+    confirm_s: float,
     limit: int | None,
+    journal: Path | None,
 ) -> int:
     from paper_bot.execution import (
         LiveExecutionConfig,
-        LiveExecutionError,
         LiveSolanaExecutor,
     )
 
@@ -157,30 +176,24 @@ async def _execute(
         return 2
 
     items = plan["items"][:limit] if limit else plan["items"]
-    closed: list[dict[str, str]] = []
-    skipped: list[dict[str, str]] = []
-    failed: list[dict[str, str]] = []
+    closed: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
     executor = LiveSolanaExecutor(config)
     try:
         for item in items:
-            mint = item["mint"]
-            try:
-                balance = await executor.token_balance_raw(mint)
-            except LiveExecutionError as exc:
-                failed.append({"mint": mint, "reason": exc.reason})
-                continue
-            if balance > 0:
-                skipped.append({"mint": mint, "reason": "not_empty"})
-                continue
-            try:
-                signature = await executor.close_token_account(mint)
-            except LiveExecutionError as exc:
-                if _absent(exc):
-                    skipped.append({"mint": mint, "reason": "already_closed"})
-                else:
-                    failed.append({"mint": mint, "reason": exc.reason})
+            result = await executor.close_account_and_confirm(
+                item["mint"], timeout_s=confirm_s
+            )
+            row = _result_row(result)
+            if journal is not None:
+                _append_journal(journal, row)
+            if result.state == "closed":
+                closed.append(row)
+            elif result.state in ("already_closed", "not_empty"):
+                skipped.append(row)
             else:
-                closed.append({"mint": mint, "signature": signature})
+                failed.append(row)
             if pace_s > 0:
                 await asyncio.sleep(pace_s)
     finally:
@@ -188,12 +201,26 @@ async def _execute(
 
     print(f"\nclosed {len(closed)} | skipped {len(skipped)} | failed {len(failed)}")
     for row in closed:
-        print(f"  closed  {row['mint']}  sig={row['signature']}")
+        extra = (
+            f" refund={row['refund_sol']:.8f} fee={row['fee_sol']:.8f}"
+            if row["refund_known"]
+            else ""
+        )
+        print(f"  closed  {row['mint']}  sig={row['signature']}{extra}")
     for row in skipped:
-        print(f"  skipped {row['mint']}  ({row['reason']})")
+        print(f"  skipped {row['mint']}  ({row['state']})")
     for row in failed:
-        print(f"  FAILED  {row['mint']}  ({row['reason']})")
-    print(f"rent reclaimed        : {len(closed) * ATA_RENT_SOL:.4f} SOL")
+        print(f"  FAILED  {row['mint']}  ({row['state']}: {row['detail']})")
+    known = sum(
+        float(row["refund_sol"]) for row in closed if row["refund_known"]
+    )
+    unknown = sum(1 for row in closed if not row["refund_known"])
+    print(f"rent reclaimed        : {known:.8f} SOL", end="")
+    if unknown:
+        print(f" (+{unknown} close(s) with unknown amount)", end="")
+    print()
+    if journal is not None:
+        print(f"journal               : {journal}")
     return 0 if not failed else 1
 
 
@@ -228,6 +255,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--pace-s", type=float, default=0.5)
     parser.add_argument("--timeout-s", type=float, default=20.0)
+    parser.add_argument(
+        "--confirm-s",
+        type=float,
+        default=30.0,
+        help="deadline for confirming each close; unconfirmed is safe to retry",
+    )
+    parser.add_argument(
+        "--journal",
+        type=Path,
+        default=None,
+        help="Append one JSON row per close attempt to this file (execute only).",
+    )
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -256,7 +295,9 @@ def main(argv: list[str] | None = None) -> int:
             rpc_url=args.rpc_url,
             pace_s=args.pace_s,
             timeout_s=args.timeout_s,
+            confirm_s=args.confirm_s,
             limit=args.limit,
+            journal=args.journal,
         )
     )
 

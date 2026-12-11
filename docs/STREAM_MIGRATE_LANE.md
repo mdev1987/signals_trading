@@ -898,3 +898,16 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   v8 sample the dry run plans **37 accounts / 0.0755 SOL** of rent. Nothing was
   signed; `CloseAccount` refuses a non-zero balance, so a sweep cannot move
   tokens. Live trading remains disabled.
+* **2026-12-11 — ATA rent recover hardened (auto-close flag, confirmation, real
+  refund).** Added `LiveSolanaExecutor.close_account_and_confirm()`: it checks
+  the token balance, refuses a non-empty account, sends `CloseAccount`, polls
+  for confirmation, and reads the actual fee, gross refund and net wallet
+  movement from the confirmed transaction. `src/reclaim_ata_rent.py` now uses
+  that path, journals one row per attempt (`--journal PATH`), and remains a dry
+  run by default. The lane can reclaim after a full exit via
+  `--live-reclaim-ata-rent`, **off by default** and pinned off in `CANARY_V8`;
+  a partial exit is never closed and a reclaim failure is journaled without
+  touching the trade. The refund (minus fee) is credited to the live balance
+  ledger so the drift check stays accurate. On the 37-trade v8 sample the dry
+  run still plans 37 accounts / 0.0755 SOL. Nothing was signed; live trading
+  remains disabled.

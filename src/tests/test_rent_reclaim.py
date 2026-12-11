@@ -214,3 +214,195 @@ class CloseTokenAccountTests(unittest.IsolatedAsyncioTestCase):
         accounts = [str(tx.message.account_keys[i]) for i in compiled.accounts]
         self.assertEqual(accounts[0], ATA)
         self.assertEqual(bytes(compiled.data), bytes([CLOSE_ACCOUNT_INSTRUCTION]))
+
+
+class CloseAndConfirmTests(unittest.IsolatedAsyncioTestCase):
+    """The close path is idempotent, bounded and reports the real refund."""
+
+    RENT_LAMPORTS = 2_039_280
+    FEE_LAMPORTS = 5_000
+    PRE_LAMPORTS = 5_000_000_000
+
+    def _executor(self, signer, handler):
+        executor = _FakeExecutor.build(signer)
+
+        async def fake_rpc(method: str, params: list):
+            return await handler(method, params)
+
+        executor._rpc = fake_rpc  # type: ignore[method-assign]
+        return executor
+
+    async def test_closed_reports_fee_refund_and_net(self) -> None:
+        from solders.hash import Hash
+        from solders.keypair import Keypair
+
+        signer = Keypair.from_seed(SEED)
+        calls: list[str] = []
+        delta = self.RENT_LAMPORTS - self.FEE_LAMPORTS
+
+        async def handler(method: str, params: list):
+            calls.append(method)
+            if method == "getTokenAccountsByOwner":
+                return {"value": []}
+            if method == "getLatestBlockhash":
+                return {"value": {"blockhash": str(Hash.default())}}
+            if method == "sendTransaction":
+                return "SIG"
+            if method == "getSignatureStatuses":
+                return {
+                    "value": [
+                        {
+                            "confirmationStatus": "confirmed",
+                            "slot": 42,
+                            "err": None,
+                        }
+                    ]
+                }
+            if method == "getTransaction":
+                return {
+                    "meta": {
+                        "err": None,
+                        "fee": self.FEE_LAMPORTS,
+                        "preBalances": [self.PRE_LAMPORTS],
+                        "postBalances": [self.PRE_LAMPORTS + delta],
+                    },
+                    "transaction": {
+                        "message": {"accountKeys": [{"pubkey": OWNER}]}
+                    },
+                }
+            raise AssertionError(method)
+
+        executor = self._executor(signer, handler)
+        try:
+            result = await executor.close_account_and_confirm(MINT, timeout_s=2.0)
+        finally:
+            await executor.close()
+
+        self.assertEqual(result.state, "closed")
+        self.assertEqual(result.signature, "SIG")
+        self.assertEqual(result.slot, 42)
+        self.assertAlmostEqual(result.fee_sol, 0.000005, places=9)
+        self.assertAlmostEqual(result.refund_sol, ATA_RENT_SOL, places=9)
+        self.assertAlmostEqual(
+            result.net_sol, ATA_RENT_SOL - 0.000005, places=9
+        )
+        self.assertIn("sendTransaction", calls)
+
+    async def test_non_empty_account_is_never_signed(self) -> None:
+        from solders.keypair import Keypair
+
+        signer = Keypair.from_seed(SEED)
+        calls: list[str] = []
+
+        async def handler(method: str, params: list):
+            calls.append(method)
+            if method == "getTokenAccountsByOwner":
+                return {
+                    "value": [
+                        {
+                            "account": {
+                                "data": {
+                                    "parsed": {
+                                        "info": {
+                                            "tokenAmount": {"amount": "7"}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            raise AssertionError(method)
+
+        executor = self._executor(signer, handler)
+        try:
+            result = await executor.close_account_and_confirm(MINT, timeout_s=2.0)
+        finally:
+            await executor.close()
+
+        self.assertEqual(result.state, "not_empty")
+        self.assertNotIn("sendTransaction", calls)
+        self.assertNotIn("getLatestBlockhash", calls)
+
+    async def test_missing_account_is_already_closed(self) -> None:
+        from paper_bot.execution import LiveExecutionError
+        from solders.keypair import Keypair
+
+        signer = Keypair.from_seed(SEED)
+
+        async def handler(method: str, params: list):
+            if method == "getTokenAccountsByOwner":
+                return {"value": []}
+            if method == "getLatestBlockhash":
+                return {"value": {"blockhash": "11111111111111111111111111111111"}}
+            if method == "sendTransaction":
+                raise LiveExecutionError(
+                    "live_rpc_error",
+                    "Transaction simulation failed: could not find account",
+                )
+            raise AssertionError(method)
+
+        executor = self._executor(signer, handler)
+        try:
+            result = await executor.close_account_and_confirm(MINT, timeout_s=2.0)
+        finally:
+            await executor.close()
+
+        self.assertEqual(result.state, "already_closed")
+        self.assertIsNone(result.signature)
+
+    async def test_unconfirmed_is_reported_not_raised(self) -> None:
+        from solders.hash import Hash
+        from solders.keypair import Keypair
+
+        signer = Keypair.from_seed(SEED)
+
+        async def handler(method: str, params: list):
+            if method == "getTokenAccountsByOwner":
+                return {"value": []}
+            if method == "getLatestBlockhash":
+                return {"value": {"blockhash": str(Hash.default())}}
+            if method == "sendTransaction":
+                return "SIG"
+            if method == "getSignatureStatuses":
+                return {"value": [None]}
+            raise AssertionError(method)
+
+        executor = self._executor(signer, handler)
+        try:
+            result = await executor.close_account_and_confirm(
+                MINT, timeout_s=1.0, poll_s=1.0
+            )
+        finally:
+            await executor.close()
+
+        self.assertEqual(result.state, "unconfirmed")
+        self.assertEqual(result.signature, "SIG")
+
+
+class ResultRowTests(unittest.TestCase):
+    def test_event_labels_and_refund_known(self) -> None:
+        from paper_bot.execution import CloseResult
+        from reclaim_ata_rent import _result_row
+
+        closed = _result_row(
+            CloseResult(
+                mint=MINT,
+                state="closed",
+                signature="SIG",
+                fee_sol=0.000005,
+                refund_sol=ATA_RENT_SOL,
+                net_sol=ATA_RENT_SOL - 0.000005,
+            )
+        )
+        self.assertEqual(closed["event"], "ata_closed")
+        self.assertTrue(closed["refund_known"])
+        for state, event in (
+            ("already_closed", "ata_close_skipped"),
+            ("not_empty", "ata_close_skipped"),
+            ("failed", "ata_close_failed"),
+            ("unconfirmed", "ata_close_unconfirmed"),
+        ):
+            row = _result_row(CloseResult(mint=MINT, state=state))
+            self.assertEqual(row["event"], event)
+            self.assertFalse(row["refund_known"])

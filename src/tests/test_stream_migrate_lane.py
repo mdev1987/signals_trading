@@ -50,6 +50,7 @@ from paper_bot.execution import (  # noqa: E402
     ATA_RENT_SOL,
     DEFAULT_BASE_URL,
     NETWORK_FEE_SOL,
+    CloseResult,
     LiveExecutionError,
     LiveFill,
     PreparedOrder,
@@ -2381,6 +2382,7 @@ class CanaryPresetTests(unittest.TestCase):
         self.assertEqual(CANARY_V8["live_close_on_stop"], True)
         self.assertEqual(CANARY_V8["live_stop_close_s"], 30.0)
         self.assertEqual(CANARY_V8["live_close_retry_s"], 5.0)
+        self.assertEqual(CANARY_V8["live_reclaim_ata_rent"], False)
 
     def test_canary_preset_overwrites_cli_defaults(self) -> None:
         args = self._args()
@@ -2517,6 +2519,7 @@ class CanaryPresetTests(unittest.TestCase):
                 "live_close_retry_s": 5.0,
                 "live_close_on_stop": True,
                 "live_stop_close_s": 30.0,
+                "live_reclaim_ata_rent": False,
                 "live_wallet_drift_sol": 0.05,
                 "live_reconcile_interval_s": 300.0,
                 "live_max_fee_sol": 0.0025,
@@ -2532,6 +2535,87 @@ class CanaryPresetTests(unittest.TestCase):
             set(STRATEGY_KEYS) | set(LIVE_STRATEGY_KEYS),
             set(lane.strategy_config()),
         )
+
+
+class AtaReclaimTests(unittest.IsolatedAsyncioTestCase):
+    """The post-exit rent reclaim is off by default and never touches PnL."""
+
+    MINT = "ReclaimMint111111111111111111111111111111"
+
+    async def _run(self, lane: StreamMigrateLane, result: CloseResult) -> None:
+        async def fake_close(mint: str, *, timeout_s: float = 30.0) -> CloseResult:
+            self.assertEqual(mint, self.MINT)
+            return result
+
+        lane.live.close_account_and_confirm = fake_close  # type: ignore[method-assign]
+        lane._schedule_live_reclaim(self.MINT, 1.0)
+        self.assertEqual(len(lane._reclaim_handles), 1)
+        await asyncio.gather(*list(lane._reclaim_handles))
+
+    async def test_off_by_default_does_not_schedule(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            self.assertFalse(lane.config.live_reclaim_ata_rent)
+            lane._schedule_live_reclaim(self.MINT, 1.0)
+            self.assertEqual(lane._reclaim_tasks, set())
+            self.assertEqual(_intents(tmp), [])
+
+    async def test_partial_exit_is_never_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            lane._schedule_live_reclaim(self.MINT, 0.5)
+            self.assertEqual(lane._reclaim_tasks, set())
+            self.assertEqual(_intents(tmp), [])
+
+    async def test_closed_exit_journals_the_real_refund(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            result = CloseResult(
+                mint=self.MINT,
+                state="closed",
+                signature="SIG",
+                slot=42,
+                fee_sol=NETWORK_FEE_SOL,
+                refund_sol=ATA_RENT_SOL,
+                net_sol=ATA_RENT_SOL - NETWORK_FEE_SOL,
+            )
+            await self._run(lane, result)
+            row = _intents(tmp)[-1]
+            self.assertEqual(row["event"], "ata_closed")
+            self.assertEqual(row["signature"], "SIG")
+            self.assertTrue(row["refund_known"])
+            self.assertAlmostEqual(row["refund_sol"], ATA_RENT_SOL, places=9)
+
+    async def test_not_empty_is_journaled_as_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            result = CloseResult(
+                mint=self.MINT, state="not_empty", detail="5 raw units"
+            )
+            await self._run(lane, result)
+            row = _intents(tmp)[-1]
+            self.assertEqual(row["event"], "ata_close_skipped")
+            self.assertEqual(row["state"], "not_empty")
+            self.assertFalse(row["refund_known"])
+
+    def test_pending_reclaim_skips_done_and_open_mints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            lane.trades = [
+                {"mint": "A"},
+                {"mint": "B"},
+                {"mint": "C"},
+                {"mint": "C"},
+            ]
+            lane.positions = {"B": None}  # type: ignore[dict-item]
+            lane._append_intent({"event": "ata_closed", "mint": "A"})
+            self.assertEqual(lane._pending_reclaim_mints(), ["C"])
+
+    def test_pending_reclaim_is_empty_when_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane.trades = [{"mint": "A"}]
+            self.assertEqual(lane._pending_reclaim_mints(), [])
 
 
 if __name__ == "__main__":
