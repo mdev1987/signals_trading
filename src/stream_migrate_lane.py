@@ -2122,26 +2122,6 @@ class StreamMigrateLane:
                 "not_found",
                 "confirmed_unverified",
             }
-            event = (
-                "confirmed"
-                if recovered is not None
-                else ("unknown" if state in unresolved else "failed")
-            )
-            self._append_intent(
-                {
-                    "event": event,
-                    "intent_id": intent_id,
-                    "action": action,
-                    "side": prepared.side,
-                    "mint": mint,
-                    "request_id": prepared.request_id,
-                    "signature": broadcast["signature"],
-                    "reason": exc.reason,
-                    "reconcile": state,
-                    "detail": str(exc)[:240],
-                    "at": int(time.time() * 1000),
-                }
-            )
             if recovered is not None:
                 LOGGER.warning(
                     "live %s for %s timed out but signature confirmed; "
@@ -2165,6 +2145,22 @@ class StreamMigrateLane:
                     },
                 )
                 return recovered
+            event = "unknown" if state in unresolved else "failed"
+            self._append_intent(
+                {
+                    "event": event,
+                    "intent_id": intent_id,
+                    "action": action,
+                    "side": prepared.side,
+                    "mint": mint,
+                    "request_id": prepared.request_id,
+                    "signature": broadcast["signature"],
+                    "reason": exc.reason,
+                    "reconcile": state,
+                    "detail": str(exc)[:240],
+                    "at": int(time.time() * 1000),
+                }
+            )
             if event == "failed":
                 LOGGER.warning(
                     "live %s failed for %s (%s)", action, mint, exc.reason
