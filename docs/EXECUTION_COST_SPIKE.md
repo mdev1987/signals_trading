@@ -150,7 +150,42 @@ fill-vs-quote term, and it is deliberately out of scope here.
   has to earn more than ~1.1 % gross before execution becomes the question
   again.
 
-## 7. Reproduce
+## 7. Route measurement on the next paper run
+
+The one thing the stopped sample could not answer is whether the aggregator
+route is better or worse than the direct pool, and by how much. The paper lane
+now records that comparison **beside** the aggregator quote, without touching
+the strategy, the PnL or any decision:
+
+* On every trigger event and every print for a live candidate, the lane keeps
+  the latest supported WSOL pool snapshot (`src/execution_simulator.py::
+  snapshot_from_event`). No extra request is made; the event is one the lane
+  already parses. The map is bounded and dropped when the candidate closes.
+* `_quote_entry`, `_quote_roundtrip` and `_quote_exit` now write a `direct`
+  block computed with `direct_buy_quote` / `direct_sell_quote` (constant-product
+  reserves, the same math the execution simulator uses) and a `route` block
+  with `aggregator_edge_pct`. That edge is **positive when the aggregator beats
+  the direct pool** (cheaper buy, richer sell).
+* The two direct helpers are pinned to `ExecutionSimulator.execute` by tests,
+  so a lane measurement cannot drift from the simulator's fill model. The
+  `direct` value is never read by the entry guard or the close logic.
+
+`src/execution_cost_spike.py` aggregates the rows into a `routes` block and the
+report prints it:
+
+```
+route measurement (aggregator vs direct pump-amm)
+  buy edge p10/50/90      : ... % / ... % / ... %  (aggregator wins N% of M)
+  sell edge p10/50/90     : ...
+  direct pool fee p50     : ... %/side
+  pool snapshot age p50   : ... ms
+```
+
+The `direct` block also carries the snapshot `age_ms`, so a run can separate a
+routing advantage from a stale-reserve artifact. Nothing was signed; live
+trading remains disabled.
+
+## 8. Reproduce
 
 The run directory is not committed (it lives on the VPS and in `output/`):
 
@@ -171,7 +206,7 @@ signature lamports, 0.00203928 SOL ATA rent. The sell leg uses the entry pool
 depth, so the estimate is a floor when depth falls and a slight overestimate
 when it rises.
 
-## 8. Change control
+## 9. Change control
 
 New tool, no strategy edit, no fingerprint change, no live authorisation. The
 v8 sample is stopped early and stays unpooled. `src/cost_audit.py` and

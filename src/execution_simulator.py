@@ -273,6 +273,91 @@ def snapshot_from_event(event: dict[str, Any]) -> PoolSnapshot | None:
     )
 
 
+def direct_buy_quote(
+    token_reserve: float,
+    quote_reserve: float,
+    fee_rate: float,
+    notional_sol: float,
+    quote_price_sol: float = 1.0,
+) -> dict[str, float]:
+    """Price a SOL buy against direct constant-product reserves.
+
+    Mirrors the non-curve buy branch of :meth:`ExecutionSimulator.execute`, so
+    the lane can record a direct pool quote beside an aggregator quote without
+    replaying a stream. ``token_out`` is in whole tokens; every price is SOL per
+    token and ``average_price_sol`` includes the fee, matching the aggregator
+    quote's ``price_sol`` definition.
+    """
+    if token_reserve <= 0 or quote_reserve <= 0 or notional_sol <= 0:
+        raise ValueError("reserves and notional must be positive")
+    if not 0.0 <= fee_rate < 1.0:
+        raise ValueError("fee_rate must be in [0, 1)")
+    if quote_price_sol <= 0:
+        raise ValueError("quote_price_sol must be positive")
+    quote_net = notional_sol * (1.0 - fee_rate)
+    quote_net_quote = quote_net / quote_price_sol
+    token_out = (
+        token_reserve * quote_net_quote / (quote_reserve + quote_net_quote)
+    )
+    if token_out <= 0 or token_out >= token_reserve:
+        raise ValueError("buy output outside reserve bounds")
+    spot_sol = quote_reserve * quote_price_sol / token_reserve
+    curve_average_sol = quote_net / token_out
+    return {
+        "token_out": token_out,
+        "quote_net_sol": quote_net,
+        "fee_sol": notional_sol - quote_net,
+        "average_price_sol": notional_sol / token_out,
+        "curve_average_price_sol": curve_average_sol,
+        "spot_price_sol": spot_sol,
+        "price_impact_bps": max(
+            0.0, (curve_average_sol / spot_sol - 1.0) * 10_000.0
+        ),
+    }
+
+
+def direct_sell_quote(
+    token_reserve: float,
+    quote_reserve: float,
+    fee_rate: float,
+    token_in: float,
+    quote_price_sol: float = 1.0,
+) -> dict[str, float]:
+    """Price a token sell against direct constant-product reserves.
+
+    Mirrors the non-curve sell branch of :meth:`ExecutionSimulator.execute`.
+    ``average_price_sol`` is net of the fee, matching the aggregator sell
+    quote's ``price_sol`` definition.
+    """
+    if token_reserve <= 0 or quote_reserve <= 0 or token_in <= 0:
+        raise ValueError("reserves and token amount must be positive")
+    if not 0.0 <= fee_rate < 1.0:
+        raise ValueError("fee_rate must be in [0, 1)")
+    if quote_price_sol <= 0:
+        raise ValueError("quote_price_sol must be positive")
+    if token_in >= token_reserve:
+        raise ValueError("sell size is not smaller than the token reserve")
+    quote_gross_quote = (
+        quote_reserve * token_in / (token_reserve + token_in)
+    )
+    quote_gross_sol = quote_gross_quote * quote_price_sol
+    quote_fee_sol = quote_gross_sol * fee_rate
+    quote_net_sol = quote_gross_sol - quote_fee_sol
+    spot_sol = quote_reserve * quote_price_sol / token_reserve
+    curve_average_sol = quote_gross_sol / token_in
+    return {
+        "quote_gross_sol": quote_gross_sol,
+        "quote_fee_sol": quote_fee_sol,
+        "quote_net_sol": quote_net_sol,
+        "average_price_sol": quote_net_sol / token_in,
+        "curve_average_price_sol": curve_average_sol,
+        "spot_price_sol": spot_sol,
+        "price_impact_bps": max(
+            0.0, (1.0 - curve_average_sol / spot_sol) * 10_000.0
+        ),
+    }
+
+
 @dataclass(slots=True)
 class PoolState:
     mint: str

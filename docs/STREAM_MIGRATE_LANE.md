@@ -911,3 +911,18 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   ledger so the drift check stays accurate. On the 37-trade v8 sample the dry
   run still plans 37 accounts / 0.0755 SOL. Nothing was signed; live trading
   remains disabled.
+* **2026-12-11 — route measurement in the paper lane (direct pump-amm reference
+  beside the aggregator quote).** The cost spike could not say whether the
+  aggregator route (dflow/okx/metis) beats the direct pool, because it only had
+  the aggregator quote. The lane now keeps the latest supported WSOL pool
+  snapshot per live candidate from events it already parses (no extra request,
+  bounded, dropped on close) and writes a `direct` block plus a `route` block
+  into every entry, roundtrip and exit row in `quotes.jsonl`. The direct quote
+  is computed by `execution_simulator.direct_buy_quote` / `direct_sell_quote`,
+  the same constant-product math as `ExecutionSimulator.execute`, and pinned to
+  it by tests. `route.aggregator_edge_pct` is positive when the aggregator beats
+  the pool; the `direct` block carries `age_ms` so a routing advantage can be
+  told apart from a stale-reserve artifact. The value is measurement only: it is
+  never read by the entry guard or the close logic, no strategy key changed and
+  no PnL moved. `src/execution_cost_spike.py` aggregates it into a `routes`
+  block and prints it in the report. Live trading remains disabled.

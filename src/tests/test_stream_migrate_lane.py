@@ -2618,5 +2618,174 @@ class AtaReclaimTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(lane._pending_reclaim_mints(), [])
 
 
+class DirectRouteMeasurementTests(unittest.TestCase):
+    """The paper quote row carries the direct pool quote beside the route."""
+
+    def _lane(self, tmp: str, *, quotes) -> StreamMigrateLane:
+        config = LaneConfig(
+            run_dir=Path(tmp),
+            record_filters=False,
+            quote_checks=True,
+            entry_quote_required=True,
+            quote_timeout_s=0.5,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.quotes = quotes  # type: ignore[assignment]
+        return lane
+
+    def test_entry_quote_records_direct_pool_and_route_edge(self) -> None:
+        class Routed:
+            async def entry_quote(
+                self, mint, notional_sol, reference_price_sol, **kwargs
+            ):
+                return FillQuote(
+                    price_sol=2e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                    price_impact_pct=-0.5,
+                    router="dflow",
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=2e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=100_000_000,
+                    router="dflow",
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Routed())
+            raw = migrate(
+                poolId="POOL",
+                tokensInPool=1_000_000.0,
+                quoteInPool=40.0,
+                virtualQuoteInPool=0.0,
+                poolFeeRate=0.003,
+                solRouteFeeRate=0.003,
+            )
+            lane.handle_raw(json.dumps(raw))
+            self.assertIn("MINT", lane._direct_snapshots)
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            await asyncio.sleep(0.15)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            entry = next(row for row in rows if row["kind"] == "entry")
+            self.assertTrue(entry["direct"]["ok"])
+            self.assertEqual(
+                entry["direct"]["source"], "pump-amm-reserves"
+            )
+            self.assertAlmostEqual(entry["direct"]["fee_rate"], 0.003)
+            self.assertIn("route", entry)
+            self.assertEqual(entry["route"]["aggregator_router"], "dflow")
+            self.assertIn("aggregator_edge_pct", entry["route"])
+            self.assertAlmostEqual(
+                entry["route"]["aggregator_price_sol"], 2e-6
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_exit_quote_records_direct_pool_and_route_edge(self) -> None:
+        class Routed:
+            async def entry_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=2e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                    router="dflow",
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=2.5e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=300_000_000,
+                    router="okx",
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Routed())
+            raw = migrate(
+                poolId="POOL",
+                tokensInPool=1_000_000.0,
+                quoteInPool=40.0,
+                virtualQuoteInPool=0.0,
+                poolFeeRate=0.003,
+                solRouteFeeRate=0.003,
+            )
+            lane.handle_raw(json.dumps(raw))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            await asyncio.sleep(0.15)
+            lane.close_due(1_060_100)
+            await asyncio.sleep(0.15)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            exit_row = next(row for row in rows if row["kind"] == "exit")
+            self.assertTrue(exit_row["direct"]["ok"])
+            self.assertEqual(
+                exit_row["direct"]["source"], "pump-amm-reserves"
+            )
+            self.assertEqual(exit_row["direct"]["side"], "sell")
+            self.assertIn("route", exit_row)
+            self.assertEqual(exit_row["route"]["side"], "sell")
+            self.assertEqual(
+                exit_row["route"]["aggregator_router"], "okx"
+            )
+            self.assertNotIn("MINT", lane._direct_snapshots)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_entry_without_pool_reserves_is_marked_unknown(self) -> None:
+        class Routed:
+            async def entry_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                    router="okx",
+                )
+
+            async def sell_quote_raw(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=1,
+                    out_amount=1,
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Routed())
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            await asyncio.sleep(0.15)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            entry = next(row for row in rows if row["kind"] == "entry")
+            self.assertFalse(entry["direct"]["ok"])
+            self.assertNotIn("route", entry)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+
 if __name__ == "__main__":
     unittest.main()

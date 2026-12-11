@@ -22,6 +22,7 @@ from execution_cost_spike import (  # noqa: E402
     format_report,
     quote_diagnostics,
     reserve_impacts,
+    route_diagnostics,
     summarize,
 )
 
@@ -167,6 +168,61 @@ class SummarizeTests(unittest.TestCase):
         summary = summarize([], [], CostConfig())
         self.assertEqual(summary["n"], 0)
         self.assertEqual(format_report(summary), "no usable trades")
+
+
+class RouteDiagnosticsTests(unittest.TestCase):
+    def test_edge_sign_and_aggregation(self) -> None:
+        quotes = [
+            {
+                "route": {
+                    "side": "buy",
+                    "aggregator_router": "dflow",
+                    "aggregator_edge_pct": 0.5,
+                },
+                "direct": {"age_ms": 120, "fee_rate": 0.003},
+            },
+            {
+                "route": {
+                    "side": "buy",
+                    "aggregator_router": "okx",
+                    "aggregator_edge_pct": -1.0,
+                },
+                "direct": {"age_ms": 200, "fee_rate": 0.0125},
+            },
+            {
+                "route": {
+                    "side": "sell",
+                    "aggregator_router": "dflow",
+                    "aggregator_edge_pct": 0.2,
+                },
+                "direct": {"age_ms": 130, "fee_rate": 0.003},
+            },
+            {"direct": {"ok": False}},
+            {"route": {"side": "buy"}},
+        ]
+        routes = route_diagnostics(quotes)
+        self.assertEqual(routes["buy"]["n"], 2)
+        self.assertAlmostEqual(routes["buy"]["edge_p50_pct"], -0.25)
+        self.assertAlmostEqual(routes["buy"]["aggregator_win_rate"], 0.5)
+        self.assertEqual(routes["sell"]["n"], 1)
+        self.assertAlmostEqual(routes["direct_fee_rate_p50"], 0.003)
+        self.assertAlmostEqual(routes["direct_age_ms_p50"], 130)
+
+    def test_report_prints_the_route_block(self) -> None:
+        entry = quote("entry")
+        entry["route"] = {
+            "side": "buy",
+            "aggregator_router": "dflow",
+            "aggregator_edge_pct": 0.4,
+        }
+        entry["direct"] = {"age_ms": 150, "fee_rate": 0.003}
+        summary = summarize(
+            [trade(pnl=0.0)], [entry, quote("exit")], CostConfig()
+        )
+        report = format_report(summary)
+        self.assertIn("route measurement", report)
+        self.assertIn("buy edge p10/50/90", report)
+        self.assertIn("direct pool fee p50", report)
 
 
 if __name__ == "__main__":

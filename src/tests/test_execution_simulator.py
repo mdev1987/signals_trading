@@ -13,6 +13,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from execution_simulator import ExecutionSimulator, WSOL_MINT, run_orders, snapshot_from_event  # noqa: E402
+from execution_simulator import direct_buy_quote, direct_sell_quote  # noqa: E402
 
 
 def event(
@@ -670,6 +671,116 @@ class PoolCoverageTests(unittest.TestCase):
                 self.assertEqual(
                     result.reason, "unsupported_concentrated_liquidity"
                 )
+
+
+class DirectQuoteTests(unittest.TestCase):
+    """The lane's point-in-time direct quote must match the simulator's fill."""
+
+    def make_simulator(self, events: list[dict]) -> tuple[ExecutionSimulator, tempfile.TemporaryDirectory]:
+        temp = tempfile.TemporaryDirectory()
+        path = Path(temp.name) / "events.jsonl"
+        path.write_text(
+            "\n".join(json.dumps(item) for item in events) + "\n",
+            encoding="utf-8",
+        )
+        return ExecutionSimulator(path), temp
+
+    def test_buy_matches_simulator_fill(self) -> None:
+        raw = event(
+            100,
+            pool="pump-amm",
+            token_reserve=1_000_000.0,
+            quote_reserve=100.0,
+            fee_rate=0.003,
+        )
+        simulator, temp = self.make_simulator([raw])
+        self.addCleanup(temp.cleanup)
+        filled = simulator.execute(
+            order_id="buy",
+            timestamp_ms=101,
+            mint="mint-1",
+            pool_id="pool-1",
+            side="buy",
+            amount=0.1,
+        )
+        self.assertEqual(filled.status, "filled")
+        snapshot = snapshot_from_event(raw)
+        assert snapshot is not None
+        assert snapshot.token_reserve is not None
+        assert snapshot.quote_reserve is not None
+        assert snapshot.fee_rate is not None
+        direct = direct_buy_quote(
+            snapshot.token_reserve,
+            snapshot.quote_reserve,
+            snapshot.fee_rate,
+            0.1,
+        )
+        self.assertAlmostEqual(direct["token_out"], filled.token_amount)
+        self.assertAlmostEqual(
+            direct["average_price_sol"],
+            filled.average_price_quote_per_token,
+        )
+        self.assertAlmostEqual(
+            direct["price_impact_bps"], filled.price_impact_bps
+        )
+
+    def test_sell_matches_simulator_fill(self) -> None:
+        raw = event(
+            100,
+            pool="pump-amm",
+            token_reserve=1_000_000.0,
+            quote_reserve=100.0,
+            fee_rate=0.003,
+        )
+        simulator, temp = self.make_simulator([raw])
+        self.addCleanup(temp.cleanup)
+        filled = simulator.execute(
+            order_id="sell",
+            timestamp_ms=101,
+            mint="mint-1",
+            pool_id="pool-1",
+            side="sell",
+            amount=1_000.0,
+        )
+        self.assertEqual(filled.status, "filled")
+        snapshot = snapshot_from_event(raw)
+        assert snapshot is not None
+        assert snapshot.token_reserve is not None
+        assert snapshot.quote_reserve is not None
+        assert snapshot.fee_rate is not None
+        direct = direct_sell_quote(
+            snapshot.token_reserve,
+            snapshot.quote_reserve,
+            snapshot.fee_rate,
+            1_000.0,
+        )
+        self.assertAlmostEqual(direct["quote_net_sol"], filled.quote_net)
+        self.assertAlmostEqual(
+            direct["average_price_sol"],
+            filled.average_price_quote_per_token,
+        )
+        self.assertAlmostEqual(
+            direct["price_impact_bps"], filled.price_impact_bps
+        )
+
+    def test_direct_round_trip_costs_more_than_zero(self) -> None:
+        token_reserve, quote_reserve, fee = 1_000_000.0, 100.0, 0.003
+        buy = direct_buy_quote(token_reserve, quote_reserve, fee, 0.1)
+        token_after = token_reserve - buy["token_out"]
+        quote_after = quote_reserve + buy["quote_net_sol"]
+        sell = direct_sell_quote(
+            token_after, quote_after, fee, buy["token_out"]
+        )
+        self.assertGreater(sell["quote_net_sol"], 0.0)
+        self.assertLess(sell["quote_net_sol"], 0.1)
+
+    def test_invalid_inputs_raise(self) -> None:
+        with self.assertRaises(ValueError):
+            direct_buy_quote(0.0, 100.0, 0.003, 0.1)
+        with self.assertRaises(ValueError):
+            direct_buy_quote(1_000.0, 100.0, 1.5, 0.1)
+        with self.assertRaises(ValueError):
+            direct_sell_quote(1_000.0, 100.0, 0.003, 1_000.0)
 
 
 if __name__ == "__main__":

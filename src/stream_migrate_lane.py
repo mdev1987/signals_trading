@@ -71,6 +71,11 @@ from paper_bot.execution import (
 from paper_bot.models import FillQuote
 from paper_bot.notifier import TelegramReporter
 from paper_bot.quotes import JupiterQuoteProvider
+from execution_simulator import (
+    direct_buy_quote,
+    direct_sell_quote,
+    snapshot_from_event,
+)
 
 try:  # the repo already depends on orjson; keep a stdlib fallback for tests
     import orjson
@@ -796,6 +801,10 @@ class StreamMigrateLane:
         self.prints: dict[str, deque[tuple[int, float]]] = defaultdict(
             lambda: deque(maxlen=MAX_PRINT_HISTORY)
         )
+        # Paper-only route measurement: the latest direct pool snapshot for a
+        # candidate mint. Kept out of state and bounded to candidates; it is
+        # written into the quote row, never used to make a decision.
+        self._direct_snapshots: dict[str, Any] = {}
         self.trades: list[dict[str, Any]] = []
         self.seen_trades: set[tuple[str, int]] = set()
         self.skips: dict[str, int] = defaultdict(int)
@@ -1496,6 +1505,7 @@ class StreamMigrateLane:
         )
         self.pending[mint] = pending
         self.candidates_seen += 1
+        self._capture_direct_snapshot(event)
         LOGGER.info(
             "candidate %s  %s  liq=%.1f SOL  mcap=%s",
             mint,
@@ -1510,6 +1520,7 @@ class StreamMigrateLane:
         px = to_float(event.get("priceSol"))
         if not mint or not isinstance(ts, int) or px is None or px <= 0:
             return
+        self._capture_direct_snapshot(event)
 
         position = self.positions.get(mint)
         if position is not None:
@@ -1554,6 +1565,7 @@ class StreamMigrateLane:
                 # Abandon the mint rather than quote into the dump.
                 self.skips["first_print_too_small"] += 1
                 self.pending.pop(mint, None)
+                self._direct_snapshots.pop(mint, None)
                 LOGGER.info(
                     "skip      %s  first buy %.3f SOL < %.2f SOL gate",
                     mint,
@@ -2848,6 +2860,7 @@ class StreamMigrateLane:
             return
         if self.pending.pop(pending.mint, None) is not None:
             self.skips["entry_window_expired"] += 1
+            self._direct_snapshots.pop(pending.mint, None)
             LOGGER.info("skip      %s  entry window expired", pending.mint)
 
     def _close(
@@ -2978,16 +2991,145 @@ class StreamMigrateLane:
         with self.marks_path.open("a", encoding="utf-8") as handle:
             handle.write(_dumps(row) + "\n")
 
+    def _capture_direct_snapshot(self, event: dict[str, Any]) -> None:
+        """Keep the latest direct pool state for a candidate mint.
+
+        Paper-only and measurement-only. The event is the same PumpAPI payload
+        the lane already parses, so this adds no request and no state. A
+        non-WSOL or unsupported pool is dropped rather than approximated.
+        """
+        if self.config.mode != "paper":
+            return
+        mint = str(event.get("mint") or "").strip()
+        if not mint:
+            return
+        if mint not in self._direct_snapshots and mint not in self.pending:
+            return
+        snapshot = snapshot_from_event(event)
+        if (
+            snapshot is None
+            or snapshot.unsupported_reason is not None
+            or snapshot.quote_mint != WSOL_MINT
+        ):
+            return
+        if (
+            len(self._direct_snapshots) >= 4096
+            and mint not in self._direct_snapshots
+        ):
+            # Bound memory on a long run: evict the oldest candidate, which is
+            # the least likely to still be inside its entry window.
+            self._direct_snapshots.pop(next(iter(self._direct_snapshots)))
+        self._direct_snapshots[mint] = snapshot
+
+    def _direct_row(
+        self, mint: str, *, notional_sol: float | None, token_in: float | None
+    ) -> dict[str, Any]:
+        """Direct pump-amm quote for the same size as the aggregator quote."""
+        snapshot = self._direct_snapshots.get(mint)
+        if snapshot is None:
+            return {"ok": False, "error": "no_direct_snapshot"}
+        common = {
+            "source": f"{snapshot.pool}-reserves",
+            "pool": snapshot.pool,
+            "pool_id": snapshot.pool_id,
+            "reserve_model": snapshot.reserve_model,
+            "token_reserve": snapshot.token_reserve,
+            "quote_reserve": snapshot.quote_reserve,
+            "fee_rate": snapshot.fee_rate,
+            "snapshot_ts": snapshot.timestamp_ms,
+        }
+        try:
+            if notional_sol is not None:
+                quote = direct_buy_quote(
+                    snapshot.token_reserve,
+                    snapshot.quote_reserve,
+                    snapshot.fee_rate,
+                    notional_sol,
+                    snapshot.quote_price_sol or 1.0,
+                )
+                common.update(
+                    {
+                        "ok": True,
+                        "side": "buy",
+                        "price_sol": quote["average_price_sol"],
+                        "spot_price_sol": quote["spot_price_sol"],
+                        "price_impact_pct": quote["price_impact_bps"] / 100.0,
+                        "out_amount": quote["token_out"],
+                    }
+                )
+            else:
+                assert token_in is not None
+                quote = direct_sell_quote(
+                    snapshot.token_reserve,
+                    snapshot.quote_reserve,
+                    snapshot.fee_rate,
+                    token_in,
+                    snapshot.quote_price_sol or 1.0,
+                )
+                common.update(
+                    {
+                        "ok": True,
+                        "side": "sell",
+                        "price_sol": quote["average_price_sol"],
+                        "spot_price_sol": quote["spot_price_sol"],
+                        "price_impact_pct": quote["price_impact_bps"] / 100.0,
+                        "out_sol": quote["quote_net_sol"],
+                    }
+                )
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"direct_quote_invalid: {exc}"}
+        return common
+
+    def _route_row(
+        self,
+        side: str,
+        aggregator: dict[str, Any],
+        direct: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Compare an aggregator quote with the direct pool quote.
+
+        ``aggregator_edge_pct`` is positive when the aggregator route is better
+        than the direct pool: cheaper on a buy, richer on a sell.
+        """
+        if not aggregator.get("ok") or not direct.get("ok"):
+            return None
+        agg_price = aggregator.get("price_sol")
+        direct_price = direct.get("price_sol")
+        if not agg_price or not direct_price or agg_price <= 0:
+            return None
+        if side == "buy":
+            edge = (direct_price - agg_price) / direct_price * 100.0
+        else:
+            edge = (agg_price - direct_price) / direct_price * 100.0
+        return {
+            "side": side,
+            "aggregator_router": aggregator.get("router"),
+            "aggregator_price_sol": agg_price,
+            "direct_price_sol": direct_price,
+            "aggregator_edge_pct": edge,
+            "aggregator_impact_pct": aggregator.get("price_impact_pct"),
+            "direct_impact_pct": direct.get("price_impact_pct"),
+        }
+
     async def _quote_entry(
         self, mint: str, entry_ts: int, notional_sol: float
     ) -> dict[str, Any]:
+        quoted_at = int(time.time() * 1000)
         row: dict[str, Any] = {
             "kind": "entry",
             "mint": mint,
             "entry_ts": entry_ts,
             "notional_sol": notional_sol,
-            "quoted_at": int(time.time() * 1000),
+            "quoted_at": quoted_at,
         }
+        direct = self._direct_row(
+            mint, notional_sol=notional_sol, token_in=None
+        )
+        if direct.get("ok"):
+            direct["age_ms"] = max(
+                0, quoted_at - int(direct["snapshot_ts"])
+            )
+        row["direct"] = direct
         started = time.monotonic()
         try:
             assert self.quotes is not None
@@ -3021,6 +3163,9 @@ class StreamMigrateLane:
                 }
             )
             self.quote_ok["entry"] += 1
+        route = self._route_row("buy", row, direct)
+        if route is not None:
+            row["route"] = route
         self._append_quote(row)
         return row
 
@@ -3055,6 +3200,24 @@ class StreamMigrateLane:
             self.quote_errors["roundtrip"] += 1
             self._append_quote(row)
             return row
+        entry_price = entry_row.get("price_sol") if entry_row else None
+        token_in = (
+            position.notional_sol / float(entry_price)
+            if entry_price
+            else None
+        )
+        direct = (
+            self._direct_row(
+                position.mint, notional_sol=None, token_in=token_in
+            )
+            if token_in
+            else {"ok": False, "error": "no_entry_token_amount"}
+        )
+        if direct.get("ok"):
+            direct["age_ms"] = max(
+                0, int(row["quoted_at"]) - int(direct["snapshot_ts"])
+            )
+        row["direct"] = direct
         started = time.monotonic()
         try:
             assert self.quotes is not None
@@ -3100,6 +3263,9 @@ class StreamMigrateLane:
                 }
             )
             self.quote_ok["roundtrip"] += 1
+        route = self._route_row("sell", row, direct)
+        if route is not None:
+            row["route"] = route
         self._append_quote(row)
         return row
 
@@ -3115,6 +3281,14 @@ class StreamMigrateLane:
         }
         size_tokens = position.notional_sol / position.entry_px
         amount_raw = position.entry_out_amount
+        direct = self._direct_row(
+            position.mint, notional_sol=None, token_in=size_tokens
+        )
+        if direct.get("ok"):
+            direct["age_ms"] = max(
+                0, int(row["quoted_at"]) - int(direct["snapshot_ts"])
+            )
+        row["direct"] = direct
         started = time.monotonic()
         quote = None
         last_exc: Exception | None = None
@@ -3176,7 +3350,11 @@ class StreamMigrateLane:
                 }
             )
             self.quote_ok["exit"] += 1
+        route = self._route_row("sell", row, direct)
+        if route is not None:
+            row["route"] = route
         self._append_quote(row)
+        self._direct_snapshots.pop(position.mint, None)
         return row
 
     # -- notifications ----------------------------------------------------

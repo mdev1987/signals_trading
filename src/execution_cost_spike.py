@@ -235,6 +235,57 @@ def quote_diagnostics(
     }
 
 
+def route_diagnostics(quotes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compare each aggregator quote with the direct pump-amm quote.
+
+    ``aggregator_edge_pct`` is positive when the aggregator is better than the
+    direct pool (cheaper buy, richer sell). The direct quote is computed from
+    the pool reserves the feed already delivered, so this measures routing and
+    latency, not a fill.
+    """
+    edges: dict[str, list[float]] = {"buy": [], "sell": []}
+    ages: list[float] = []
+    fee_rates: list[float] = []
+    routers: dict[str, int] = {}
+    for row in quotes:
+        route = row.get("route")
+        direct = row.get("direct")
+        if not isinstance(route, dict) or not isinstance(direct, dict):
+            continue
+        side = str(route.get("side") or "")
+        edge = route.get("aggregator_edge_pct")
+        if side not in edges or edge is None:
+            continue
+        edges[side].append(float(edge))
+        key = f"{side}:{route.get('aggregator_router') or 'unknown'}"
+        routers[key] = routers.get(key, 0) + 1
+        if direct.get("age_ms") is not None:
+            ages.append(float(direct["age_ms"]))
+        if direct.get("fee_rate") is not None:
+            fee_rates.append(float(direct["fee_rate"]))
+
+    def block(values: list[float]) -> dict[str, Any]:
+        if not values:
+            return {"n": 0}
+        return {
+            "n": len(values),
+            "edge_p10_pct": _percentile(values, 0.1),
+            "edge_p50_pct": _median(values),
+            "edge_p90_pct": _percentile(values, 0.9),
+            "aggregator_win_rate": (
+                sum(1 for value in values if value > 0.0) / len(values)
+            ),
+        }
+
+    return {
+        "buy": block(edges["buy"]),
+        "sell": block(edges["sell"]),
+        "direct_age_ms_p50": _median(ages),
+        "direct_fee_rate_p50": _median(fee_rates),
+        "routers": routers,
+    }
+
+
 def summarize(
     trades: list[dict[str, Any]],
     quotes: list[dict[str, Any]],
@@ -243,7 +294,11 @@ def summarize(
     rows = [row for row in (decompose(t, config) for t in trades) if row["usable"]]
     quote_summary = quote_diagnostics(trades, quotes, config.notional_sol)
     if not rows:
-        return {"n": 0, "quotes": quote_summary}
+        return {
+            "n": 0,
+            "quotes": quote_summary,
+            "routes": route_diagnostics(quotes),
+        }
 
     n = len(rows)
     gross_sum = sum(row["gross_return"] for row in rows)
@@ -302,6 +357,7 @@ def summarize(
             "per_side_with_rent": round_trip_with_rent / 2.0,
         },
         "quotes": quote_summary,
+        "routes": route_diagnostics(quotes),
         "verdict": {
             "explicit_under_1_5_per_side": explicit_side <= 0.015,
             "all_in_under_1_5_per_side": round_trip_with_rent / 2.0 <= 0.015,
@@ -388,16 +444,55 @@ def format_report(summary: dict[str, Any]) -> str:
         f"  quote-marked PnL        : {_sol(quotes['quote_marked_pnl_sol'])} SOL"
         f"  (recorded {_sol(summary['paper']['pnl_sol'])})",
         "",
-        "verdict",
-        f"  explicit < 1.5 %/side   : "
-        f"{'PASS' if verdict['explicit_under_1_5_per_side'] else 'FAIL'}",
-        f"  all-in  < 1.5 %/side    : "
-        f"{'PASS' if verdict['all_in_under_1_5_per_side'] else 'FAIL'}",
-        f"  gross > explicit cost   : "
-        f"{'PASS' if verdict['gross_above_explicit'] else 'FAIL'}",
-        f"  quotes behave like fills: "
-        f"{'yes' if verdict['quote_marked_matches_paper'] else 'NO'}",
     ]
+    routes = summary.get("routes") or {}
+    buy = routes.get("buy") or {"n": 0}
+    sell = routes.get("sell") or {"n": 0}
+    lines.append("route measurement (aggregator vs direct pump-amm)")
+    if buy.get("n"):
+        lines.append(
+            f"  buy edge p10/50/90      : "
+            f"{buy['edge_p10_pct']:+.3f}% / {buy['edge_p50_pct']:+.3f}% / "
+            f"{buy['edge_p90_pct']:+.3f}%  "
+            f"(aggregator wins {buy['aggregator_win_rate'] * 100:.0f}% of "
+            f"{buy['n']})"
+        )
+    else:
+        lines.append("  buy                     : no direct quotes recorded")
+    if sell.get("n"):
+        lines.append(
+            f"  sell edge p10/50/90     : "
+            f"{sell['edge_p10_pct']:+.3f}% / {sell['edge_p50_pct']:+.3f}% / "
+            f"{sell['edge_p90_pct']:+.3f}%  "
+            f"(aggregator wins {sell['aggregator_win_rate'] * 100:.0f}% of "
+            f"{sell['n']})"
+        )
+    else:
+        lines.append("  sell                    : no direct quotes recorded")
+    if routes.get("direct_fee_rate_p50") is not None:
+        lines.append(
+            f"  direct pool fee p50     : "
+            f"{routes['direct_fee_rate_p50'] * 100:.2f}%/side"
+        )
+    if routes.get("direct_age_ms_p50") is not None:
+        lines.append(
+            f"  pool snapshot age p50   : "
+            f"{routes['direct_age_ms_p50']:.0f} ms"
+        )
+    lines.extend(
+        [
+            "",
+            "verdict",
+            f"  explicit < 1.5 %/side   : "
+            f"{'PASS' if verdict['explicit_under_1_5_per_side'] else 'FAIL'}",
+            f"  all-in  < 1.5 %/side    : "
+            f"{'PASS' if verdict['all_in_under_1_5_per_side'] else 'FAIL'}",
+            f"  gross > explicit cost   : "
+            f"{'PASS' if verdict['gross_above_explicit'] else 'FAIL'}",
+            f"  quotes behave like fills: "
+            f"{'yes' if verdict['quote_marked_matches_paper'] else 'NO'}",
+        ]
+    )
     return "\n".join(lines)
 
 
