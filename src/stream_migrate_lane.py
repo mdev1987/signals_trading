@@ -58,6 +58,8 @@ import httpx
 import websockets
 
 from paper_bot.execution import (
+    ATA_RENT_SOL,
+    NETWORK_FEE_SOL,
     LiveExecutionConfig,
     LiveExecutionError,
     LiveFill,
@@ -261,6 +263,9 @@ class LaneConfig:
     # larger than this.
     live_wallet_drift_sol: float = 0.05
     live_reconcile_interval_s: float = 300.0
+    # Hard ceiling on priority fee + Jito tip + network fee per transaction.
+    # The canary pins it to 2.5 % of its 0.1 SOL notional.
+    live_max_fee_sol: float = 0.01
     # Console status block cadence in seconds (0 disables). It only prints;
     # it never affects entries, exits or the sample.
     status_every_s: float = 300.0
@@ -283,6 +288,7 @@ STRATEGY_KEYS: tuple[str, ...] = (
     "min_notional_sol",
     "min_first_print_sol",
     "notional_sol",
+    "starting_sol",
     "fee",
     "max_open",
     "quote_checks",
@@ -310,6 +316,7 @@ LIVE_STRATEGY_KEYS: tuple[str, ...] = (
     "live_stop_close_s",
     "live_wallet_drift_sol",
     "live_reconcile_interval_s",
+    "live_max_fee_sol",
 )
 
 
@@ -323,19 +330,25 @@ LIVE_STRATEGY_KEYS: tuple[str, ...] = (
 # ``apply_preset`` refuses the preset until both are supplied on the CLI.
 CANARY_V8: dict[str, Any] = {
     "mode": "live",
+    "url": DEFAULT_URL,
     "min_liquidity_sol": 30.0,
     "allowed_pools": frozenset({"pump-amm"}),
     "horizon_s": 30.0,
+    "tick_ms": 250,
     "freshness_ms": 60_000,
     "entry_window_ms": 5_000,
     "entry_deadline_ms": 150,
     "min_notional_sol": 0.01,
     "min_first_print_sol": 0.5,
     "notional_sol": 0.1,
+    "starting_sol": 0.4,
     "fee": 0.0125,
     "max_open": 1,
     "quote_checks": True,
     "entry_quote_required": True,
+    "quote_slippage_bps": 50,
+    "quote_max_slippage_bps": 100,
+    "quote_timeout_s": 8.0,
     "max_entry_price_impact_pct": 25.0,
     "max_entry_price_gap": 3.0,
     "live_max_notional_sol": 0.1,
@@ -350,6 +363,7 @@ CANARY_V8: dict[str, Any] = {
     "live_stop_close_s": 30.0,
     "live_wallet_drift_sol": 0.05,
     "live_reconcile_interval_s": 300.0,
+    "live_max_fee_sol": 0.0025,
 }
 
 
@@ -394,6 +408,8 @@ class Position:
     entry_signature: str | None = None
     entry_fee_sol: float = 0.0
     entry_fee_known: bool = False
+    entry_rent_sol: float = 0.0
+    entry_rent_known: bool = False
     entry_sign_ms: int | None = None
     entry_broadcast_ms: int | None = None
     entry_fill_ratio: float | None = None
@@ -942,6 +958,10 @@ class StreamMigrateLane:
                 exit_signature=row.get("signature"),
                 exit_ts=exit_at or int(time.time() * 1000),
                 reason="resume_confirmed",
+                exit_fee_sol=float(row.get("fee_sol") or 0.0),
+                exit_fee_known=bool(row.get("fee_known")),
+                exit_rent_sol=float(row.get("rent_sol") or 0.0),
+                exit_rent_known=bool(row.get("rent_known")),
             )
         for mint, row in confirmed_entries.items():
             if mint in self.positions:
@@ -990,6 +1010,8 @@ class StreamMigrateLane:
                 entry_signature=signature,
                 entry_fee_sol=float(row.get("fee_sol") or 0.0),
                 entry_fee_known=bool(row.get("fee_known")),
+                entry_rent_sol=float(row.get("rent_sol") or 0.0),
+                entry_rent_known=bool(row.get("rent_known")),
                 entry_sign_ms=row.get("sign_ms"),
                 entry_broadcast_ms=row.get("broadcast_ms"),
                 entry_fill_ratio=row.get("fill_ratio"),
@@ -1029,7 +1051,35 @@ class StreamMigrateLane:
             if key == "allowed_pools":
                 value = sorted(value)
             config[key] = value
+        if self.config.mode == "live":
+            config.update(self._live_environment_fingerprint())
         return config
+
+    def _live_environment_fingerprint(self) -> dict[str, Any]:
+        """Execution-provider and wallet identity that is not a CLI field.
+
+        These come from ``.env``. A resume with a different signer would let an
+        old position and intent journal be claimed by another wallet, so they
+        belong to the run identity. The private key is never included.
+        """
+        config = getattr(self, "live_config", None)
+        if config is None:
+            return {}
+        signer: str | None = None
+        if self.live is not None:
+            try:
+                signer = getattr(self.live, "public_key", None)
+            except LiveExecutionError:
+                # The executor validates the key at startup; an unusable key is
+                # recorded as unknown and the startup check will fail.
+                signer = None
+        return {
+            "live_base_url": config.base_url,
+            "live_allowlist": sorted(config.allowlist),
+            "live_timeout_s": config.timeout_s,
+            "live_retries": config.retries,
+            "live_signer": signer,
+        }
 
     def _check_strategy(self, payload: dict[str, Any]) -> None:
         """Refuse to resume a sample produced by a different strategy.
@@ -1120,6 +1170,30 @@ class StreamMigrateLane:
                     return True
                 if int(stats.get("open") or 0) > 0:
                     return True
+                if int(stats.get("pending") or 0) > 0:
+                    return True
+                # A run that observed candidates but never closed a trade is
+                # still research history: its gate counters and skip counts
+                # belong to a specific strategy.
+                if int(stats.get("first_print_accepted") or 0) > 0:
+                    return True
+                if int(stats.get("migrations_seen") or 0) > 0:
+                    return True
+                if any(
+                    int(count or 0) > 0
+                    for count in (stats.get("skips") or {}).values()
+                ):
+                    return True
+                if float(stats.get("filter_credits_spent") or 0) > 0:
+                    return True
+                if int(stats.get("cabalspy_calls") or 0) > 0:
+                    return True
+                for key in ("quotes_ok", "quotes_failed"):
+                    if any(
+                        int(count or 0) > 0
+                        for count in (stats.get(key) or {}).values()
+                    ):
+                        return True
             except (TypeError, ValueError):
                 return True
         return False
@@ -1266,6 +1340,7 @@ class StreamMigrateLane:
                 "min_liquidity_sol": self.config.min_liquidity_sol,
                 "allowed_pools": sorted(self.config.allowed_pools),
                 "horizon_ms": self.config.horizon_ms,
+                "tick_ms": self.config.tick_ms,
                 "freshness_ms": self.config.freshness_ms,
                 "entry_window_ms": self.config.entry_window_ms,
                 "entry_deadline_ms": self.config.entry_deadline_ms,
@@ -1586,7 +1661,25 @@ class StreamMigrateLane:
             LOGGER.warning("live balance check failed: %s", exc.reason)
             return False
         self._live_balance = balance
-        return balance >= notional_sol + self.config.live_min_sol_reserve
+        return balance >= self._live_entry_requirement(notional_sol)
+
+    def _live_entry_requirement(self, notional_sol: float) -> float:
+        """SOL needed to enter and still honour the reserve.
+
+        The old check covered only notional + reserve, so a large priority fee,
+        tip or the rent for a new token account could eat into the reserve that
+        is supposed to survive a bad day.
+        """
+        priority = int(self.config.live_priority_fee_lamports or 0) / 1e9
+        tip = int(self.config.live_jito_tip_lamports or 0) / 1e9
+        return (
+            notional_sol
+            + self.config.live_min_sol_reserve
+            + priority
+            + tip
+            + NETWORK_FEE_SOL
+            + ATA_RENT_SOL
+        )
 
     async def _refresh_live_balance(self) -> None:
         if self.live is None:
@@ -1610,6 +1703,7 @@ class StreamMigrateLane:
             else self.config.starting_sol
         )
         realised = 0.0
+        rent_flow = 0.0
         for trade in self.trades:
             if not trade.get("live"):
                 continue
@@ -1621,17 +1715,25 @@ class StreamMigrateLane:
             entry_cost = float(trade.get("entry_value_sol") or 0.0) + float(
                 trade.get("entry_fee_sol") or 0.0
             )
+            entry_rent = float(trade.get("entry_rent_sol") or 0.0)
+            exit_rent = float(trade.get("exit_rent_sol") or 0.0)
             if int(trade.get("entry_ts") or 0) >= self._started_at:
                 realised += exit_net - entry_cost
+                rent_flow += entry_rent + exit_rent
             else:
                 realised += exit_net
-        deployed = sum(
-            float(p.entry_value_sol or p.notional_sol)
-            + float(p.entry_fee_sol or 0.0)
-            for p in self.positions.values()
-            if p.entry_ts >= self._started_at
-        )
-        return start + realised - deployed
+                rent_flow += exit_rent
+        deployed = 0.0
+        for position in self.positions.values():
+            if position.entry_ts < self._started_at:
+                continue
+            deployed += float(position.entry_value_sol or position.notional_sol)
+            deployed += float(position.entry_fee_sol or 0.0)
+            # Rent locked in a still-open token account is spendable-wallet
+            # capital, not trading PnL. Keep it out of realised PnL but inside
+            # the wallet reconciliation.
+            rent_flow += float(position.entry_rent_sol or 0.0)
+        return start + realised - deployed - rent_flow
 
     async def _reconcile_wallet(self) -> None:
         """Compare the on-chain wallet with the live ledger and block on drift."""
@@ -1855,6 +1957,7 @@ class StreamMigrateLane:
                 "confirmed_deltas": dict(deltas),
             },
         )
+        tip = float(self.config.live_jito_tip_lamports or 0) / 1_000_000_000
         return LiveFill(
             price_sol=quote.price_sol,
             size=size,
@@ -1862,20 +1965,36 @@ class StreamMigrateLane:
             signature=str(signature or ""),
             quote=quote,
             latency_ms=prepared.latency_ms,
+            fee_sol=float(deltas.get("fee_sol") or 0.0) + tip,
+            fee_known=True,
+            rent_sol=float(deltas.get("rent_sol") or 0.0),
+            rent_known=bool(deltas.get("rent_known", False)),
             confirmed_at_ms=int(time.time() * 1000),
             fill_ratio=fill_ratio,
         )
 
-    async def _attach_fee(self, fill: LiveFill) -> LiveFill:
-        """Best-effort fee lookup; a failure leaves ``fee_sol`` at zero.
+    async def _attach_fee(self, fill: LiveFill, mint: str) -> LiveFill:
+        """Attach the executed fee and token-account rent.
 
-        A configured Jito tip is a transfer instruction, so ``meta.fee`` does
-        not include it. Add it explicitly; if the base fee lookup failed the
-        total is still marked unknown rather than understated as complete.
+        One ``getTransaction`` call yields both. A configured Jito tip is a
+        transfer instruction, so ``meta.fee`` does not include it; add it once.
+        Rent is signed: positive when an ATA was created (SOL locked), negative
+        when one was closed (refunded). If the transaction cannot be read, the
+        fee falls back to a best-effort lookup and rent stays unknown rather
+        than being guessed.
         """
         if self.live is None or not fill.signature:
             return fill
+        if fill.fee_known and fill.rent_known:
+            return fill
         tip = float(self.config.live_jito_tip_lamports or 0) / 1_000_000_000
+        deltas = await self.live.transaction_deltas(fill.signature, mint)
+        if deltas is not None and "fee_sol" in deltas:
+            fill.fee_sol = float(deltas["fee_sol"]) + tip
+            fill.fee_known = True
+            fill.rent_sol = float(deltas.get("rent_sol") or 0.0)
+            fill.rent_known = bool(deltas.get("rent_known", False))
+            return fill
         fee = await self.live.transaction_fee(fill.signature)
         if fee is not None:
             fill.fee_sol = fee + tip
@@ -1950,20 +2069,21 @@ class StreamMigrateLane:
             fill = await self.live.execute_prepared(
                 prepared, before_broadcast=self._journal_broadcast
             )
-            fill = await self._attach_fee(fill)
+            fill = await self._attach_fee(fill, prepared.mint)
         except LiveExecutionError as exc:
             ambiguous = exc.reason in {
                 "live_execute_timeout",
                 "live_execute_network",
                 "live_execute_json",
                 "live_missing_signature",
+                "live_missing_executed_amounts",
             }
             recovered: LiveFill | None = None
             state = "failed"
             if ambiguous:
                 state, recovered = await self._reconcile_broadcast(prepared)
                 if recovered is not None:
-                    recovered = await self._attach_fee(recovered)
+                    recovered = await self._attach_fee(recovered, prepared.mint)
             unresolved = {
                 "unknown",
                 "pending",
@@ -2040,6 +2160,8 @@ class StreamMigrateLane:
                 "value_sol": fill.value_sol,
                 "fee_sol": fill.fee_sol,
                 "fee_known": fill.fee_known,
+                "rent_sol": fill.rent_sol,
+                "rent_known": fill.rent_known,
                 "sign_ms": fill.sign_ms,
                 "broadcast_ms": fill.broadcast_ms,
                 "fill_ratio": fill.fill_ratio,
@@ -2081,6 +2203,8 @@ class StreamMigrateLane:
             entry_signature=fill.signature,
             entry_fee_sol=fill.fee_sol,
             entry_fee_known=fill.fee_known,
+            entry_rent_sol=fill.rent_sol,
+            entry_rent_known=fill.rent_known,
             entry_sign_ms=fill.sign_ms,
             entry_broadcast_ms=fill.broadcast_ms,
             entry_fill_ratio=fill.fill_ratio,
@@ -2090,7 +2214,9 @@ class StreamMigrateLane:
         self.positions[position.mint] = position
         self.prints[position.mint].append((fill_ts, fill.price_sol))
         if self._live_balance is not None:
-            self._live_balance -= fill.value_sol + fill.fee_sol
+            self._live_balance -= (
+                fill.value_sol + fill.fee_sol + fill.rent_sol
+            )
         self.persist_state()
         LOGGER.info(
             "live entry %s pool=%s liq=%.1f delay=%dms px=%.9g sig=%s",
@@ -2108,7 +2234,10 @@ class StreamMigrateLane:
                 open_count=len(self.positions),
                 max_open=self.config.max_open,
                 balance_before=(
-                    self._live_balance + fill.value_sol
+                    self._live_balance
+                    + fill.value_sol
+                    + fill.fee_sol
+                    + fill.rent_sol
                     if self._live_balance is not None
                     else None
                 ),
@@ -2191,6 +2320,8 @@ class StreamMigrateLane:
             reason=reason,
             exit_fee_sol=fill.fee_sol,
             exit_fee_known=fill.fee_known,
+            exit_rent_sol=fill.rent_sol,
+            exit_rent_known=fill.rent_known,
             exit_sign_ms=fill.sign_ms,
             exit_broadcast_ms=fill.broadcast_ms,
             exit_fill_ratio=fill.fill_ratio,
@@ -2249,6 +2380,8 @@ class StreamMigrateLane:
         reason: str,
         exit_fee_sol: float = 0.0,
         exit_fee_known: bool = False,
+        exit_rent_sol: float = 0.0,
+        exit_rent_known: bool = False,
         exit_sign_ms: int | None = None,
         exit_broadcast_ms: int | None = None,
         exit_fill_ratio: float | None = None,
@@ -2292,8 +2425,13 @@ class StreamMigrateLane:
             "exit_signature": exit_signature,
             "entry_fee_sol": entry_fee,
             "exit_fee_sol": float(exit_fee_sol or 0.0),
+            "entry_rent_sol": float(position.entry_rent_sol or 0.0),
+            "exit_rent_sol": float(exit_rent_sol or 0.0),
             "fees_sol": fees_sol,
             "fees_known": position.entry_fee_known and exit_fee_known,
+            "rent_known": (
+                position.entry_rent_known and exit_rent_known
+            ),
             "entry_sign_ms": position.entry_sign_ms,
             "entry_broadcast_ms": position.entry_broadcast_ms,
             "entry_fill_ratio": position.entry_fill_ratio,
@@ -2315,7 +2453,9 @@ class StreamMigrateLane:
         ):
             self.live_blocked_reason = None
         if self._live_balance is not None:
-            self._live_balance += exit_net
+            # Rent is signed: a negative exit_rent is a refund, so subtracting
+            # it credits the wallet.
+            self._live_balance += exit_net - float(exit_rent_sol or 0.0)
         self.persist_state()
         LOGGER.info(
             "live exit %s reason=%s ret=%.1f%% pnl=%.4f SOL sig=%s",
@@ -2910,6 +3050,7 @@ class StreamMigrateLane:
             ),
             "skips": dict(self.skips),
             "first_print_accepted": self.first_print_accepted,
+            "migrations_seen": self.migrations_seen,
             "filter_credits_spent": (
                 self.recorder.credits_spent if self.recorder else 0.0
             ),
@@ -3057,6 +3198,7 @@ class StreamMigrateLane:
                 "min_notional_sol": self.config.min_notional_sol,
                 "min_first_print_sol": self.config.min_first_print_sol,
                 "notional_sol": self.config.notional_sol,
+                "starting_sol": self.config.starting_sol,
                 "fee": self.config.fee,
                 "record_filters": self.config.record_filters,
                 "cabalspy_sample": self.config.cabalspy_sample,
@@ -3066,11 +3208,15 @@ class StreamMigrateLane:
                     self.config.max_entry_price_impact_pct
                 ),
                 "max_entry_price_gap": self.config.max_entry_price_gap,
+                "quote_slippage_bps": self.config.quote_slippage_bps,
+                "quote_max_slippage_bps": self.config.quote_max_slippage_bps,
+                "quote_timeout_s": self.config.quote_timeout_s,
                 "live_max_notional_sol": self.config.live_max_notional_sol,
                 "live_min_sol_reserve": self.config.live_min_sol_reserve,
                 "live_max_daily_loss_sol": self.config.live_max_daily_loss_sol,
                 "live_slippage_bps": self.config.live_slippage_bps,
                 "live_max_slippage_bps": self.config.live_max_slippage_bps,
+                "live_max_fee_sol": self.config.live_max_fee_sol,
             },
             "stats": self.stats(),
             "updated_at": int(time.time() * 1000),
@@ -3318,6 +3464,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="comma-separated venues to trade (default: both v4 pools)",
     )
     parser.add_argument("--horizon-s", type=float, default=60.0)
+    parser.add_argument(
+        "--tick-ms",
+        type=int,
+        default=250,
+        help="exit-evaluation cadence; part of the strategy fingerprint",
+    )
     parser.add_argument("--freshness-ms", type=int, default=60_000)
     parser.add_argument("--entry-window-ms", type=int, default=5_000)
     parser.add_argument(
@@ -3445,6 +3597,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="seconds between wallet-vs-ledger reconciliation (0 = off)",
     )
     parser.add_argument(
+        "--live-max-fee-sol",
+        type=float,
+        default=0.01,
+        help="ceiling on priority fee + Jito tip + network fee per trade",
+    )
+    parser.add_argument(
         "--notify",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -3483,6 +3641,63 @@ def apply_preset(args: argparse.Namespace) -> None:
             "--preset canary-v8 requires an explicit "
             "--live-jito-tip-lamports (use 0 for no tip)"
         )
+
+
+def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
+    """Build the lane config from parsed flags.
+
+    Kept separate from :func:`main` so the canary preset can be tested as a
+    complete :class:`LaneConfig`, including the fields the shell flags set.
+    """
+    config = LaneConfig(
+        run_dir=args.run_dir,
+        url=args.url,
+        min_liquidity_sol=args.min_liquidity_sol,
+        allowed_pools=args.allowed_pools,
+        horizon_ms=int(args.horizon_s * 1000),
+        tick_ms=args.tick_ms,
+        freshness_ms=args.freshness_ms,
+        entry_window_ms=args.entry_window_ms,
+        entry_deadline_ms=args.entry_deadline_ms,
+        min_notional_sol=args.min_notional_sol,
+        min_first_print_sol=args.min_first_print_sol,
+        notional_sol=args.notional_sol,
+        starting_sol=args.starting_sol,
+        fee=args.fee,
+        max_open=args.max_open,
+        max_seconds=args.max_seconds,
+        record_filters=args.record_filters,
+        record_min_liquidity_sol=args.record_min_liquidity_sol,
+        cabalspy_sample=args.cabalspy_sample,
+        status_every_s=args.status_every_s,
+        filter_concurrency=args.filter_concurrency,
+        filter_timeout_s=args.filter_timeout_s,
+        quote_checks=args.quote_checks,
+        entry_quote_required=args.entry_quote_required,
+        quote_slippage_bps=args.quote_slippage_bps,
+        quote_max_slippage_bps=args.quote_max_slippage_bps,
+        quote_timeout_s=args.quote_timeout_s,
+        max_entry_price_impact_pct=args.max_entry_price_impact_pct,
+        max_entry_price_gap=args.max_entry_price_gap,
+        notify=args.notify,
+        mode=args.mode,
+        execute=args.execute,
+        allow_legacy_state=args.allow_legacy_state,
+        live_max_notional_sol=args.live_max_notional_sol,
+        live_min_sol_reserve=args.live_min_sol_reserve,
+        live_max_daily_loss_sol=args.live_max_daily_loss_sol,
+        live_slippage_bps=args.live_slippage_bps,
+        live_max_slippage_bps=args.live_max_slippage_bps,
+        live_priority_fee_lamports=args.live_priority_fee_lamports,
+        live_jito_tip_lamports=args.live_jito_tip_lamports,
+        live_close_retry_s=args.live_close_retry_s,
+        live_close_on_stop=args.live_close_on_stop,
+        live_stop_close_s=args.live_stop_close_s,
+        live_wallet_drift_sol=args.live_wallet_drift_sol,
+        live_reconcile_interval_s=args.live_reconcile_interval_s,
+        live_max_fee_sol=args.live_max_fee_sol,
+    )
+    return config
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3524,6 +3739,18 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--live-reconcile-interval-s must be >= 0")
         if args.live_stop_close_s <= 0:
             raise SystemExit("--live-stop-close-s must be positive")
+        if args.live_max_fee_sol <= 0:
+            raise SystemExit("--live-max-fee-sol must be positive")
+        fee_total = (
+            int(args.live_priority_fee_lamports or 0)
+            + int(args.live_jito_tip_lamports or 0)
+        ) / 1_000_000_000 + NETWORK_FEE_SOL
+        if fee_total > args.live_max_fee_sol:
+            raise SystemExit(
+                "priority fee + Jito tip + network fee "
+                f"({fee_total:.6f} SOL) exceeds --live-max-fee-sol "
+                f"({args.live_max_fee_sol:g} SOL)"
+            )
     if not 0.0 <= args.max_entry_price_impact_pct <= 100.0:
         raise SystemExit("--max-entry-price-impact-pct must be 0..100")
     if args.max_entry_price_gap < 0:
@@ -3541,52 +3768,7 @@ def main(argv: list[str] | None = None) -> int:
     # string, so keep that logger quiet regardless of --log-level.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
-    config = LaneConfig(
-        run_dir=args.run_dir,
-        url=args.url,
-        min_liquidity_sol=args.min_liquidity_sol,
-        allowed_pools=args.allowed_pools,
-        horizon_ms=int(args.horizon_s * 1000),
-        freshness_ms=args.freshness_ms,
-        entry_window_ms=args.entry_window_ms,
-        entry_deadline_ms=args.entry_deadline_ms,
-        min_notional_sol=args.min_notional_sol,
-        min_first_print_sol=args.min_first_print_sol,
-        notional_sol=args.notional_sol,
-        starting_sol=args.starting_sol,
-        fee=args.fee,
-        max_open=args.max_open,
-        max_seconds=args.max_seconds,
-        record_filters=args.record_filters,
-        record_min_liquidity_sol=args.record_min_liquidity_sol,
-        cabalspy_sample=args.cabalspy_sample,
-        status_every_s=args.status_every_s,
-        filter_concurrency=args.filter_concurrency,
-        filter_timeout_s=args.filter_timeout_s,
-        quote_checks=args.quote_checks,
-        entry_quote_required=args.entry_quote_required,
-        quote_slippage_bps=args.quote_slippage_bps,
-        quote_max_slippage_bps=args.quote_max_slippage_bps,
-        quote_timeout_s=args.quote_timeout_s,
-        max_entry_price_impact_pct=args.max_entry_price_impact_pct,
-        max_entry_price_gap=args.max_entry_price_gap,
-        notify=args.notify,
-        mode=args.mode,
-        execute=args.execute,
-        allow_legacy_state=args.allow_legacy_state,
-        live_max_notional_sol=args.live_max_notional_sol,
-        live_min_sol_reserve=args.live_min_sol_reserve,
-        live_max_daily_loss_sol=args.live_max_daily_loss_sol,
-        live_slippage_bps=args.live_slippage_bps,
-        live_max_slippage_bps=args.live_max_slippage_bps,
-        live_priority_fee_lamports=args.live_priority_fee_lamports,
-        live_jito_tip_lamports=args.live_jito_tip_lamports,
-        live_close_retry_s=args.live_close_retry_s,
-        live_close_on_stop=args.live_close_on_stop,
-        live_stop_close_s=args.live_stop_close_s,
-        live_wallet_drift_sol=args.live_wallet_drift_sol,
-        live_reconcile_interval_s=args.live_reconcile_interval_s,
-    )
+    config = lane_config_from_args(args)
     lane = StreamMigrateLane(config, env)
 
     async def runner() -> None:

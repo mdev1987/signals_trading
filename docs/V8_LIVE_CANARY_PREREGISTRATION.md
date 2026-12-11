@@ -57,6 +57,7 @@ pre-registration. The only change is paper → live execution.
 | slippage | 50 bps, ladder capped at 100 bps |
 | priority fee | explicit at launch, frozen in the run fingerprint |
 | Jito tip | explicit at launch (0 allowed), frozen in the run fingerprint |
+| priority + tip + network fee | **≤ 0.0025 SOL** per trade (`--live-max-fee-sol`) |
 | wallet drift alert / entry block | 0.05 SOL |
 | wallet reconcile interval | 300 s |
 | close on `SIGTERM` | on, 30 s deadline |
@@ -165,10 +166,12 @@ bash deploy/canary_v8.sh
 The preset sets the 0.1 SOL notional, `max_open 1`, the 0.15 SOL daily loss cap,
 the 30 s horizon, the 0.5 SOL first-print gate, the 150 ms deadline, the
 25 % / 3× entry guards, the 0.05 SOL wallet drift alert / entry block, the 300 s
-reconcile interval, and the 30 s close-on-stop deadline. It still requires
-`--execute` and `LIVE_TRADING_ENABLED=1`, and it refuses the default paper run
-directory and the frozen paper samples. Do not add the limits as loose CLI
-flags; a test pins `CANARY_V8` to this document so the preset cannot drift.
+reconcile interval, and the 30 s close-on-stop deadline. It also pins the whole
+experimental fingerprint — feed URL, 250 ms tick, quote checks and the 50/100
+bps quote ladder with its 8 s timeout — and a test fails if a fingerprint field
+is added without a pinned canary value. It still requires `--execute` and
+`LIVE_TRADING_ENABLED=1`, and it refuses the default paper run directory and
+the frozen paper samples. Do not add the limits as loose CLI flags.
 
 The priority fee and the Jito tip are deliberately **not** in `CANARY_V8`: the
 preregistration requires the fee to be chosen explicitly, so the preset refuses
@@ -178,3 +181,10 @@ to start until both `--live-priority-fee-lamports` and
 arguments, so a stray flag cannot weaken the reconciliation or shutdown
 contract. Whatever values are chosen are frozen in the run's strategy
 fingerprint and a later restart with different values is refused.
+
+The priority fee plus the Jito tip plus the base network fee must not exceed
+`--live-max-fee-sol`, pinned at **0.0025 SOL** (2.5 % of the 0.1 SOL notional).
+The startup check refuses a fee policy above that, and the entry preflight
+requires `notional + reserve + priority fee + tip + network fee + ATA rent`
+before it will send an order, so fixed costs can never dip into the 0.05 SOL
+reserve.

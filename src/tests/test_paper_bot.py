@@ -2889,7 +2889,9 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(fill.broadcast_ms)
         self.assertAlmostEqual(fill.fill_ratio or 0.0, 1_000_000_000 / 900_000_000)
 
-    async def test_buy_keeps_one_broadcast(self) -> None:
+    async def test_buy_without_both_executed_amounts_is_unresolved(self) -> None:
+        # A success response that omits outputAmountResult must not fall back
+        # to the prepared quote; the lane rebuilds it from chain deltas.
         client = _FakeHttpClient(
             [
                 self.order_response(),
@@ -2900,8 +2902,9 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         executor = self.executor(client)
-        fill = await executor.buy("MINT", 0.02)
-        self.assertEqual(fill.signature, "sig-buy")
+        with self.assertRaises(LiveExecutionError) as raised:
+            await executor.buy("MINT", 0.02)
+        self.assertEqual(raised.exception.reason, "live_missing_executed_amounts")
         self.assertEqual([call["method"] for call in client.calls], ["get", "post"])
 
     async def test_reconcile_classifies_the_broadcast(self) -> None:
@@ -3039,12 +3042,20 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
 
         pubkey = str(Keypair.from_base58_string(TEST_PRIVATE_KEY).pubkey())
         result = {
-            "transaction": {"message": {"accountKeys": [{"pubkey": pubkey}]}},
+            "transaction": {
+                "message": {
+                    "accountKeys": [
+                        {"pubkey": pubkey},
+                        {"pubkey": "pool"},
+                        {"pubkey": "ata"},
+                    ]
+                }
+            },
             "meta": {
                 "err": None,
                 "fee": 5_000,
-                "preBalances": [1_000_000_000],
-                "postBalances": [977_855_720],
+                "preBalances": [1_000_000_000, 0, 0],
+                "postBalances": [977_855_720, 0, 2_039_280],
                 "preTokenBalances": [],
                 "postTokenBalances": [
                     {
@@ -3078,17 +3089,112 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
             0.02,
         )
 
+    async def test_transaction_deltas_reads_actual_rent_from_balances(self) -> None:
+        # The rent comes from the account balance, not the ATA_RENT_SOL
+        # estimate: a different lamport value must be reported verbatim.
+        from solders.keypair import Keypair
+
+        pubkey = str(Keypair.from_base58_string(TEST_PRIVATE_KEY).pubkey())
+        result = {
+            "transaction": {
+                "message": {
+                    "accountKeys": [
+                        {"pubkey": pubkey},
+                        {"pubkey": "pool"},
+                        {"pubkey": "ata"},
+                    ]
+                }
+            },
+            "meta": {
+                "err": None,
+                "fee": 5_000,
+                "preBalances": [1_000_000_000, 0, 0],
+                "postBalances": [977_794_720, 0, 2_100_000],
+                "preTokenBalances": [],
+                "postTokenBalances": [
+                    {
+                        "mint": "MINT",
+                        "owner": pubkey,
+                        "accountIndex": 2,
+                        "uiTokenAmount": {"amount": "1000000"},
+                    }
+                ],
+            },
+        }
+        client = _FakeHttpClient(
+            [_FakeResponse(200, {"jsonrpc": "2.0", "id": 1, "result": result})]
+        )
+        executor = self.executor(
+            client, rpc_url="https://rpc.invalid", jito_tip_lamports=100_000
+        )
+        deltas = await executor.transaction_deltas("sig", "MINT")
+        assert deltas is not None
+        self.assertAlmostEqual(float(deltas["rent_sol"]), 0.0021)
+        self.assertTrue(bool(deltas["rent_known"]))
+
+    async def test_transaction_deltas_marks_rent_unknown_without_balances(
+        self,
+    ) -> None:
+        from solders.keypair import Keypair
+
+        pubkey = str(Keypair.from_base58_string(TEST_PRIVATE_KEY).pubkey())
+        result = {
+            "transaction": {
+                "message": {
+                    "accountKeys": [
+                        {"pubkey": pubkey},
+                        {"pubkey": "pool"},
+                        {"pubkey": "ata"},
+                    ]
+                }
+            },
+            "meta": {
+                "err": None,
+                "fee": 5_000,
+                "preBalances": [1_000_000_000, 0, 0],
+                "postBalances": [977_794_720, 0, 2_100_000],
+                "preTokenBalances": [],
+                "postTokenBalances": [
+                    {
+                        "mint": "MINT",
+                        "owner": pubkey,
+                        "accountIndex": 2,
+                        "uiTokenAmount": {"amount": "1000000"},
+                    }
+                ],
+            },
+        }
+        # Truncate the balance arrays below the token-account index: the signer
+        # balance is still there, so the trade is readable but rent is not.
+        result["meta"]["postBalances"] = [977_794_720, 0]
+        client = _FakeHttpClient(
+            [_FakeResponse(200, {"jsonrpc": "2.0", "id": 1, "result": result})]
+        )
+        executor = self.executor(client, rpc_url="https://rpc.invalid")
+        deltas = await executor.transaction_deltas("sig", "MINT")
+        assert deltas is not None
+        self.assertEqual(float(deltas["rent_sol"]), 0.0)
+        self.assertFalse(bool(deltas["rent_known"]))
+
     async def test_transaction_deltas_reports_a_closed_token_account(self) -> None:
         from solders.keypair import Keypair
 
         pubkey = str(Keypair.from_base58_string(TEST_PRIVATE_KEY).pubkey())
         result = {
-            "transaction": {"message": {"accountKeys": [{"pubkey": pubkey}]}},
+            "transaction": {
+                "message": {
+                    "accountKeys": [
+                        {"pubkey": pubkey},
+                        {"pubkey": "pool"},
+                        {"pubkey": "ata"},
+                    ]
+                }
+            },
             "meta": {
                 "err": None,
                 "fee": 5_000,
-                "preBalances": [1_000_000_000],
-                "postBalances": [1_031_934_275],
+                "preBalances": [1_000_000_000, 0, 2_039_280],
+                "postBalances": [1_031_934_275, 0, 0],
                 "preTokenBalances": [
                     {
                         "mint": "MINT",

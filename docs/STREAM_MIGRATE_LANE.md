@@ -798,3 +798,25 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   preset pins the safety envelope and refuses to start without an explicit
   priority fee and tip; the launcher no longer forwards arbitrary flags.
   Live trading remains disabled.
+* **2026-12-09 — third audit pass, execution accounting only.** A review of
+  `a6b717b` found three live-path gaps; all are closed without touching the v8
+  entry, horizon, fee, size or gates. (1) A successful execute response that
+  omits either `inputAmountResult` or `outputAmountResult` no longer falls back
+  to the prepared quote: it raises `live_missing_executed_amounts`, the lane
+  rebuilds the fill from the confirmed transaction's balance deltas, and an
+  unreadable transaction stays `confirmed_unverified` with entries blocked.
+  (2) Rent is now the actual lamport movement of the token accounts that
+  appeared or closed in the transaction, not a fixed estimate. It is kept out
+  of trade PnL but carried in the wallet ledger and in the in-memory balance,
+  so a newly created ATA does not look like a trading loss and a closed one
+  refunds correctly. (3) The entry preflight is
+  `notional + reserve + priority fee + tip + network fee + rent`, and
+  `--live-max-fee-sol` (canary: 0.0025 SOL, 2.5 % of notional) refuses a fee
+  policy that could eat the reserve. The live fingerprint also includes the
+  signer public key, mint allowlist, Jupiter base URL, HTTP timeout and retry
+  count, and `starting_sol` joined the paper fingerprint. The canary preset now
+  pins the complete `STRATEGY_KEYS` set, including `url`, `tick_ms` and the
+  quote settings, and a test fails if a fingerprint field is added without a
+  pinned canary value. Summary-only runs that observed candidates or counted
+  gate/skip activity are treated as history when `state.json` disappears.
+  Live trading remains disabled.

@@ -119,8 +119,14 @@ Routine sync:
   by `(mint, entry_ts)`, but two lanes on one signal still double the sample.
 - **A run directory belongs to one strategy.** `state.json` records a
   fingerprint of every setting that changes candidate acceptance, quoting,
-  entry timing or exit measurement. A resume with a different value is refused,
-  and a missing or unreadable `state.json` is refused when the directory already
-  has history. A pre-fingerprint run needs an audited `--allow-legacy-state`.
+  entry timing or exit measurement, plus the live signer and execution
+  provider. A resume with a different value is refused, and a missing or
+  unreadable `state.json` is refused when the directory already has history. A
+  pre-fingerprint run needs an audited `--allow-legacy-state`.
+- **A live fill is on-chain or unresolved.** The prepared quote is never a
+  fallback for executed amounts. If the response omits either side, the fill is
+  rebuilt from the confirmed transaction's balance deltas; if that cannot be
+  read, entries stay blocked. Fees, tips and token-account rent are booked
+  separately from trade value.
 - `.env`, `config.ini`, sessions and `output/` are gitignored and must stay out
   of git.

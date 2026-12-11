@@ -49,10 +49,13 @@ LOGGER = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://api.jup.ag/swap/v2"
 LAMPORTS_PER_SOL = 1_000_000_000
-# Rent-exempt minimum for a 165-byte SPL token account (an ATA). The exact
-# value is fixed by the runtime; used only to strip account creation/closing
-# from a recovered swap's SOL delta.
+# Rent-exempt minimum for a 165-byte SPL token account (an ATA). Used as a
+# conservative preflight estimate; recovered fills read the actual lamports
+# from the transaction's account balances.
 ATA_RENT_SOL = 0.00203928
+# Base cluster fee for a swap, excluding the priority fee. Used only for the
+# balance preflight; the executed fee is read from ``meta.fee``.
+NETWORK_FEE_SOL = 0.000005
 
 # Marks the live path in logs and reports without exposing key material.
 LIVE_QUOTE_SOURCE = "jupiter_live"
@@ -185,6 +188,11 @@ class LiveFill:
     latency_ms: int | None = None
     fee_sol: float = 0.0
     fee_known: bool = False
+    # Signed wallet lamport movement from token-account rent: positive when an
+    # ATA was created (SOL locked), negative when one was closed (refunded).
+    # Rent is not trading PnL; the wallet ledger tracks it separately.
+    rent_sol: float = 0.0
+    rent_known: bool = False
     confirmed_at_ms: int | None = None
     sign_ms: int | None = None
     broadcast_ms: int | None = None
@@ -326,6 +334,11 @@ class LiveSolanaExecutor:
     @property
     def enabled(self) -> bool:
         return bool(self.config.enabled)
+
+    @property
+    def public_key(self) -> str:
+        """The taker wallet, derived from the key without exposing it."""
+        return self._key()[1]
 
     def _key(self) -> tuple[Any, str]:
         if self._keypair is not None and self._pubkey is not None:
@@ -714,12 +727,18 @@ class LiveSolanaExecutor:
             signed, prepared.request_id, action=prepared.action
         )
         broadcast_ms = int((time.perf_counter() - broadcast_started) * 1000)
-        in_raw = self._amount(
-            result, "inputAmountResult"
-        ) or prepared.in_amount
-        out_raw = self._amount(
-            result, "outputAmountResult"
-        ) or prepared.out_amount
+        in_raw = self._amount(result, "inputAmountResult")
+        out_raw = self._amount(result, "outputAmountResult")
+        if in_raw is None or out_raw is None:
+            # The response did not report both executed amounts. Falling back
+            # to the prepared quote would report a fill that was never
+            # verified, so treat the outcome as ambiguous; the caller rebuilds
+            # it from the confirmed transaction's balance deltas.
+            raise LiveExecutionError(
+                "live_missing_executed_amounts",
+                "execution response omitted inputAmountResult or "
+                "outputAmountResult",
+            )
         if prepared.side == "buy":
             size = out_raw / (10**prepared.token_decimals)
             value_sol = in_raw / LAMPORTS_PER_SOL
@@ -881,8 +900,11 @@ class LiveSolanaExecutor:
 
         - ``fee_sol``: cluster fee from ``meta.fee`` (includes priority fee);
         - ``tip_sol``: the configured Jito tip, a transfer inside the tx;
-        - ``rent_sol``: net token-account rent paid (positive when an ATA was
-          created, negative when one was closed).
+        - ``rent_sol``: actual token-account rent movement read from the
+          account balances (positive when an ATA was created, negative when
+          one was closed);
+        - ``rent_known``: false when the balances needed for ``rent_sol`` were
+          unavailable, so callers do not treat zero as a verified value.
 
         ``None`` means the transaction or its balance entries are unavailable.
         Callers must treat that as unresolved, not as a zero fill.
@@ -970,11 +992,31 @@ class LiveSolanaExecutor:
         if pre_tokens == 0 and post_tokens == 0:
             # No token movement for this mint: not the swap we are recovering.
             return None
-        # An account present only after the tx was created (rent paid); one
-        # present only before it was closed (rent refunded). This keeps the
-        # refundable deposit out of trade PnL on both sides.
-        created = len(post_indices - pre_indices)
-        closed = len(pre_indices - post_indices)
+        # Rent is the actual lamport movement of token accounts that appeared
+        # or disappeared in this transaction, read from the account balances
+        # rather than assumed. A created ATA locks SOL (positive); a closed one
+        # refunds it (negative). An account that exists both before and after
+        # moved no rent.
+        pre_balances = meta.get("preBalances")
+        post_balances = meta.get("postBalances")
+        rent_lamports = 0
+        rent_known = True
+        moved = (pre_indices | post_indices) - (pre_indices & post_indices)
+        if moved:
+            if not isinstance(pre_balances, list) or not isinstance(
+                post_balances, list
+            ):
+                rent_known = False
+            else:
+                try:
+                    for index in moved:
+                        if index in post_indices:
+                            rent_lamports += int(post_balances[index])
+                        else:
+                            rent_lamports -= int(pre_balances[index])
+                except (IndexError, TypeError, ValueError):
+                    rent_lamports = 0
+                    rent_known = False
         try:
             fee_lamports = int(meta.get("fee") or 0)
         except (TypeError, ValueError):
@@ -985,7 +1027,8 @@ class LiveSolanaExecutor:
             "token_delta": post_tokens - pre_tokens,
             "fee_sol": max(0.0, fee_lamports / LAMPORTS_PER_SOL),
             "tip_sol": max(0.0, tip_lamports / LAMPORTS_PER_SOL),
-            "rent_sol": (created - closed) * ATA_RENT_SOL,
+            "rent_sol": rent_lamports / LAMPORTS_PER_SOL,
+            "rent_known": rent_known,
         }
 
     async def reconcile(self, signature: str | None) -> str:

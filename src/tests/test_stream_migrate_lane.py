@@ -21,10 +21,14 @@ if str(SRC_DIR) not in sys.path:
 
 from stream_migrate_lane import (  # noqa: E402
     CANARY_V8,
+    DEFAULT_URL,
+    LIVE_STRATEGY_KEYS,
+    STRATEGY_KEYS,
     WSOL_MINT,
     FilterRecorder,
     LaneConfig,
     PendingEntry,
+    Position,
     StreamMigrateLane,
     apply_preset,
     build_parser,
@@ -32,6 +36,7 @@ from stream_migrate_lane import (  # noqa: E402
     format_close_message,
     format_open_message,
     is_liquidity_candidate,
+    lane_config_from_args,
     load_env,
     main,
     parse_allowed_pools,
@@ -39,6 +44,8 @@ from stream_migrate_lane import (  # noqa: E402
     trade_return,
 )
 from paper_bot.execution import (  # noqa: E402
+    ATA_RENT_SOL,
+    DEFAULT_BASE_URL,
     LiveExecutionError,
     LiveFill,
     PreparedOrder,
@@ -1195,6 +1202,7 @@ class LiveLaneTests(unittest.TestCase):
                     "fee_sol": 0.000005,
                     "tip_sol": 0.0001,
                     "rent_sol": 0.00203928,
+                    "rent_known": True,
                 },
             )
             lane._last_broadcast_signature = "sig"
@@ -1203,7 +1211,7 @@ class LiveLaneTests(unittest.TestCase):
             assert fill is not None
             # Swap value is 0.02 SOL; fee, tip and rent are not trade value.
             self.assertAlmostEqual(fill.value_sol, 0.02)
-            fill = await lane._attach_fee(fill)
+            fill = await lane._attach_fee(fill, "MINT")
             self.assertTrue(fill.fee_known)
             # Fee ledger books cluster fee + tip once, not twice.
             self.assertAlmostEqual(fill.fee_sol, 0.000105)
@@ -1223,6 +1231,7 @@ class LiveLaneTests(unittest.TestCase):
                     "fee_sol": 0.000005,
                     "tip_sol": 0.0001,
                     "rent_sol": -0.00203928,
+                    "rent_known": True,
                 },
             )
             lane._last_broadcast_signature = "sig"
@@ -1461,6 +1470,135 @@ class LiveLaneTests(unittest.TestCase):
             live = _live_lane(tmp)
             with self.assertRaises(SystemExit):
                 live.load_state(now_ms=1_000_200)
+
+
+class LiveAccountingTests(unittest.TestCase):
+    """Wallet accounting must separate trade PnL from fees, tips and rent."""
+
+    @staticmethod
+    def _open_position() -> Position:
+        return Position(
+            mint="MINT",
+            trigger_ts=1,
+            entry_ts=1,
+            entry_px=1e-6,
+            notional_sol=0.02,
+            liquidity_sol=40.0,
+            pool="pump-amm",
+            mcap_sol=200.0,
+            delay_ms=0,
+            last_px=1e-6,
+            last_ts=1,
+            quote_mint=WSOL_MINT,
+            live=True,
+            entry_value_sol=0.02,
+            entry_fee_sol=0.0001,
+            entry_fee_known=True,
+            entry_rent_sol=ATA_RENT_SOL,
+            entry_rent_known=True,
+        )
+
+    def test_locked_rent_leaves_pnl_but_stays_in_the_wallet_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane._live_starting_balance = 1.0
+            lane._started_at = 0
+            position = self._open_position()
+            lane.positions["MINT"] = position
+            self.assertAlmostEqual(
+                lane._ledger_balance(), 1.0 - 0.0201 - ATA_RENT_SOL
+            )
+
+            lane._record_live_trade(
+                position,
+                exit_px=1e-6,
+                exit_value_sol=0.03,
+                exit_signature="sig-exit",
+                exit_ts=2,
+                reason="horizon",
+                exit_fee_sol=0.0001,
+                exit_fee_known=True,
+                exit_rent_sol=-ATA_RENT_SOL,
+                exit_rent_known=True,
+            )
+            trade = lane.trades[0]
+            self.assertAlmostEqual(trade["pnl_sol"], 0.0098)
+            self.assertTrue(trade["rent_known"])
+            # Rent nets to zero when the account is closed on the exit.
+            self.assertAlmostEqual(lane._ledger_balance(), 1.0098)
+
+    def test_rent_that_stays_locked_remains_a_wallet_deduction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane._live_starting_balance = 1.0
+            lane._started_at = 0
+            position = self._open_position()
+            lane._record_live_trade(
+                position,
+                exit_px=1e-6,
+                exit_value_sol=0.03,
+                exit_signature="sig-exit",
+                exit_ts=2,
+                reason="horizon",
+                exit_fee_sol=0.0001,
+                exit_fee_known=True,
+                # The ATA stayed open, so no rent refund.
+                exit_rent_sol=0.0,
+                exit_rent_known=True,
+            )
+            self.assertAlmostEqual(lane.trades[0]["pnl_sol"], 0.0098)
+            self.assertAlmostEqual(
+                lane._ledger_balance(), 1.0 + 0.0098 - ATA_RENT_SOL
+            )
+
+    def test_entry_preflight_covers_fees_tip_and_rent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(
+                tmp,
+                live_priority_fee_lamports=2_000,
+                live_jito_tip_lamports=100_000,
+            )
+            required = lane._live_entry_requirement(0.1)
+            self.assertAlmostEqual(
+                required, 0.1 + 0.05 + 0.000002 + 0.0001 + 0.000005 + ATA_RENT_SOL
+            )
+            lane.live = _FakeLiveExecutor(balance=required - 1e-9)
+            self.assertFalse(asyncio.run(lane._live_balance_ok(0.1)))
+            lane.live.balance = required
+            self.assertTrue(asyncio.run(lane._live_balance_ok(0.1)))
+
+    def test_missing_executed_amounts_are_rebuilt_from_chain(self) -> None:
+        async def scenario(tmp: str) -> StreamMigrateLane:
+            lane = _live_lane(tmp)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                execute_error=LiveExecutionError(
+                    "live_missing_executed_amounts",
+                    "outputAmountResult missing",
+                ),
+                reconcile_state="confirmed",
+                deltas={
+                    "sol_delta": -0.02004428,
+                    "token_delta": 500_000_000,
+                    "fee_sol": 0.000005,
+                    "tip_sol": 0.0,
+                    "rent_sol": ATA_RENT_SOL,
+                    "rent_known": True,
+                },
+            )
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            assert fill is not None
+            self.assertEqual(fill.quote.source, "solana_confirmed_deltas")
+            self.assertAlmostEqual(fill.size, 500.0)
+            self.assertAlmostEqual(fill.value_sol, 0.018)
+            self.assertAlmostEqual(fill.rent_sol, ATA_RENT_SOL)
+            self.assertIsNone(lane.live_blocked_reason)
+            return lane
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = asyncio.run(scenario(tmp))
+        self.assertEqual(lane.live.reconciled, ["sig-entry"])  # type: ignore[union-attr]
 
 
 class IntegrityTests(unittest.TestCase):
@@ -1724,6 +1862,81 @@ class IntegrityTests(unittest.TestCase):
             self.assertEqual(payload["skips"]["first_print_too_small"], 2)
 
 
+    def test_summary_with_candidates_is_history_without_state(self) -> None:
+        cases = [
+            {"first_print_accepted": 4},
+            {"skips": {"first_print_too_small": 2}},
+            {"migrations_seen": 3},
+            {"quotes_ok": {"entry": 1}},
+        ]
+        for stats in cases:
+            with self.subTest(stats=stats):
+                with tempfile.TemporaryDirectory() as tmp:
+                    run = Path(tmp)
+                    (run / "summary.json").write_text(
+                        json.dumps(
+                            {"stats": {"closed": 0, "open": 0, **stats}}
+                        ),
+                        encoding="utf-8",
+                    )
+                    lane = StreamMigrateLane(
+                        LaneConfig(run_dir=run, record_filters=False), {}
+                    )
+                    with self.assertRaises(SystemExit) as raised:
+                        lane.load_state(now_ms=1_000_000)
+                    self.assertIn("state.json is missing", str(raised.exception))
+
+    def test_live_fingerprint_includes_signer_and_provider(self) -> None:
+        from solders.keypair import Keypair
+
+        key = Keypair()
+        env = {
+            "LIVE_TRADING_ENABLED": "1",
+            "SOLANA_PRIVATE_KEY": str(key),
+            "SOLANA_RPC_URL": "https://rpc.invalid",
+            "LIVE_MINT_ALLOWLIST": "M1,M2",
+            "JUPITER_BASE_URL": "https://jup.invalid",
+            "LIVE_HTTP_TIMEOUT_S": "9",
+            "LIVE_HTTP_RETRIES": "1",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = LaneConfig(
+                run_dir=Path(tmp),
+                record_filters=False,
+                mode="live",
+                live_priority_fee_lamports=2_000,
+                live_jito_tip_lamports=0,
+            )
+            lane = StreamMigrateLane(cfg, env)
+            fingerprint = lane.strategy_config()
+            self.assertEqual(fingerprint["live_signer"], str(key.pubkey()))
+            self.assertEqual(fingerprint["live_allowlist"], ["M1", "M2"])
+            self.assertEqual(
+                fingerprint["live_base_url"], "https://jup.invalid"
+            )
+            self.assertEqual(fingerprint["live_timeout_s"], 9.0)
+            self.assertEqual(fingerprint["live_retries"], 1)
+            lane.persist_state()
+
+            changed_allowlist = StreamMigrateLane(
+                cfg, {**env, "LIVE_MINT_ALLOWLIST": "M3"}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                changed_allowlist.load_state(now_ms=1_000_000)
+            self.assertIn("live_allowlist", str(raised.exception))
+
+            changed_signer = StreamMigrateLane(
+                cfg,
+                {
+                    **env,
+                    "SOLANA_PRIVATE_KEY": str(Keypair()),
+                },
+            )
+            with self.assertRaises(SystemExit) as raised:
+                changed_signer.load_state(now_ms=1_000_000)
+            self.assertIn("live_signer", str(raised.exception))
+
+
 class CanaryPresetTests(unittest.TestCase):
     """--preset canary-v8 must match the preregistration exactly."""
 
@@ -1830,6 +2043,89 @@ class CanaryPresetTests(unittest.TestCase):
         apply_preset(args)
         self.assertEqual(args.mode, "live")
         self.assertFalse(args.execute)
+
+    def test_live_fee_budget_is_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / ".env"
+            env.write_text("LIVE_TRADING_ENABLED=1\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--mode",
+                        "live",
+                        "--execute",
+                        "--env-file",
+                        str(env),
+                        "--run-dir",
+                        tmp,
+                        "--notional-sol",
+                        "0.02",
+                        "--live-max-notional-sol",
+                        "0.02",
+                        "--live-priority-fee-lamports",
+                        "3000000",
+                        "--live-jito-tip-lamports",
+                        "0",
+                        "--live-max-fee-sol",
+                        "0.0025",
+                        "--no-notify",
+                    ]
+                )
+            self.assertIn("live-max-fee-sol", str(raised.exception))
+
+    def test_canary_preset_freezes_the_whole_fingerprint(self) -> None:
+        """Adding a fingerprint field without pinning it here must fail."""
+        args = self._args()
+        apply_preset(args)
+        lane = StreamMigrateLane(lane_config_from_args(args), {})
+        self.assertEqual(
+            lane.strategy_config(),
+            {
+                "url": DEFAULT_URL,
+                "min_liquidity_sol": 30.0,
+                "allowed_pools": ["pump-amm"],
+                "horizon_ms": 30_000,
+                "tick_ms": 250,
+                "freshness_ms": 60_000,
+                "entry_window_ms": 5_000,
+                "entry_deadline_ms": 150,
+                "min_notional_sol": 0.01,
+                "min_first_print_sol": 0.5,
+                "notional_sol": 0.1,
+                "starting_sol": 0.4,
+                "fee": 0.0125,
+                "max_open": 1,
+                "quote_checks": True,
+                "entry_quote_required": True,
+                "quote_slippage_bps": 50,
+                "quote_max_slippage_bps": 100,
+                "quote_timeout_s": 8.0,
+                "max_entry_price_impact_pct": 25.0,
+                "max_entry_price_gap": 3.0,
+                "live_max_notional_sol": 0.1,
+                "live_min_sol_reserve": 0.05,
+                "live_max_daily_loss_sol": 0.15,
+                "live_slippage_bps": 50,
+                "live_max_slippage_bps": 100,
+                "live_priority_fee_lamports": 2000,
+                "live_jito_tip_lamports": 0,
+                "live_close_retry_s": 5.0,
+                "live_close_on_stop": True,
+                "live_stop_close_s": 30.0,
+                "live_wallet_drift_sol": 0.05,
+                "live_reconcile_interval_s": 300.0,
+                "live_max_fee_sol": 0.0025,
+                "live_base_url": DEFAULT_BASE_URL,
+                "live_allowlist": [],
+                "live_timeout_s": 30.0,
+                "live_retries": 2,
+                "live_signer": None,
+            },
+        )
+        self.assertLessEqual(
+            set(STRATEGY_KEYS) | set(LIVE_STRATEGY_KEYS),
+            set(lane.strategy_config()),
+        )
 
 
 if __name__ == "__main__":
