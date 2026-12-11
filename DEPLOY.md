@@ -76,8 +76,8 @@ flag set below.
 cd /home/mdev/Programming/signals_trading
 mkdir -p logs
 PYTHONPATH=src setsid .venv/bin/python src/stream_migrate_lane.py \
-    --run-dir output/paper/stream_migrate_v8_firstprint05_20261206 \
-    --allow-legacy-state \
+    --run-dir output/paper/stream_migrate_v8_firstprint05_20261211 \
+    --starting-sol 10 \
     --min-liquidity-sol 30 --allowed-pools pump-amm \
     --horizon-s 30 --freshness-ms 60000 \
     --entry-window-ms 5000 --entry-deadline-ms 150 \
@@ -96,7 +96,7 @@ resolve. Stop it with `kill -TERM <pid>` (same graceful path as
 `oxmgr stop`).
 
 Logs: `~/.local/share/oxmgr/logs/stream-migrate.log`.
-Run directory: `output/paper/stream_migrate_v8_firstprint05_20261206/`
+Run directory: `output/paper/stream_migrate_v8_firstprint05_20261211/`
 (`summary.json`, `trades.jsonl`, `quotes.jsonl`, `filters.jsonl`, `state.json`).
 
 The console is meant to be readable: a startup banner, a `candidate` line when

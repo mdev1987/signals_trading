@@ -28,8 +28,8 @@ fi
 # Keep the sample name stable across restarts. On a host that already has the
 # canonical run directory, resume it; otherwise start a clearly separate one.
 if [[ -z "${RUN_DIR:-}" ]]; then
-  if [[ -d "$ROOT/output/paper/stream_migrate_v8_firstprint05_20261206" ]]; then
-    RUN_DIR="$ROOT/output/paper/stream_migrate_v8_firstprint05_20261206"
+  if [[ -d "$ROOT/output/paper/stream_migrate_v8_firstprint05_20261211" ]]; then
+    RUN_DIR="$ROOT/output/paper/stream_migrate_v8_firstprint05_20261211"
   else
     RUN_DIR="$ROOT/output/paper/stream_migrate_v8_panel"
   fi
@@ -42,7 +42,7 @@ export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 # pre-fingerprint state.json is refused unless ALLOW_LEGACY_STATE=1 is set
 # explicitly for a one-time audited migration. This prevents a user-supplied
 # directory from silently bypassing the strategy fingerprint check.
-CANONICAL_RUN_DIR="$ROOT/output/paper/stream_migrate_v8_firstprint05_20261206"
+CANONICAL_RUN_DIR="$ROOT/output/paper/stream_migrate_v8_firstprint05_20261211"
 _abs() { ( cd "$1" 2>/dev/null && pwd -P ) || printf '%s\n' "$1"; }
 LEGACY_FLAG=()
 if [[ -f "$RUN_DIR/state.json" ]] && ! grep -q '"strategy"' "$RUN_DIR/state.json"; then

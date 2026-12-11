@@ -27,7 +27,7 @@ if [[ -z "${RUN_DIR:-}" ]]; then
 fi
 
 case "$RUN_DIR" in
-  *stream_migrate_v8_firstprint05_20261206* | *stream_migrate_v8_panel*)
+  *stream_migrate_v8_firstprint05_20261211* | *stream_migrate_v8_firstprint05_20261206* | *stream_migrate_v8_panel*)
     echo "canary_v8: refusing a paper run directory: $RUN_DIR" >&2
     exit 2
     ;;
