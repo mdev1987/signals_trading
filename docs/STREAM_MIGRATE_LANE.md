@@ -872,3 +872,18 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   `docs/V9_PREREGISTRATION.md`, and the ~1.985 %/side live cost against a
   ~2.8 %/trade in-sample edge. Live trading remains disabled. The redesign
   fork is recorded in `docs/NEXT_STAGE.md`.
+* **2026-12-11 — execution-cost spike on the stopped v8 sample.** Added
+  `src/execution_cost_spike.py`, a reserve-based cost measurement over a run
+  directory. On the 37-trade forward sample the explicit pool + platform +
+  price-impact cost of a 0.1 SOL round trip is **0.547 %/side (1.094 % round
+  trip)**, not the 1.25 %/side paper overlay or the 1.985 %/side development
+  sensitivity. Fixed priority+tip+signature is 0.034 % round trip; ATA rent is
+  2.039 % per position and is **not** reclaimed by the executor, so all-in is
+  1.584 %/side unless the account is closed. The forward gross edge is
+  0.98 %/trade (break-even 0.49 %/side), so at measured explicit cost the
+  sample is **−0.0060 SOL** with rent reclaimed and −0.0815 SOL with it locked.
+  Quotes were explicitly excluded from the cost input: the entry quote sits
+  23.9 % below the feed print (p10 −46.8 %) and quote-marked PnL is +1.2449 SOL
+  against −0.0561 recorded, so they are stale routes, not fills. No strategy
+  parameter changed, live trading remains disabled, and the record is
+  `docs/EXECUTION_COST_SPIKE.md`.

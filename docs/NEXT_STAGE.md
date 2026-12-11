@@ -92,13 +92,40 @@ own economics. If A reports < 1.5 %/side, B becomes worth a pre-registered
 forward run. Do not run D as a rescue; the archive days are in-sample and
 already used.
 
+### A result (2026-12-11)
+
+Measured on the 37-trade v8 forward run, `docs/EXECUTION_COST_SPIKE.md`:
+
+| term | value |
+| --- | ---: |
+| explicit pool + platform + impact | **0.547 %/side** (1.094 % round trip) |
+| priority + tip + signature | 0.034 % round trip |
+| ATA rent, if not closed | **2.039 % per position** |
+| all-in per side with rent | 1.584 % |
+| forward gross edge | +0.98 %/trade (break-even 0.49 %/side) |
+| paper −0.0561 SOL at explicit cost | −0.0060 SOL (rent reclaimed), −0.0815 (locked) |
+
+So the explicit cost gate **passes** (0.55 % < 1.5 %), but the **all-in** gate
+fails once the unclosed ATA rent is counted, and the forward gross edge
+(0.49 %/side) is already below the explicit cost (0.55 %/side). Cost is not a
+2–4 % wall; it is a ~1.1 % floor that the current signal barely fails to clear.
+The 1.25 %/side and 1.985 %/side figures were buffers/sensitivities, not
+measured fees.
+
 ## 5. Immediate actions
 
 1. v8 is frozen and off: app deleted, `NOTE.md` written, sample unpooled. Done.
-2. Build the cost spike (A): log quote vs fill for 0.1 SOL round trips on the
-   live feed in paper/dry-run; report p50/p90 fee, slippage and failure rate.
-3. In parallel, scope B on paper only: which wallets, which entry trigger,
-   which exit, and the kill criteria — no code until A reports.
+2. Cost spike (A) done: explicit 0.55 %/side, all-in 1.58 %/side with locked
+   rent, forward gross edge 0.49 %/side. See `docs/EXECUTION_COST_SPIKE.md`.
+3. Close the token account on exit (or sweep rent) before any forward run; this
+   is the largest fixed cost and is fully in our control.
+4. Measure the route, not the buffer: record a direct pump-amm quote beside the
+   dflow/okx quote on the next paper run. The unfunded quote data cannot settle
+   fill-vs-quote; a funded 0.1 SOL round trip (separate, explicit) is the only
+   way to close it.
+5. Scope B on paper only: which wallets, which entry trigger, which exit, and
+   the kill criteria. Do not start B while the existing signal's gross edge is
+   below its measured cost — the next signal has to clear ~1.1 % gross first.
 
 Kill criteria for any new run: at 100 closes, stop if PnL < 0 and
 `crash60` > 2.5 %; at 300, apply the bar in §2. No retuning on the forward

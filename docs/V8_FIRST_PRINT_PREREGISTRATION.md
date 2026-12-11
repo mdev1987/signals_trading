@@ -165,6 +165,15 @@ As v5/v6: PnL > 0, PF `>= 1.20`, zero forced closes, and the gate audited at
 promotion to live is a **cost** decision: break-even is 1.985 %/side against
 1.25 % modelled. Nothing here authorises live trading.
 
+> **Cost correction (2026-12-11):** 1.985 %/side was the *sensitivity* at which
+> the development-set PnL crossed zero, not a measured fee.
+> `docs/EXECUTION_COST_SPIKE.md` measures the explicit pool + platform + impact
+> cost of a 0.1 SOL round trip at **0.55 %/side** (1.09 % round trip), plus
+> 0.034 % fixed fees and up to 2.04 % ATA rent per position if the token
+> account is not closed. The forward sample's gross edge was 0.49 %/side, so it
+> breaks even at a *lower* cost than it pays. The promotion rule is unchanged;
+> the cost term it refers to is now measured.
+
 ## Known risks, stated before the run
 
 - **Selection on the development set.** The gate came out of a filter screen on
