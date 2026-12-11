@@ -178,7 +178,7 @@ the execution adapter is ready.
 ## 7.1 Adapter implementation status (2026-12-04)
 
 Implemented paper-first. Paper is still the default and its behaviour is
-pinned by the existing tests (986 passing). Live is not enabled anywhere:
+pinned by the existing tests (994 passing). Live is not enabled anywhere:
 `--mode live` additionally needs `--execute` **and**
 `LIVE_TRADING_ENABLED=1`.
 

@@ -42,6 +42,7 @@ import argparse
 import asyncio
 import contextlib
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -365,6 +366,14 @@ CANARY_V8: dict[str, Any] = {
     "live_reconcile_interval_s": 300.0,
     "live_max_fee_sol": 0.0025,
 }
+
+
+def _sha256(value: str) -> str | None:
+    """Stable digest of a secret-bearing string (RPC URL) for fingerprints."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass(slots=True)
@@ -1086,6 +1095,15 @@ class StreamMigrateLane:
             "live_timeout_s": config.timeout_s,
             "live_retries": config.retries,
             "live_signer": signer,
+            # Resolved fees, not the raw CLI defaults. The executor may take
+            # them from the environment when the flag is omitted, so a resume
+            # with a different effective fee is a different configuration.
+            "live_priority_fee_lamports": int(config.priority_fee_lamports or 0),
+            "live_jito_tip_lamports": int(config.jito_tip_lamports or 0),
+            # The RPC URL often carries an API key, so fingerprint a digest
+            # instead of writing the secret into state.json. A changed endpoint
+            # still fails the resume check.
+            "live_rpc_url_sha256": _sha256(config.rpc_url),
         }
 
     def _check_strategy(self, payload: dict[str, Any]) -> None:
@@ -1677,15 +1695,34 @@ class StreamMigrateLane:
         self._live_balance = balance
         return balance >= self._live_entry_requirement(notional_sol)
 
+    def _effective_priority_fee_lamports(self) -> int:
+        """Priority fee the executor will actually use.
+
+        CLI values win, but when a flag is omitted the executor resolves
+        ``LIVE_PRIORITY_FEE_LAMPORTS`` from the environment. Safety maths must
+        use that resolved value, not the ``None`` CLI default.
+        """
+        config = self.live_config
+        if config is not None:
+            return int(config.priority_fee_lamports or 0)
+        return int(self.config.live_priority_fee_lamports or 0)
+
+    def _effective_jito_tip_lamports(self) -> int:
+        config = self.live_config
+        if config is not None:
+            return int(config.jito_tip_lamports or 0)
+        return int(self.config.live_jito_tip_lamports or 0)
+
     def _live_entry_requirement(self, notional_sol: float) -> float:
         """SOL needed to enter and still honour the reserve.
 
         The old check covered only notional + reserve, so a large priority fee,
         tip or the rent for a new token account could eat into the reserve that
-        is supposed to survive a bad day.
+        is supposed to survive a bad day. Fees come from the resolved executor
+        config so an environment-supplied fee is never ignored.
         """
-        priority = int(self.config.live_priority_fee_lamports or 0) / 1e9
-        tip = int(self.config.live_jito_tip_lamports or 0) / 1e9
+        priority = self._effective_priority_fee_lamports() / 1e9
+        tip = self._effective_jito_tip_lamports() / 1e9
         return (
             notional_sol
             + self.config.live_min_sol_reserve
@@ -1977,7 +2014,7 @@ class StreamMigrateLane:
                 "confirmed_deltas": dict(deltas),
             },
         )
-        tip = float(self.config.live_jito_tip_lamports or 0) / 1_000_000_000
+        tip = self._effective_jito_tip_lamports() / 1_000_000_000
         return LiveFill(
             price_sol=quote.price_sol,
             size=size,
@@ -2007,7 +2044,7 @@ class StreamMigrateLane:
             return fill
         if fill.fee_known and fill.rent_known:
             return fill
-        tip = float(self.config.live_jito_tip_lamports or 0) / 1_000_000_000
+        tip = self._effective_jito_tip_lamports() / 1_000_000_000
         deltas = await self.live.transaction_deltas(fill.signature, mint)
         if deltas is not None and "fee_sol" in deltas:
             fill.fee_sol = float(deltas["fee_sol"]) + tip
@@ -3871,9 +3908,24 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--live-stop-close-s must be positive")
         if args.live_max_fee_sol <= 0:
             raise SystemExit("--live-max-fee-sol must be positive")
+        # Resolve the same way the executor will: CLI flags win, otherwise
+        # LIVE_PRIORITY_FEE_LAMPORTS / LIVE_JITO_TIP_LAMPORTS from .env apply.
+        # Validating raw argparse values would let an environment fee exceed
+        # the budget while the check still passed.
+        try:
+            resolved = live_config_from_env(
+                env,
+                enabled=False,
+                slippage_bps=args.live_slippage_bps,
+                max_notional_sol=args.live_max_notional_sol,
+                priority_fee_lamports=args.live_priority_fee_lamports,
+                jito_tip_lamports=args.live_jito_tip_lamports,
+                max_slippage_bps=args.live_max_slippage_bps,
+            )
+        except ValueError as exc:
+            raise SystemExit(f"invalid live fee configuration: {exc}") from exc
         fee_total = (
-            int(args.live_priority_fee_lamports or 0)
-            + int(args.live_jito_tip_lamports or 0)
+            resolved.priority_fee_lamports + resolved.jito_tip_lamports
         ) / 1_000_000_000 + NETWORK_FEE_SOL
         if fee_total > args.live_max_fee_sol:
             raise SystemExit(

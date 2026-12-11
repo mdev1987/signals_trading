@@ -122,7 +122,13 @@ Routine sync:
   entry timing or exit measurement, plus the live signer and execution
   provider. A resume with a different value is refused, and a missing or
   unreadable `state.json` is refused when the directory already has history. A
-  pre-fingerprint run needs an audited `--allow-legacy-state`.
+  pre-fingerprint run needs an audited `--allow-legacy-state`; the deployment
+  wrapper only auto-applies it to the exact canonical v8 sample, otherwise it
+  requires `ALLOW_LEGACY_STATE=1`.
+- **Live safety maths use effective values.** Priority fees and Jito tips are
+  resolved from the CLI or the environment once, then used for the fingerprint,
+  the balance preflight and the fee-budget check. The RPC endpoint is
+  fingerprinted as a digest, and a changed endpoint refuses a resume.
 - **A live fill is on-chain or unresolved.** The prepared quote is never a
   fallback for executed amounts. If the response omits either side, the fill is
   rebuilt from the confirmed transaction's balance deltas; if that cannot be

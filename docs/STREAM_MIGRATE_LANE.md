@@ -841,4 +841,11 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   the periodic balance/wallet refreshes are tracked and cancelled on shutdown.
   (9) The canonical oxfile command no longer passes `--allow-legacy-state`
   permanently; a pre-fingerprint sample is audited once with the flag.
+  (10) Effective live fees are resolved once from the executor config, so
+  environment-supplied priority fees and Jito tips drive the fingerprint,
+  the balance preflight and the fee-budget check instead of the raw CLI
+  defaults. The RPC endpoint is fingerprinted as a SHA-256 digest (never the
+  secret URL itself), so a changed endpoint refuses a resume. (11)
+  `deploy/run_lane.sh` only auto-migrates the exact canonical v8 sample; any
+  other legacy directory needs an explicit `ALLOW_LEGACY_STATE=1` opt-in.
   Live trading remains disabled.

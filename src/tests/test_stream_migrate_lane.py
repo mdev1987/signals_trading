@@ -8,7 +8,10 @@ write-off when stale, and the PnL uses the same formula as the exit study.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -46,6 +49,7 @@ from stream_migrate_lane import (  # noqa: E402
 from paper_bot.execution import (  # noqa: E402
     ATA_RENT_SOL,
     DEFAULT_BASE_URL,
+    NETWORK_FEE_SOL,
     LiveExecutionError,
     LiveFill,
     PreparedOrder,
@@ -940,6 +944,24 @@ def _live_lane(tmp: str, **overrides) -> StreamMigrateLane:
         **overrides,
     )
     return StreamMigrateLane(config, {})
+
+
+def _live_lane_with_env(tmp: str, env: dict[str, str], **overrides) -> StreamMigrateLane:
+    config = LaneConfig(
+        run_dir=Path(tmp),
+        record_filters=False,
+        mode="live",
+        notional_sol=0.02,
+        live_max_notional_sol=0.02,
+        live_min_sol_reserve=0.05,
+        live_max_daily_loss_sol=0.05,
+        max_entry_price_impact_pct=10.0,
+        min_liquidity_sol=30.0,
+        horizon_ms=60_000,
+        freshness_ms=60_000,
+        **overrides,
+    )
+    return StreamMigrateLane(config, env)
 
 
 def _intents(tmp: str) -> list[dict]:
@@ -2116,6 +2138,171 @@ class CliValidationTests(unittest.TestCase):
                         )
 
 
+class EnvironmentFeeTests(unittest.TestCase):
+    """Fees resolved from .env must drive safety maths and the fingerprint."""
+
+    ENV = {
+        "LIVE_PRIORITY_FEE_LAMPORTS": "1000000",
+        "LIVE_JITO_TIP_LAMPORTS": "2000000",
+        "SOLANA_RPC_URL": "https://rpc.example.invalid/secret-key",
+    }
+
+    def test_entry_requirement_uses_resolved_environment_fees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane_with_env(tmp, dict(self.ENV))
+            expected = (
+                0.1
+                + 0.05
+                + 0.001
+                + 0.002
+                + NETWORK_FEE_SOL
+                + ATA_RENT_SOL
+            )
+            self.assertAlmostEqual(lane._live_entry_requirement(0.1), expected)
+            # The raw CLI fields stay None; the effective values do not.
+            self.assertIsNone(lane.config.live_priority_fee_lamports)
+            self.assertEqual(
+                lane._effective_priority_fee_lamports(), 1_000_000
+            )
+            self.assertEqual(lane._effective_jito_tip_lamports(), 2_000_000)
+
+    def test_environment_fees_are_fingerprinted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane_with_env(tmp, dict(self.ENV))
+            frozen = lane.strategy_config()
+            self.assertEqual(frozen["live_priority_fee_lamports"], 1_000_000)
+            self.assertEqual(frozen["live_jito_tip_lamports"], 2_000_000)
+            self.assertEqual(
+                frozen["live_rpc_url_sha256"],
+                hashlib.sha256(
+                    self.ENV["SOLANA_RPC_URL"].encode("utf-8")
+                ).hexdigest(),
+            )
+            # The secret-bearing URL itself must never reach state.json.
+            self.assertNotIn(
+                "secret-key", json.dumps(frozen, sort_keys=True)
+            )
+
+    def test_a_changed_rpc_endpoint_changes_the_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            first = _live_lane_with_env(tmp, dict(self.ENV))
+            other = dict(self.ENV)
+            other["SOLANA_RPC_URL"] = "https://other.example.invalid/key"
+            second = _live_lane_with_env(tmp, other)
+            self.assertNotEqual(
+                first.strategy_config()["live_rpc_url_sha256"],
+                second.strategy_config()["live_rpc_url_sha256"],
+            )
+
+    def test_cli_fee_still_wins_over_the_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane_with_env(
+                tmp,
+                dict(self.ENV),
+                live_priority_fee_lamports=0,
+                live_jito_tip_lamports=0,
+            )
+            self.assertEqual(lane._effective_priority_fee_lamports(), 0)
+            self.assertEqual(lane._effective_jito_tip_lamports(), 0)
+
+    def test_main_rejects_environment_fees_over_the_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "LIVE_TRADING_ENABLED=1",
+                        "LIVE_PRIORITY_FEE_LAMPORTS=1000000",
+                        "LIVE_JITO_TIP_LAMPORTS=2000000",
+                        f"SOLANA_PRIVATE_KEY={'1' * 64}",
+                        "SOLANA_RPC_URL=https://rpc.example.invalid/key",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--mode",
+                        "live",
+                        "--execute",
+                        "--run-dir",
+                        str(Path(tmp) / "run"),
+                        "--env-file",
+                        str(env_file),
+                        "--notional-sol",
+                        "0.02",
+                        "--live-max-fee-sol",
+                        "0.002",
+                    ]
+                )
+            self.assertIn("exceeds --live-max-fee-sol", str(raised.exception))
+
+
+class RunLaneScriptTests(unittest.TestCase):
+    """The wrapper may only bypass the fingerprint for the canonical sample."""
+
+    SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "run_lane.sh"
+
+    def _run(self, run_dir: Path, **extra_env: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.update(
+            {
+                "RUN_DIR": str(run_dir),
+                "PYTHON": "/bin/true",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+        )
+        env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(self.SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+    def test_refuses_an_arbitrary_legacy_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "someone_elses_sample"
+            run.mkdir()
+            (run / "state.json").write_text(
+                json.dumps({"config": {"fee": 0.0125}, "positions": []}),
+                encoding="utf-8",
+            )
+            result = self._run(run)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("refusing to", result.stderr)
+        self.assertIn("ALLOW_LEGACY_STATE=1", result.stderr)
+
+    def test_explicit_opt_in_allows_a_one_time_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "audited_sample"
+            run.mkdir()
+            (run / "state.json").write_text(
+                json.dumps({"config": {"fee": 0.0125}, "positions": []}),
+                encoding="utf-8",
+            )
+            result = self._run(run, ALLOW_LEGACY_STATE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ALLOW_LEGACY_STATE=1", result.stderr)
+
+    def test_canonical_directory_is_the_only_automatic_exception(self) -> None:
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(
+            "output/paper/stream_migrate_v8_firstprint05_20261206", text
+        )
+        self.assertIn("ALLOW_LEGACY_STATE", text)
+        # The old unconditional opt-in must be gone.
+        self.assertNotIn(
+            'if [[ -f "$RUN_DIR/state.json" ]] && ! grep -q '"strategy"' '
+            '"$RUN_DIR/state.json"; then\n  LEGACY_FLAG=(--allow-legacy-state)',
+            text,
+        )
+
+
 class CanaryPresetTests(unittest.TestCase):
     """--preset canary-v8 must match the preregistration exactly."""
 
@@ -2299,6 +2486,7 @@ class CanaryPresetTests(unittest.TestCase):
                 "live_timeout_s": 30.0,
                 "live_retries": 2,
                 "live_signer": None,
+                "live_rpc_url_sha256": None,
             },
         )
         self.assertLessEqual(

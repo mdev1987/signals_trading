@@ -37,13 +37,28 @@ fi
 
 export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 
-# The canonical v8 sample predates the strategy fingerprint. Resuming it is a
-# reviewed migration, so this wrapper opts in explicitly instead of making the
-# operator remember the flag. New run directories never need it.
+# Legacy-state migration is opt-in. The wrapper only auto-enables it for the
+# exact canonical v8 sample directory; any other run directory with a
+# pre-fingerprint state.json is refused unless ALLOW_LEGACY_STATE=1 is set
+# explicitly for a one-time audited migration. This prevents a user-supplied
+# directory from silently bypassing the strategy fingerprint check.
+CANONICAL_RUN_DIR="$ROOT/output/paper/stream_migrate_v8_firstprint05_20261206"
+_abs() { ( cd "$1" 2>/dev/null && pwd -P ) || printf '%s\n' "$1"; }
 LEGACY_FLAG=()
 if [[ -f "$RUN_DIR/state.json" ]] && ! grep -q '"strategy"' "$RUN_DIR/state.json"; then
-  echo "run_lane: resuming a pre-fingerprint state with --allow-legacy-state" >&2
-  LEGACY_FLAG=(--allow-legacy-state)
+  if [[ "${ALLOW_LEGACY_STATE:-0}" == "1" ]]; then
+    echo "run_lane: ALLOW_LEGACY_STATE=1; migrating a pre-fingerprint state" >&2
+    LEGACY_FLAG=(--allow-legacy-state)
+  elif [[ "$(_abs "$RUN_DIR")" == "$(_abs "$CANONICAL_RUN_DIR")" ]]; then
+    echo "run_lane: resuming the canonical v8 sample with --allow-legacy-state" >&2
+    LEGACY_FLAG=(--allow-legacy-state)
+  else
+    echo "run_lane: $RUN_DIR has a pre-fingerprint state.json; refusing to" >&2
+    echo "bypass the strategy check automatically. Audit the stored config," >&2
+    echo "then rerun with ALLOW_LEGACY_STATE=1 for a one-time migration, or" >&2
+    echo "start a new --run-dir." >&2
+    exit 2
+  fi
 fi
 
 exec "$PY" "$ROOT/src/stream_migrate_lane.py" \
