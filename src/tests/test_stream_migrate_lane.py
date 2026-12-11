@@ -241,6 +241,45 @@ class LaneTests(unittest.TestCase):
             trade["pnl_sol"], 0.1 * (2.0 * 0.9875 / 1.0125 - 1.0)
         )
 
+    def test_mark_log_records_the_intrabar_range(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            mark_log=True,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+        lane.handle_raw(json.dumps(buy(1_010_000, 1.5e-6)))
+        lane.handle_raw(json.dumps(buy(1_020_000, 0.5e-6)))
+        lane.handle_raw(json.dumps(buy(1_030_000, 0.8e-6)))
+        lane.close_due(1_060_100)
+
+        rows = [
+            json.loads(line)
+            for line in (Path(self.tmp.name) / "marks.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        ]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["mint"], "MINT")
+        self.assertAlmostEqual(row["min_ret"], -0.5)
+        self.assertAlmostEqual(row["max_ret"], 0.5)
+        self.assertEqual(row["marks_n"], 3)
+        self.assertEqual(row["min_ts"], 1_020_000)
+        self.assertEqual(row["max_ts"], 1_010_000)
+        self.assertAlmostEqual(row["exit_px"], 0.8e-6)
+
+    def test_mark_log_is_off_by_default(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6))
+        self.feed(buy(1_010_000, 1.5e-6))
+        self.lane.close_due(1_060_100)
+        self.assertFalse((Path(self.tmp.name) / "marks.jsonl").exists())
+
     def test_thin_migration_is_rejected(self) -> None:
         self.feed(migrate(quoteInPool=20.0))
         self.assertNotIn("MINT", self.lane.pending)

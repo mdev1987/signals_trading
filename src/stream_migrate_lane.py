@@ -217,6 +217,12 @@ class LaneConfig:
     max_seconds: float = 0.0
     record_filters: bool = True
     record_min_liquidity_sol: float = 0.0
+    # Persist the intrabar mark range of every closed position to
+    # ``marks.jsonl``. Off by default and deliberately absent from
+    # STRATEGY_KEYS: it observes the sample, it does not change it. A stop or
+    # trailing rule can only be evaluated honestly if the drawdown path was
+    # recorded before the rule existed.
+    mark_log: bool = False
     # CabalSpy bills 10 credits per token call. Sample it to stretch a limited
     # key; RugCheck and Helius are always recorded when the recorder runs.
     cabalspy_sample: float = 1.0
@@ -413,6 +419,14 @@ class Position:
     quote_mint: str = ""
     entry_out_amount: int | None = None
     entry_notional_sol: float | None = None
+    # Intrabar mark range while the position is open (mark_log only). The
+    # entry print initialises it, so a position with no further prints still
+    # reports a valid zero-width range.
+    mark_min_px: float | None = None
+    mark_max_px: float | None = None
+    mark_min_ts: int | None = None
+    mark_max_ts: int | None = None
+    marks_n: int = 0
     # Live execution provenance. Paper positions leave these at their defaults.
     live: bool = False
     signal_ts: int | None = None
@@ -866,6 +880,10 @@ class StreamMigrateLane:
     @property
     def quotes_path(self) -> Path:
         return self.config.run_dir / "quotes.jsonl"
+
+    @property
+    def marks_path(self) -> Path:
+        return self.config.run_dir / "marks.jsonl"
 
     @property
     def intents_path(self) -> Path:
@@ -1490,6 +1508,8 @@ class StreamMigrateLane:
             if ts >= position.last_ts:
                 position.last_px = px
                 position.last_ts = ts
+                if self.config.mark_log:
+                    self._observe_mark(position, ts, px)
 
         if event.get("action") != "buy":
             return
@@ -1539,6 +1559,38 @@ class StreamMigrateLane:
                 self._begin_quoted_open(pending, ts, px)
             else:
                 self._open(pending, ts, px)
+
+    def _observe_mark(self, position: Position, ts: int, px: float) -> None:
+        """Track the intrabar mark range while a position is open.
+
+        Cheap in-memory bookkeeping, no I/O per print. It answers the question
+        a stop study needs and a close-only sample cannot: how deep did the
+        position trade before it exited, and how much unrealized gain would a
+        rule have clipped? Disabled unless ``mark_log`` is on.
+        """
+        if not self.config.mark_log:
+            return
+        position.marks_n += 1
+        if position.mark_min_px is None:
+            if px <= position.entry_px:
+                position.mark_min_px = px
+                position.mark_min_ts = ts
+            else:
+                position.mark_min_px = position.entry_px
+                position.mark_min_ts = position.entry_ts
+        elif px < position.mark_min_px:
+            position.mark_min_px = px
+            position.mark_min_ts = ts
+        if position.mark_max_px is None:
+            if px >= position.entry_px:
+                position.mark_max_px = px
+                position.mark_max_ts = ts
+            else:
+                position.mark_max_px = position.entry_px
+                position.mark_max_ts = position.entry_ts
+        elif px > position.mark_max_px:
+            position.mark_max_px = px
+            position.mark_max_ts = ts
 
     def _begin_quoted_open(
         self,
@@ -2699,6 +2751,7 @@ class StreamMigrateLane:
             "entry_out_amount": position.entry_out_amount,
             "entry_notional_sol": position.entry_notional_sol,
         }
+        self._append_mark(position, exit_ts, exit_px, reason)
         self._append_trade(trade)
         self.positions.pop(position.mint, None)
         self.prints.pop(position.mint, None)
@@ -2742,6 +2795,56 @@ class StreamMigrateLane:
     def _append_quote(self, row: dict[str, Any]) -> None:
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
         with self.quotes_path.open("a", encoding="utf-8") as handle:
+            handle.write(_dumps(row) + "\n")
+
+    def _append_mark(
+        self,
+        position: Position,
+        exit_ts: int,
+        exit_px: float | None,
+        reason: str,
+    ) -> None:
+        """Write one closed position's intrabar mark range.
+
+        ``min_ret`` is the deepest drawdown the mark reached, ``max_ret`` the
+        best unrealized gain. Both are relative to the entry print, matching
+        the exit study's return convention.
+        """
+        if not self.config.mark_log:
+            return
+        entry = position.entry_px
+        min_px = position.mark_min_px
+        max_px = position.mark_max_px
+        if min_px is None:
+            min_px = entry
+        if max_px is None:
+            max_px = entry
+        row = {
+            "mint": position.mint,
+            "trigger_ts": position.trigger_ts,
+            "entry_ts": position.entry_ts,
+            "exit_ts": exit_ts,
+            "entry_px": entry,
+            "exit_px": exit_px,
+            "exit_reason": reason,
+            "min_px": min_px,
+            "max_px": max_px,
+            "min_ts": (
+                position.mark_min_ts
+                if position.mark_min_ts is not None
+                else position.entry_ts
+            ),
+            "max_ts": (
+                position.mark_max_ts
+                if position.mark_max_ts is not None
+                else position.entry_ts
+            ),
+            "min_ret": (min_px / entry - 1.0) if entry > 0 else None,
+            "max_ret": (max_px / entry - 1.0) if entry > 0 else None,
+            "marks_n": position.marks_n,
+        }
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        with self.marks_path.open("a", encoding="utf-8") as handle:
             handle.write(_dumps(row) + "\n")
 
     async def _quote_entry(
@@ -3656,6 +3759,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--record-min-liquidity-sol", type=float, default=0.0
     )
     parser.add_argument(
+        "--mark-log",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "record each closed position's intrabar mark range in "
+            "marks.jsonl; observation only, never affects entries or exits"
+        ),
+    )
+    parser.add_argument(
         "--cabalspy-sample",
         type=float,
         default=1.0,
@@ -3817,6 +3929,7 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         max_seconds=args.max_seconds,
         record_filters=args.record_filters,
         record_min_liquidity_sol=args.record_min_liquidity_sol,
+        mark_log=args.mark_log,
         cabalspy_sample=args.cabalspy_sample,
         status_every_s=args.status_every_s,
         filter_concurrency=args.filter_concurrency,

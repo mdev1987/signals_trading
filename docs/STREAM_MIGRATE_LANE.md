@@ -849,3 +849,14 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   `deploy/run_lane.sh` only auto-migrates the exact canonical v8 sample; any
   other legacy directory needs an explicit `ALLOW_LEGACY_STATE=1` opt-in.
   Live trading remains disabled.
+* **2026-12-11 — v9 stop screen (research only) and mark capture.** Added
+  `src/v9_stop_study.py`, an archive replay of the frozen v8 entry contract
+  with a one-parameter stop, plus `--mark-log`, which records every closed
+  position's intrabar min/max mark in `marks.jsonl`. The flag is observation
+  only, off by default, and deliberately absent from `STRATEGY_KEYS`, so it
+  cannot change a fingerprint. The screen **rejected** the stop: the local
+  10 h window made +0.2321 SOL without a stop and +0.0906…+0.1487 with one;
+  the VPS 10 h window was −0.0117 SOL without and within ±0.03 with, with the
+  "best" level moving between windows. No strategy parameter changed, v8 is
+  still running, and `docs/V9_PREREGISTRATION.md` records the screen, the
+  disclosure (in-sample, signal-only) and the bar for a future variant.
