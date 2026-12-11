@@ -6,6 +6,11 @@ rule in `docs/V8_FIRST_PRINT_PREREGISTRATION.md`; that document is frozen and
 stays the contract. Everything below either quotes it or is explicitly labelled
 an operating rule added afterwards.
 
+> **Superseded 2026-12-11:** the forward lane was stopped early at **37 of 300**
+> closes (PnL −0.0561 SOL, PF 0.80). No rule in this document was evaluated and
+> **no verdict was reached**. See the run directory's `NOTE.md` and the
+> 2026-12-11 entry in `docs/STREAM_MIGRATE_LANE.md`.
+
 Because it was written after part of the sample existed, it is scored honestly:
 rules marked **[pre]** come from the frozen pre-registration and are the ones
 that bind; rules marked **[op]** are operational conveniences that must never

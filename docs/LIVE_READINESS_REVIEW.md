@@ -3,7 +3,8 @@
 Status: **adapter implemented, not live-authorised.** Review date 2026-12-03;
 adapter status added 2026-12-04 (§7.1). The forward paper validation of the same
 config failed, so live remains on hold. This document changes no code, no
-threshold and no sample.
+threshold and no sample. The v8 forward sample was stopped early on 2026-12-11
+at 37 of 300 closes (PnL −0.0561 SOL, PF 0.80); live remains not authorised.
 
 ## 1. Verdict
 

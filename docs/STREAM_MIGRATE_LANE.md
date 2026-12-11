@@ -860,3 +860,15 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   "best" level moving between windows. No strategy parameter changed, v8 is
   still running, and `docs/V9_PREREGISTRATION.md` records the screen, the
   disclosure (in-sample, signal-only) and the bar for a future variant.
+* **2026-12-11 14:20 UTC — v8 forward sample stopped early at 37 closes.** The
+  canonical paper lane was stopped by decision, not by a gate failure, and the
+  oxmgr app was deleted so a daemon restart cannot resurrect it (the definition
+  stays in `oxfile.toml`). Final state: 37 closed, 0 open, −0.0561 SOL, PF 0.80,
+  win 70.3 %, entries 01:43–14:18 UTC. The 300-close checkpoint was not
+  reached, so the sample gets **no verdict** and stays unpooled; the run
+  directory keeps `NOTE.md`. The decision rested on the negative forward
+  sample, the two disjoint 10-hour replays (positive local, flat-to-negative
+  VPS; negative at 50 bps/side and at live cost), the rejected stop screen in
+  `docs/V9_PREREGISTRATION.md`, and the ~1.985 %/side live cost against a
+  ~2.8 %/trade in-sample edge. Live trading remains disabled. The redesign
+  fork is recorded in `docs/NEXT_STAGE.md`.

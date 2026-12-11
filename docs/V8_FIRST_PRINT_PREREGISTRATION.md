@@ -187,6 +187,15 @@ v8 is its own run directory (`stream_migrate_v8_firstprint05_<YYYYMMDD>`) and it
 own line in every report. A v8 result is never used to reinterpret a frozen v5,
 v6 or v7 result, and v6's 63 trades are never merged into v8.
 
+## Terminated early (2026-12-11)
+
+The forward lane was stopped by decision at **37 of 300 closed** on 2026-12-11
+(PnL **−0.0561 SOL**, PF 0.80, win 70.3 %, entries 01:43–14:18 UTC). This is
+**not** a checkpoint result: no rule above was evaluated at 300 and no verdict
+is issued. The sample is stopped early and unpooled; the run directory keeps
+`NOTE.md` with the reason and the final counters. No parameter was changed
+before the stop, and live trading was disabled throughout.
+
 ## Reproduce the development numbers
 
 ```bash
