@@ -117,8 +117,11 @@ measured fees.
 1. v8 is frozen and off: app deleted, `NOTE.md` written, sample unpooled. Done.
 2. Cost spike (A) done: explicit 0.55 %/side, all-in 1.58 %/side with locked
    rent, forward gross edge 0.49 %/side. See `docs/EXECUTION_COST_SPIKE.md`.
-3. Close the token account on exit (or sweep rent) before any forward run; this
-   is the largest fixed cost and is fully in our control.
+3. Rent sweep implemented: `src/reclaim_ata_rent.py` is dry-run by default and
+   closes empty accounts only with `--execute`; `LiveSolanaExecutor.close_token_account()`
+   is available for a future auto-close but the lane does not call it. On the
+   37-trade v8 sample the plan is 37 accounts / 0.0755 SOL. Run it after a
+   batch, or wire auto-close when a live lane is authorised.
 4. Measure the route, not the buffer: record a direct pump-amm quote beside the
    dflow/okx quote on the next paper run. The unfunded quote data cannot settle
    fill-vs-quote; a funded 0.1 SOL round trip (separate, explicit) is the only

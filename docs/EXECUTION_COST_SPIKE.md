@@ -127,7 +127,14 @@ fill-vs-quote term, and it is deliberately out of scope here.
   closed and the route behaves like the pool; neither is measured.
 * **Close the token account on exit (or sweep rent) before any forward run.**
   This is the single largest measured fixed cost and the one thing fully in
-  our control.
+  our control. The sweep is implemented as `src/reclaim_ata_rent.py`: it reads
+  a run's mints, derives each ATA, and — only with `--execute`, which requires
+  `SOLANA_PRIVATE_KEY` and `SOLANA_RPC_URL` — sends one `CloseAccount`
+  transaction per empty account. The default is a dry run that signs nothing.
+  On the 37-trade v8 sample it plans **37 accounts and 0.0755 SOL** of rent.
+  `CloseAccount` fails on a non-zero balance, so it cannot sell or move tokens.
+  The live adapter also exposes `LiveSolanaExecutor.close_token_account()` for
+  a future auto-close; it is not called by the lane.
 * **Measure the route, not the buffer.** On the next paper run, record the
   direct pump-amm quote alongside the aggregator quote and log the fill. The
   question is not "is the fee 1.25 %?" (it is ~0.55 %) but "does dflow/okx
@@ -147,6 +154,10 @@ env PYTHONPATH=src .venv/bin/python src/execution_cost_spike.py \
     --run-dir output/paper/stream_migrate_v8_firstprint05_20261206
 env PYTHONPATH=src .venv/bin/python src/execution_cost_spike.py \
     --run-dir output/paper/stream_migrate_v8_firstprint05_20261206 --json
+
+# Rent sweep: dry run by default, never signs without --execute.
+env PYTHONPATH=src .venv/bin/python src/reclaim_ata_rent.py \
+    --run-dir output/paper/stream_migrate_v8_firstprint05_20261206
 ```
 
 Assumptions (all overridable in `CostConfig`): 0.1 SOL notional, 0.30 %/side

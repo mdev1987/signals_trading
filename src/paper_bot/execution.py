@@ -837,6 +837,51 @@ class LiveSolanaExecutor:
                 continue
         return total
 
+    async def close_token_account(self, mint: str) -> str:
+        """Close the owner's empty ATA for ``mint`` and reclaim its rent.
+
+        Maintenance only, not a swap: the caller must first verify the account
+        holds zero tokens. ``CloseAccount`` refuses a non-zero balance, so this
+        can never move tokens; it returns the rent deposit to the owner. The
+        transaction is built locally and sent through ``sendTransaction``
+        rather than Jupiter.
+        """
+        from solders.hash import Hash
+        from solders.pubkey import Pubkey
+
+        from rent_reclaim import build_close_transaction
+
+        keypair, _ = self._key()
+        result = await self._rpc(
+            "getLatestBlockhash", [{"commitment": "confirmed"}]
+        )
+        value = result.get("value") if isinstance(result, dict) else None
+        blockhash = value.get("blockhash") if isinstance(value, dict) else None
+        if not blockhash:
+            raise LiveExecutionError(
+                "live_rpc_blockhash", "getLatestBlockhash returned no blockhash"
+            )
+        transaction = build_close_transaction(
+            keypair, Pubkey.from_string(mint), Hash.from_string(blockhash)
+        )
+        signed = base64.b64encode(bytes(transaction)).decode()
+        signature = await self._rpc(
+            "sendTransaction",
+            [
+                signed,
+                {
+                    "encoding": "base64",
+                    "skipPreflight": False,
+                    "preflightCommitment": "confirmed",
+                },
+            ],
+        )
+        if not isinstance(signature, str) or not signature:
+            raise LiveExecutionError(
+                "live_rpc_send", "sendTransaction returned no signature"
+            )
+        return signature
+
     async def signature_status(self, signature: str) -> dict[str, Any]:
         result = await self._rpc(
             "getSignatureStatuses",

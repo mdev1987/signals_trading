@@ -887,3 +887,14 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   against −0.0561 recorded, so they are stale routes, not fills. No strategy
   parameter changed, live trading remains disabled, and the record is
   `docs/EXECUTION_COST_SPIKE.md`.
+* **2026-12-11 — ATA rent reclaim (dry-run by default).** The cost spike showed
+  the executor leaves each token account open, locking 0.00203928 SOL
+  (2.039 % of a 0.1 SOL ticket) per mint. Added `src/rent_reclaim.py` (derives
+  the ATA, builds the SPL `CloseAccount` instruction 9, signs it) and
+  `src/reclaim_ata_rent.py` (reads a run's mints, plans the sweep, and only
+  with `--execute` plus `SOLANA_PRIVATE_KEY`/`SOLANA_RPC_URL` sends one close
+  per empty account). Also added `LiveSolanaExecutor.close_token_account()`;
+  the lane does not call it, so live behaviour is unchanged. On the 37-trade
+  v8 sample the dry run plans **37 accounts / 0.0755 SOL** of rent. Nothing was
+  signed; `CloseAccount` refuses a non-zero balance, so a sweep cannot move
+  tokens. Live trading remains disabled.
