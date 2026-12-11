@@ -382,6 +382,10 @@ class PendingEntry:
     # Canonical SOL notional of the accepted print. Recorded on the trade so the
     # `--min-first-print-sol` gate can be audited after the fact.
     accepted_notional_sol: float | None = None
+    # True while the sign/broadcast/reconcile path is awaiting on this entry.
+    # The entry window no longer applies once an order is in flight: expiring
+    # it would drop a fill that already landed on chain.
+    in_flight: bool = False
 
 
 @dataclass(slots=True)
@@ -795,7 +799,10 @@ class StreamMigrateLane:
         self._live_starting_balance: float | None = None
         self._lock_handle: Any | None = None
         self._live_close_tasks: set[str] = set()
-        self._last_broadcast_signature: str | None = None
+        self._live_close_handles: set[asyncio.Task[None]] = set()
+        # Background RPC refreshes (balance/wallet reconcile). Tracked so
+        # shutdown can cancel them before the HTTP client is closed.
+        self._rpc_tasks: set[asyncio.Task[None]] = set()
         self.wallet_drift_sol: float | None = None
         self.wallet_mismatch: bool = False
         self._last_live_reconcile = 0.0
@@ -1540,7 +1547,14 @@ class StreamMigrateLane:
             self._quoted_open(pending, entry_ts, entry_px)
         )
         self.quote_tasks.add(task)
-        task.add_done_callback(self.quote_tasks.discard)
+
+        def _done(_task: asyncio.Task[None]) -> None:
+            # Always release the in-flight slot, even if the quote task raised;
+            # otherwise the mint could never be quoted again.
+            self.quote_inflight.discard(mint)
+            self.quote_tasks.discard(_task)
+
+        task.add_done_callback(_done)
 
     async def _quoted_open(
         self,
@@ -1843,13 +1857,20 @@ class StreamMigrateLane:
                     rejection = "live_insufficient_balance"
                 if rejection is None:
                     if self.pending.get(pending.mint) is not pending:
-                        return
-                    fill = await self._execute_live_prepared(
-                        prepared,
-                        action="entry",
-                        mint=pending.mint,
-                        pending=pending,
-                    )
+                        break
+                    # Mark the entry in flight before the first await that
+                    # signs or broadcasts. The 250 ms tick loop must not expire
+                    # a pending whose buy may already have landed.
+                    pending.in_flight = True
+                    try:
+                        fill = await self._execute_live_prepared(
+                            prepared,
+                            action="entry",
+                            mint=pending.mint,
+                            pending=pending,
+                        )
+                    finally:
+                        pending.in_flight = False
                     if fill is not None:
                         self._open_live(pending, entry_ts, entry_px, fill)
                         opened = True
@@ -1886,7 +1907,6 @@ class StreamMigrateLane:
         signature: str | None,
     ) -> None:
         """Persist the signature before the HTTP broadcast."""
-        self._last_broadcast_signature = signature
         self._append_intent(
             {
                 "event": "broadcast",
@@ -2005,10 +2025,12 @@ class StreamMigrateLane:
         return fill
 
     async def _reconcile_broadcast(
-        self, prepared: PreparedOrder
+        self, prepared: PreparedOrder, signature: str | None
     ) -> tuple[str, LiveFill | None]:
         """Classify an ambiguous broadcast and rebuild a fill if it landed.
 
+        The signature is passed in per execution: a shared instance slot could
+        be overwritten by an overlapping order and reconcile the wrong swap.
         A confirmed signature is not enough to book a trade: the prepared
         amounts may differ from the executed amounts. The fill is rebuilt from
         the transaction's own balance deltas. If those are unavailable the
@@ -2017,7 +2039,6 @@ class StreamMigrateLane:
         """
         if self.live is None:
             return "unknown", None
-        signature = self._last_broadcast_signature
         state = await self.live.reconcile(signature)
         if state != "confirmed":
             return state, None
@@ -2040,7 +2061,16 @@ class StreamMigrateLane:
         if self.live is None:
             return None
         intent_id = self._intent_id(prepared)
-        self._last_broadcast_signature = None
+        # The signature is per execution. Concurrent entry/exit orders must
+        # never share it, or a timeout could reconcile the other order.
+        broadcast: dict[str, str | None] = {"signature": None}
+
+        async def journal(
+            order: PreparedOrder, signed: str, signature: str | None
+        ) -> None:
+            broadcast["signature"] = signature
+            await self._journal_broadcast(order, signed, signature)
+
         prepared_row: dict[str, Any] = {
             "event": "prepared",
             "intent_id": intent_id,
@@ -2067,7 +2097,7 @@ class StreamMigrateLane:
         self._append_intent(prepared_row)
         try:
             fill = await self.live.execute_prepared(
-                prepared, before_broadcast=self._journal_broadcast
+                prepared, before_broadcast=journal
             )
             fill = await self._attach_fee(fill, prepared.mint)
         except LiveExecutionError as exc:
@@ -2081,7 +2111,9 @@ class StreamMigrateLane:
             recovered: LiveFill | None = None
             state = "failed"
             if ambiguous:
-                state, recovered = await self._reconcile_broadcast(prepared)
+                state, recovered = await self._reconcile_broadcast(
+                    prepared, broadcast["signature"]
+                )
                 if recovered is not None:
                     recovered = await self._attach_fee(recovered, prepared.mint)
             unresolved = {
@@ -2103,7 +2135,7 @@ class StreamMigrateLane:
                     "side": prepared.side,
                     "mint": mint,
                     "request_id": prepared.request_id,
-                    "signature": self._last_broadcast_signature,
+                    "signature": broadcast["signature"],
                     "reason": exc.reason,
                     "reconcile": state,
                     "detail": str(exc)[:240],
@@ -2116,6 +2148,21 @@ class StreamMigrateLane:
                     "accounted from on-chain deltas",
                     action,
                     mint,
+                )
+                # Persist the recovered fill with its real amounts. Resume and
+                # crash accounting read this row, so it must carry value, fee
+                # and rent exactly like a normal confirmation.
+                self._journal_confirmed(
+                    intent_id=intent_id,
+                    action=action,
+                    prepared=prepared,
+                    mint=mint,
+                    fill=recovered,
+                    extra={
+                        "reconcile": state,
+                        "reason": exc.reason,
+                        "recovered": True,
+                    },
                 )
                 return recovered
             if event == "failed":
@@ -2145,30 +2192,49 @@ class StreamMigrateLane:
                 )
             )
             return None
-        self._append_intent(
-            {
-                "event": "confirmed",
-                "intent_id": intent_id,
-                "action": action,
-                "side": prepared.side,
-                "mint": mint,
-                "request_id": prepared.request_id,
-                "signature": fill.signature,
-                "price_sol": fill.price_sol,
-                "in_amount": fill.quote.in_amount,
-                "out_amount": fill.quote.out_amount,
-                "value_sol": fill.value_sol,
-                "fee_sol": fill.fee_sol,
-                "fee_known": fill.fee_known,
-                "rent_sol": fill.rent_sol,
-                "rent_known": fill.rent_known,
-                "sign_ms": fill.sign_ms,
-                "broadcast_ms": fill.broadcast_ms,
-                "fill_ratio": fill.fill_ratio,
-                "at": fill.confirmed_at_ms or int(time.time() * 1000),
-            }
+        self._journal_confirmed(
+            intent_id=intent_id,
+            action=action,
+            prepared=prepared,
+            mint=mint,
+            fill=fill,
         )
         return fill
+
+    def _journal_confirmed(
+        self,
+        *,
+        intent_id: str,
+        action: str,
+        prepared: PreparedOrder,
+        mint: str,
+        fill: LiveFill,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        row: dict[str, Any] = {
+            "event": "confirmed",
+            "intent_id": intent_id,
+            "action": action,
+            "side": prepared.side,
+            "mint": mint,
+            "request_id": prepared.request_id,
+            "signature": fill.signature,
+            "price_sol": fill.price_sol,
+            "in_amount": fill.quote.in_amount,
+            "out_amount": fill.quote.out_amount,
+            "value_sol": fill.value_sol,
+            "fee_sol": fill.fee_sol,
+            "fee_known": fill.fee_known,
+            "rent_sol": fill.rent_sol,
+            "rent_known": fill.rent_known,
+            "sign_ms": fill.sign_ms,
+            "broadcast_ms": fill.broadcast_ms,
+            "fill_ratio": fill.fill_ratio,
+            "at": fill.confirmed_at_ms or int(time.time() * 1000),
+        }
+        if extra:
+            row.update(extra)
+        self._append_intent(row)
 
     def _open_live(
         self,
@@ -2177,9 +2243,25 @@ class StreamMigrateLane:
         entry_px: float,
         fill: LiveFill,
     ) -> None:
-        if self.pending.get(pending.mint) is not pending:
+        current = self.pending.get(pending.mint)
+        if current is not None and current is not pending:
+            # A newer accepted entry owns this mint; do not book over it.
             return
-        del self.pending[pending.mint]
+        # Even if the pending was removed (for example by an expiry that raced
+        # the broadcast), a confirmed fill must still be booked. De-duplicate
+        # on the signature so a retry cannot open the same buy twice.
+        self.pending.pop(pending.mint, None)
+        if fill.signature and (
+            any(
+                position.entry_signature == fill.signature
+                for position in self.positions.values()
+            )
+            or any(
+                trade.get("entry_signature") == fill.signature
+                for trade in self.trades
+            )
+        ):
+            return
         fill_ts = fill.confirmed_at_ms or int(time.time() * 1000)
         position = Position(
             mint=pending.mint,
@@ -2260,9 +2342,13 @@ class StreamMigrateLane:
             return
         self._live_close_tasks.add(position.mint)
         task = asyncio.create_task(self._close_live(position))
-        task.add_done_callback(
-            lambda _task, mint=position.mint: self._live_close_tasks.discard(mint)
-        )
+        self._live_close_handles.add(task)
+
+        def _done(_task: asyncio.Task[None], mint: str = position.mint) -> None:
+            self._live_close_tasks.discard(mint)
+            self._live_close_handles.discard(_task)
+
+        task.add_done_callback(_done)
 
     async def _close_live(self, position: Position, reason: str = "horizon") -> None:
         if self.live is None:
@@ -2540,6 +2626,10 @@ class StreamMigrateLane:
         )
 
     def _expire(self, pending: PendingEntry) -> None:
+        if pending.in_flight:
+            # Never drop a pending entry while its order is being signed or
+            # reconciled; the fill must be booked or marked unresolved.
+            return
         if self.pending.pop(pending.mint, None) is not None:
             self.skips["entry_window_expired"] += 1
             LOGGER.info("skip      %s  entry window expired", pending.mint)
@@ -3221,11 +3311,22 @@ class StreamMigrateLane:
             "stats": self.stats(),
             "updated_at": int(time.time() * 1000),
         }
-        self.summary_path.write_text(_dumps(payload), encoding="utf-8")
+        # Atomic replace: the monitor may read summary.json at any moment and
+        # must never see a truncated half-written file.
+        tmp = self.summary_path.with_suffix(".json.tmp")
+        tmp.write_text(_dumps(payload), encoding="utf-8")
+        os.replace(tmp, self.summary_path)
 
     # -- lifecycle --------------------------------------------------------
     def request_stop(self) -> None:
         self._stop.set()
+
+    def _spawn_rpc(self, coro: Any) -> asyncio.Task[None]:
+        """Start a tracked background RPC task."""
+        task = asyncio.create_task(coro)
+        self._rpc_tasks.add(task)
+        task.add_done_callback(self._rpc_tasks.discard)
+        return task
 
     async def tick_loop(self) -> None:
         interval = max(0.05, self.config.tick_ms / 1000.0)
@@ -3245,7 +3346,7 @@ class StreamMigrateLane:
                 and now - self._last_live_balance_check >= 30_000
             ):
                 self._last_live_balance_check = now
-                asyncio.create_task(self._refresh_live_balance())
+                self._spawn_rpc(self._refresh_live_balance())
             if (
                 self.config.mode == "live"
                 and self.config.live_reconcile_interval_s > 0
@@ -3253,7 +3354,7 @@ class StreamMigrateLane:
                 >= self.config.live_reconcile_interval_s * 1000
             ):
                 self._last_live_reconcile = now
-                asyncio.create_task(self._reconcile_wallet())
+                self._spawn_rpc(self._reconcile_wallet())
             self.write_summary()
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=interval)
@@ -3351,6 +3452,17 @@ class StreamMigrateLane:
             and self.positions
         ):
             await self._close_on_stop()
+        # Drain close tasks that were already in flight when the tick loop
+        # stopped, before the executor and its HTTP client go away.
+        if self._live_close_handles:
+            pending = list(self._live_close_handles)
+            _done, still_running = await asyncio.wait(
+                pending,
+                timeout=max(1.0, self.config.live_stop_close_s),
+            )
+            for task in still_running:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         # A shutdown is not a market event. Any position the stop close could
         # not sell is persisted and resumed on the next start; in live mode the
         # tokens stay on chain and the intent journal marks an in-flight
@@ -3361,6 +3473,10 @@ class StreamMigrateLane:
             for task in list(self.quote_tasks):
                 task.cancel()
             await asyncio.gather(*self.quote_tasks, return_exceptions=True)
+        if self._rpc_tasks:
+            for task in list(self._rpc_tasks):
+                task.cancel()
+            await asyncio.gather(*self._rpc_tasks, return_exceptions=True)
         if self.recorder is not None:
             await self.recorder.aclose()
         if self.quotes is not None:
@@ -3719,6 +3835,24 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--notional-sol must be positive")
     if args.status_every_s < 0:
         raise SystemExit("--status-every-s must be >= 0")
+    if args.min_notional_sol <= 0:
+        raise SystemExit("--min-notional-sol must be positive")
+    if args.min_first_print_sol < 0:
+        raise SystemExit("--min-first-print-sol must be >= 0")
+    if args.min_liquidity_sol < 0:
+        raise SystemExit("--min-liquidity-sol must be >= 0")
+    if not 0.0 <= args.fee < 1.0:
+        raise SystemExit("--fee must be in [0, 1)")
+    if args.horizon_s <= 0:
+        raise SystemExit("--horizon-s must be positive")
+    if args.tick_ms <= 0:
+        raise SystemExit("--tick-ms must be positive")
+    if args.entry_window_ms <= 0:
+        raise SystemExit("--entry-window-ms must be positive")
+    if args.entry_deadline_ms < 0:
+        raise SystemExit("--entry-deadline-ms must be >= 0")
+    if args.max_open <= 0:
+        raise SystemExit("--max-open must be positive")
     if args.mode == "live":
         if args.notional_sol > args.live_max_notional_sol:
             raise SystemExit(

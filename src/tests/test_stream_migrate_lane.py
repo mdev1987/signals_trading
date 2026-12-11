@@ -1167,6 +1167,47 @@ class LiveLaneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
 
+    def test_recovered_exit_keeps_the_executed_fee_and_rent(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_jito_tip_lamports=100_000)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                reconcile_state="confirmed",
+                execute_error=LiveExecutionError(
+                    "live_execute_timeout", "no response"
+                ),
+                deltas={
+                    "sol_delta": 0.03 - 0.000105 + 0.00203928,
+                    "token_delta": -1_000_000_000,
+                    "fee_sol": 0.000005,
+                    "tip_sol": 0.0001,
+                    "rent_sol": -0.00203928,
+                    "rent_known": True,
+                },
+            )
+            prepared = _prepared_order(
+                action="exit",
+                side="sell",
+                in_amount=1_000_000_000,
+                out_amount=30_000_000,
+            )
+            fill = await lane._execute_live_prepared(
+                prepared, action="exit", mint="MINT"
+            )
+            assert fill is not None
+            # A recovered exit must carry the real fee and rent, not zero.
+            self.assertTrue(fill.fee_known)
+            self.assertTrue(fill.rent_known)
+            self.assertAlmostEqual(fill.fee_sol, 0.000105)
+            self.assertAlmostEqual(fill.rent_sol, -ATA_RENT_SOL)
+            row = _intents(tmp)[-1]
+            self.assertEqual(row["event"], "confirmed")
+            self.assertEqual(row["signature"], "sig-exit")
+            self.assertAlmostEqual(row["fee_sol"], 0.000105)
+            self.assertAlmostEqual(row["rent_sol"], -ATA_RENT_SOL)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
     def test_confirmed_deltas_give_the_executed_size_and_ratio(self) -> None:
         async def scenario(tmp: str) -> None:
             lane = _live_lane(tmp)
@@ -1178,9 +1219,11 @@ class LiveLaneTests(unittest.TestCase):
                     "fee_sol": 0.0001,
                 },
             )
-            lane._last_broadcast_signature = "sig"
-            state, fill = await lane._reconcile_broadcast(_prepared_order())
+            state, fill = await lane._reconcile_broadcast(
+                _prepared_order(), "sig"
+            )
             self.assertEqual(state, "confirmed")
+            self.assertEqual(lane.live.reconciled, ["sig"])  # type: ignore[union-attr]
             assert fill is not None
             self.assertAlmostEqual(fill.size, 500.0)
             self.assertAlmostEqual(fill.value_sol, 0.1)
@@ -1205,8 +1248,9 @@ class LiveLaneTests(unittest.TestCase):
                     "rent_known": True,
                 },
             )
-            lane._last_broadcast_signature = "sig"
-            state, fill = await lane._reconcile_broadcast(_prepared_order())
+            state, fill = await lane._reconcile_broadcast(
+                _prepared_order(), "sig"
+            )
             self.assertEqual(state, "confirmed")
             assert fill is not None
             # Swap value is 0.02 SOL; fee, tip and rent are not trade value.
@@ -1234,14 +1278,13 @@ class LiveLaneTests(unittest.TestCase):
                     "rent_known": True,
                 },
             )
-            lane._last_broadcast_signature = "sig"
             prepared = _prepared_order(
                 action="exit",
                 side="sell",
                 in_amount=1_000_000_000,
                 out_amount=30_000_000,
             )
-            state, fill = await lane._reconcile_broadcast(prepared)
+            state, fill = await lane._reconcile_broadcast(prepared, "sig")
             self.assertEqual(state, "confirmed")
             assert fill is not None
             self.assertAlmostEqual(fill.value_sol, 0.03)
@@ -1935,6 +1978,142 @@ class IntegrityTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as raised:
                 changed_signer.load_state(now_ms=1_000_000)
             self.assertIn("live_signer", str(raised.exception))
+
+
+class LiveRaceTests(unittest.TestCase):
+    """A confirmed live buy must be booked even if expiry races it."""
+
+    @staticmethod
+    def _pending() -> PendingEntry:
+        return PendingEntry(
+            mint="MINT",
+            trigger_ts=1,
+            expires_ts=2,
+            liquidity_sol=40.0,
+            pool="pump-amm",
+            mcap_sol=None,
+        )
+
+    def test_in_flight_entry_is_not_expired(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            pending = self._pending()
+            pending.in_flight = True
+            lane.pending[pending.mint] = pending
+            lane.expire_pending(now_ms=10_000)
+            self.assertIs(lane.pending.get(pending.mint), pending)
+            pending.in_flight = False
+            lane.expire_pending(now_ms=10_000)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(lane.skips["entry_window_expired"], 1)
+
+    def test_confirmed_fill_books_after_the_pending_disappeared(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            prepared = _prepared_order()
+            pending = self._pending()
+            lane.pending[pending.mint] = pending
+            # Simulate the pre-fix race: expiry removes the pending while the
+            # broadcast is awaiting, then the confirmed fill returns.
+            lane.pending.pop(pending.mint, None)
+            fill = _fill_for(prepared)
+            lane._open_live(
+                pending, entry_ts=pending.trigger_ts, entry_px=1e-6, fill=fill
+            )
+            self.assertIn(pending.mint, lane.positions)
+            self.assertEqual(
+                lane.positions[pending.mint].entry_signature, fill.signature
+            )
+            self.assertEqual(len(lane.prints[pending.mint]), 1)
+            # A duplicate callback for the same signature must not reopen it.
+            lane._open_live(
+                pending, entry_ts=pending.trigger_ts, entry_px=1e-6, fill=fill
+            )
+            self.assertEqual(len(lane.prints[pending.mint]), 1)
+
+    def test_ambiguous_broadcast_reconciles_its_own_signature(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                reconcile_state="confirmed_unverified",
+                execute_error=LiveExecutionError(
+                    "live_execute_network", "HTTP 502"
+                ),
+            )
+            fill = asyncio.run(
+                lane._execute_live_prepared(
+                    _prepared_order(), action="entry", mint="MINT"
+                )
+            )
+            self.assertIsNone(fill)
+            self.assertEqual(lane.live.reconciled, ["sig-entry"])  # type: ignore[union-attr]
+            self.assertEqual(_intents(tmp)[-1]["signature"], "sig-entry")
+
+
+class BackgroundTaskTests(unittest.TestCase):
+    def test_quote_task_releases_the_inflight_slot_on_error(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            pending = LiveRaceTests._pending()
+            lane.pending[pending.mint] = pending
+
+            async def boom(*_args: object) -> None:
+                raise RuntimeError("quote crashed")
+
+            lane._quoted_open = boom  # type: ignore[assignment]
+            lane._begin_quoted_open(pending, 1, 1e-6)
+            await asyncio.sleep(0.05)
+            self.assertNotIn(pending.mint, lane.quote_inflight)
+            self.assertFalse(lane.quote_tasks)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_shutdown_cancels_tracked_rpc_tasks(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            started = asyncio.Event()
+
+            async def forever() -> None:
+                started.set()
+                await asyncio.sleep(3600)
+
+            task = lane._spawn_rpc(forever())
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await lane.shutdown()
+            self.assertTrue(task.cancelled())
+            self.assertFalse(lane._rpc_tasks)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+
+class CliValidationTests(unittest.TestCase):
+    def test_rejects_unusable_ranges(self) -> None:
+        cases = [
+            ["--horizon-s", "0"],
+            ["--tick-ms", "0"],
+            ["--entry-window-ms", "0"],
+            ["--max-open", "0"],
+            ["--fee", "1.5"],
+            ["--min-notional-sol", "0"],
+            ["--min-first-print-sol", "-1"],
+            ["--min-liquidity-sol", "-1"],
+        ]
+        for extra in cases:
+            with self.subTest(extra=extra):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(SystemExit):
+                        main(
+                            [
+                                "--run-dir",
+                                tmp,
+                                "--no-notify",
+                                "--status-every-s",
+                                "0",
+                                *extra,
+                            ]
+                        )
 
 
 class CanaryPresetTests(unittest.TestCase):

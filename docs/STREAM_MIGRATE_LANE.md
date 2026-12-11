@@ -820,3 +820,25 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   pinned canary value. Summary-only runs that observed candidates or counted
   gate/skip activity are treated as history when `state.json` disappears.
   Live trading remains disabled.
+* **2026-12-11 — fourth audit pass, live race and shutdown hardening.**
+  Strategy and fingerprints are unchanged. (1) A `PendingEntry` is marked
+  in flight while its order is signed/broadcast/reconciled, so the 250 ms
+  tick loop can no longer expire it mid-execution; `_open_live` also books a
+  confirmed fill idempotently on its signature if the pending disappeared, so
+  a landed buy cannot become an untracked position. (2) The broadcast
+  signature is now captured per execution instead of a shared instance slot,
+  so overlapping entry and exit orders reconcile their own transaction. (3)
+  `summary.json` is written through a temp file and `os.replace`, and the
+  regime monitor treats an unreadable summary as absent instead of crashing.
+  (4) Shutdown drains in-flight live close tasks before closing the executor
+  and HTTP client. (5) HTTP 5xx/408/429 after a broadcast is ambiguous and is
+  reconciled; only 4xx is a definitive rejection. (6) CLI ranges are validated
+  (`--horizon-s`, `--tick-ms`, `--entry-window-ms`, `--max-open`, `--fee`,
+  `--min-notional-sol`, `--min-first-print-sol`, `--min-liquidity-sol`).
+  (7) A recovered fill is journaled with its real value, fee and rent, so a
+  crash-resume closes the position with the executed fee instead of 0. (8)
+  The quote in-flight slot is released even when the quote task raises, and
+  the periodic balance/wallet refreshes are tracked and cancelled on shutdown.
+  (9) The canonical oxfile command no longer passes `--allow-legacy-state`
+  permanently; a pre-fingerprint sample is audited once with the flag.
+  Live trading remains disabled.

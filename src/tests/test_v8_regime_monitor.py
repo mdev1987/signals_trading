@@ -91,6 +91,16 @@ def write_run(
 
 
 class SummariseTests(unittest.TestCase):
+    def test_unreadable_summary_falls_back_instead_of_crashing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = write_run(Path(tmp), [trade(day=0, return_pct=0.10, pnl=0.005)])
+            # An OSError (here, a directory where the file should be) must not
+            # kill the monitor; it should use the CLI defaults.
+            (run / "summary.json").unlink()
+            (run / "summary.json").mkdir()
+            cases = summarise(run, 0.0125, 0.1)
+        self.assertEqual(cases["closed"], 1)
+
     def test_ledger_numbers_match_the_trade_rows(self) -> None:
         trades = [
             trade(day=0, return_pct=0.10, pnl=0.005),

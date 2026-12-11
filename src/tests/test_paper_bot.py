@@ -2760,6 +2760,26 @@ class LiveOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order["transaction"], "signed-tx")
         self.assertEqual(len(client.calls), 2)
 
+    async def test_server_error_after_broadcast_is_ambiguous(self) -> None:
+        response = _FakeResponse(502)
+        response.text = "bad gateway"
+        client = _FakeHttpClient([response])
+        executor = self.executor(client)
+        with self.assertRaises(LiveExecutionError) as raised:
+            await executor._post_execute("signed", "rid", action="entry")
+        # A gateway can fail after forwarding the order; reconcile by
+        # signature instead of assuming the swap did not land.
+        self.assertEqual(raised.exception.reason, "live_execute_network")
+
+    async def test_client_error_after_broadcast_is_definitive(self) -> None:
+        response = _FakeResponse(400)
+        response.text = "bad request"
+        client = _FakeHttpClient([response])
+        executor = self.executor(client)
+        with self.assertRaises(LiveExecutionError) as raised:
+            await executor._post_execute("signed", "rid", action="entry")
+        self.assertEqual(raised.exception.reason, "live_execute_rejected")
+
     async def test_missing_transaction_widens_slippage(self) -> None:
         client = _FakeHttpClient(
             [

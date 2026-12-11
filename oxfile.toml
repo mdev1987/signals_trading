@@ -56,10 +56,15 @@ version = 1
 #
 # The retired Telegram lane is `paper-bot` in ./oxfile.paper-bot.retired.toml
 # and stays stopped.
+#
+# The canonical command deliberately omits --allow-legacy-state: a pre-
+# fingerprint sample must be audited and resumed with that flag once, then
+# restarted normally so the guard is not permanently bypassed. The v8 frozen
+# sample already carries a fingerprint once it has been migrated.
 
 [[apps]]
 name = "stream-migrate"
-command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v8_firstprint05_20261206 --allow-legacy-state --min-liquidity-sol 30 --allowed-pools pump-amm --horizon-s 30 --freshness-ms 60000 --entry-window-ms 5000 --entry-deadline-ms 150 --min-notional-sol 0.01 --min-first-print-sol 0.5 --notional-sol 0.1 --fee 0.0125 --max-open 10 --cabalspy-sample 0 --record-min-liquidity-sol 0 --quote-checks --entry-quote-required --quote-slippage-bps 50 --quote-max-slippage-bps 1000 --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --notify"
+command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v8_firstprint05_20261206 --min-liquidity-sol 30 --allowed-pools pump-amm --horizon-s 30 --freshness-ms 60000 --entry-window-ms 5000 --entry-deadline-ms 150 --min-notional-sol 0.01 --min-first-print-sol 0.5 --notional-sol 0.1 --fee 0.0125 --max-open 10 --cabalspy-sample 0 --record-min-liquidity-sol 0 --quote-checks --entry-quote-required --quote-slippage-bps 50 --quote-max-slippage-bps 1000 --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --notify"
 cwd = "/home/mdev/Programming/signals_trading"
 restart_policy = "always"
 max_restarts = 100

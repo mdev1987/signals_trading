@@ -1073,6 +1073,15 @@ class LiveSolanaExecutor:
             raise LiveExecutionError(
                 "live_execute_auth", f"HTTP {response.status_code}"
             )
+        if response.status_code >= 500 or response.status_code in (408, 429):
+            # A proxy or gateway can return this after the order reached the
+            # swap endpoint. Treat it as ambiguous and reconcile by signature
+            # instead of assuming the transaction did not land.
+            raise LiveExecutionError(
+                "live_execute_network",
+                f"HTTP {response.status_code} after broadcast: "
+                f"{response.text[:300]}",
+            )
         if response.status_code >= 400:
             raise LiveExecutionError(
                 "live_execute_rejected",

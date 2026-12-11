@@ -173,7 +173,9 @@ def summarise(run_dir: Path, fee: float, notional_sol: float) -> dict[str, Any]:
     if summary_path.exists():
         try:
             summary = json.loads(summary_path.read_text())
-        except json.JSONDecodeError:
+        except (OSError, json.JSONDecodeError):
+            # The lane now replaces the file atomically, but a reader on an
+            # older run directory (or a transient I/O error) must not crash.
             summary = {}
 
     config = summary.get("config", {})
