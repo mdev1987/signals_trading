@@ -43,7 +43,7 @@ class OxfileLaneTests(unittest.TestCase):
         flags = _flags(_app())
         self.assertEqual(
             Path(flags["--run-dir"]).name,
-            "stream_migrate_v8_firstprint05_20261206",
+            "stream_migrate_v8_firstprint05_20261211",
         )
 
     def test_v8_gate_is_deployed(self) -> None:

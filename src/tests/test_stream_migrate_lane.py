@@ -2332,7 +2332,7 @@ class RunLaneScriptTests(unittest.TestCase):
     def test_canonical_directory_is_the_only_automatic_exception(self) -> None:
         text = self.SCRIPT.read_text(encoding="utf-8")
         self.assertIn(
-            "output/paper/stream_migrate_v8_firstprint05_20261206", text
+            "output/paper/stream_migrate_v8_firstprint05_20261211", text
         )
         self.assertIn("ALLOW_LEGACY_STATE", text)
         # The old unconditional opt-in must be gone.
