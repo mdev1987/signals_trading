@@ -144,6 +144,49 @@ by an exit rule on the mark path either. This closes the exit-management line
 different entry edge (see `docs/NEXT_STAGE.md` direction B), not another exit
 parameter.
 
+### 5a. Mechanism — the mark whipsaws intra-window
+
+The tally above is not noise; the mark path itself is the reason. At trail
+−15 % on the two full windows, the trades the ratchet turns into a ≤ −40 %
+loss are trades whose 30 s baseline is a *winner*:
+
+| window | mint | ratchet exit | 30 s baseline | peak |
+| --- | --- | ---: | ---: | ---: |
+| 11-21 | `DkHsZ1kj…` | **−48 %** @ 15.0 s | **+1 %** | +3 % |
+| 11-21 | `ACVkPjBR…` | **−68 %** @ 9.3 s | **+16 %** | +17 % |
+| 11-22 | `GY23Cdhs…` | **−47 %** @ 35.6 s | **+6 %** | +8 % |
+| 11-22 | `82mseLFa…` | **−52 %** @ 33.6 s | −3 % | +3 % |
+
+On 11-21 the token crashes 50–70 % *inside the 30 s window* and recovers before
+the horizon; on 11-22 the crash happens just after 30 s, which the 60 s
+`max_hold` reaches but the baseline does not. Either way, an intra-window
+trigger sells the low and the horizon exit rides it out. That is also why the
+v9 fixed stop failed: the mark gaps, so the first breaching print can be the
+whipsaw trough, and the same trades are counted both as "clipped winners" and
+as new `tail40` losses.
+
+### 5b. Third window — 2026-12-11 (partial), and why it does not overturn
+
+The full 12-11 `02–11` window used by v9 was not available locally; the replay
+server reset on 6 of 10 hours. The four complete hours (`07, 09, 10, 11`), at
+50 bps/side, n = 14:
+
+| variant | PnL SOL | PF | win | p10 | tail40 | trail exits | clipped winners |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **30 s baseline** | **+0.0209** | 1.74 | 57 % | −5.3 % | 0.0 % | — | — |
+| 60 s, no trail | +0.0103 | 1.19 | 71 % | −16.7 % | 0.0 % | 0 | 0 |
+| trail −15 % | +0.0451 | 3.72 | 71 % | −0.7 % | 0.0 % | 3 | 0 |
+| trail −10 % | +0.0383 | 2.52 | 71 % | −5.0 % | 0.0 % | 3 | 0 |
+
+Here the ratchet adds no tail and is positive — the two full windows' whipsaws
+did not recur in these 14 trades. It does **not** change the decision: n = 14
+is too small to promote anything, the other levels are flat-to-worse, and the
+pre-registered rule is already failed on the two full windows. It is reported
+for honesty: the ratchet is not *uniformly* harmful, it is **unreliable** —
+whether it helps or hurts depends on whether the window contains a whipsaw, and
+that is not knowable at entry. An effect that flips sign across windows is not
+an edge.
+
 ## 6. Reproduce
 
 ```bash
