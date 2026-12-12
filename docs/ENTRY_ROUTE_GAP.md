@@ -101,6 +101,39 @@ run on every close.
    scaling.
 5. Do **not** add stops, trailing, or entry filters — all rejected on this data.
 
+## 6a. Instrumentation now in place (2026-12-12)
+
+The lane already fetches the full Jupiter `/order` payload into `FillQuote.raw`
+and then discarded it, keeping only `router` and `price_sol`. It now persists a
+compact `route_plan` on every entry / roundtrip / exit quote row
+(`route_plan_summary` in `src/stream_migrate_lane.py`): one entry per hop with
+the venue `label`, the pool `amm` key, the per-hop `in_amount` / `out_amount`
+and the `bps` share. This is read-only and changes no price, guard or decision.
+
+That answers the *first half* of the entry question from the next sample: the
+`route_plan` shows **which venue** produced the ~0.80× price — if it is
+`Pump.fun` (the old bonding curve) or a different pool than `pump-amm`, the
+mechanism is confirmed and the remaining question is only capacity.
+
+**Rent reclaim (#2) needs no work:** it is already implemented in both the lane
+(`live_reclaim_ata_rent`) and the executor (`CloseResult.rent_sol`), default off
+only so the frozen canary cannot change silently. A live variant enables it.
+
+**Resolving the fill itself (forward-only).** The remaining half — does the
+route *fill* 0.1 SOL at that price — cannot be answered from history because the
+pools move. Two clean options, both forward-only and both no-broadcast:
+
+* **Unsigned simulation.** `/build` with a throwaway `taker` pubkey returns the
+  swap instructions and the quote in one response; assemble the v0 transaction
+  and submit it to Helius `simulateTransaction` with `sigVerify: false`. Nothing
+  is signed or broadcast, and the simulation returns the real `postTokenBalances`,
+  i.e. the actual `outAmount`. Run it on the next N entries and compare the
+  simulated `outAmount` with the quote's.
+* **Tiny funded fill.** One real 0.1 SOL round trip once live execution is
+  allowed; end-to-end truth, including latency and the route actually landing.
+
+Until one of those runs, the +1.57 SOL model stays a **quote**, not a result.
+
 ## 7. Reproduce
 
 ```bash

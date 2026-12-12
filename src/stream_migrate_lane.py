@@ -789,6 +789,41 @@ async def _sampled_out() -> dict[str, Any]:
     return {"skipped": "sampled_out"}
 
 
+def route_plan_summary(
+    payload: dict[str, Any] | None,
+) -> list[dict[str, Any]] | None:
+    """Compact venue view of a Jupiter ``/order`` route plan.
+
+    Records where a quote was routed (venue label, pool/AMM key and the in/out
+    amount of each hop) so a later analysis can ask whether a cheap entry price
+    came from the pump-amm pool or another venue — the open question in
+    ``docs/ENTRY_ROUTE_GAP.md``. Read-only: it never changes a price, a guard or
+    a decision.
+    """
+    if not isinstance(payload, dict):
+        return None
+    plan = payload.get("routePlan")
+    if not isinstance(plan, list) or not plan:
+        return None
+    hops: list[dict[str, Any]] = []
+    for hop in plan:
+        if not isinstance(hop, dict):
+            continue
+        info = hop.get("swapInfo")
+        if not isinstance(info, dict):
+            info = {}
+        hops.append(
+            {
+                "label": info.get("label"),
+                "amm": info.get("ammKey"),
+                "in_amount": info.get("inAmount"),
+                "out_amount": info.get("outAmount"),
+                "bps": hop.get("bps"),
+            }
+        )
+    return hops or None
+
+
 # ---------------------------------------------------------------------------
 # Lane
 # ---------------------------------------------------------------------------
@@ -3160,6 +3195,7 @@ class StreamMigrateLane:
                     "latency_ms": quote.latency_ms,
                     "router": quote.router,
                     "request_id": quote.request_id,
+                    "route_plan": route_plan_summary(quote.raw),
                 }
             )
             self.quote_ok["entry"] += 1
@@ -3260,6 +3296,7 @@ class StreamMigrateLane:
                     "latency_ms": quote.latency_ms,
                     "router": quote.router,
                     "request_id": quote.request_id,
+                    "route_plan": route_plan_summary(quote.raw),
                 }
             )
             self.quote_ok["roundtrip"] += 1
@@ -3347,6 +3384,7 @@ class StreamMigrateLane:
                     "latency_ms": quote.latency_ms,
                     "router": quote.router,
                     "request_id": quote.request_id,
+                    "route_plan": route_plan_summary(quote.raw),
                 }
             )
             self.quote_ok["exit"] += 1
