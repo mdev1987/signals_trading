@@ -199,6 +199,19 @@ class ReplayTests(unittest.TestCase):
         entry = result["entries"][0]
         self.assertEqual([price for _, price in entry.marks], [1.0, 1.5, 0.8])
 
+    def test_replay_records_the_first_print_signer(self) -> None:
+        # The first qualifying BUY print's txSigner is the wallet a smart-money
+        # gate would label against CabalSpy; later prints must not overwrite it.
+        events = [
+            migrate(),
+            {**buy(1_000_100, 1.0), "txSigner": "WALLET_A"},
+            {**buy(1_010_000, 1.5), "txSigner": "WALLET_B"},
+            buy(1_100_000, 0.8, mint="OTHER"),
+        ]
+        result = self.run_replay(events)
+        self.assertEqual(len(result["entries"]), 1)
+        self.assertEqual(result["entries"][0].first_print_signer, "WALLET_A")
+
 
 class BuildRowsTests(unittest.TestCase):
     def test_rows_carry_the_horizon_counterfactual(self) -> None:

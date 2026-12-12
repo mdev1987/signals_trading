@@ -102,6 +102,10 @@ class Open:
         return self.entry_ts + self.horizon_ms
 
     horizon_ms: int = 30_000
+    # Wallet that signed the first qualifying BUY print. PIT: the archive
+    # carries ``txSigner`` on every event, so this is the buyer of the entry
+    # print and can be labelled against CabalSpy without any look-ahead.
+    first_print_signer: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,6 +407,9 @@ def replay(
             first_print_sol=notional,
             marks=[(ts, px)],
             horizon_ms=config.horizon_ms,
+            first_print_signer=(
+                str(event.get("txSigner")) if event.get("txSigner") else None
+            ),
         )
 
     close_due(last_ts)
