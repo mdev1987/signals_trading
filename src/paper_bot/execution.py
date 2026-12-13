@@ -319,9 +319,23 @@ def live_config_from_env(
             get("LIVE_MAX_SLIPPAGE_BPS", str(DEFAULT_MAX_SLIPPAGE_BPS))
             or DEFAULT_MAX_SLIPPAGE_BPS
         )
+    live_enabled = enabled and _enabled(get("LIVE_TRADING_ENABLED"))
+    private_key = get("SOLANA_PRIVATE_KEY")
+    if not private_key and live_enabled:
+        # A password-encrypted envelope (SOLANA_PRIVATE_KEY_ENC) is decrypted
+        # here, on boot, so the plain key never has to sit in .env. Imported
+        # lazily so paper mode does not need cryptography.
+        from key_crypto import KeyCryptoError, resolve_private_key
+
+        try:
+            private_key = resolve_private_key(env)
+        except KeyCryptoError as exc:
+            raise LiveExecutionError(
+                "live_key_unlock_failed", str(exc)
+            ) from exc
     return LiveExecutionConfig(
-        enabled=enabled and _enabled(get("LIVE_TRADING_ENABLED")),
-        private_key=get("SOLANA_PRIVATE_KEY"),
+        enabled=live_enabled,
+        private_key=private_key,
         rpc_url=get("SOLANA_RPC_URL"),
         api_key=get("JUPITER_API_KEY"),
         base_url=get("JUPITER_BASE_URL", DEFAULT_BASE_URL),

@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "base58>=2.1.1",
+    "cryptography>=51.0.1",
     "numpy>=2.5.4",
     "orjson>=3.13.0",
     "pandas>=3.1.1",

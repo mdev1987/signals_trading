@@ -51,6 +51,27 @@ Live also needs `--mode live --execute` in the app command. It is not enabled
 anywhere, and the only pre-registered path to it is
 [`docs/V8_LIVE_CANARY_PREREGISTRATION.md`](docs/V8_LIVE_CANARY_PREREGISTRATION.md).
 
+## Encrypted taker key (live)
+
+Do not keep the base58 key in `.env`. Encrypt it at rest and let the process
+decrypt it in memory when live mode boots:
+
+```bash
+env PYTHONPATH=src .venv/bin/python src/key_crypto.py encrypt
+# -> SOLANA_PRIVATE_KEY_ENC=v1:<salt>:<token>
+```
+
+Put that line in `.env`, leave `SOLANA_PRIVATE_KEY` blank, keep
+`LIVE_TRADING_ENABLED=0` until you mean it. On live boot the password is asked
+for on the terminal; a wrong password fails the envelope's HMAC and live refuses
+to start. Crypto: PBKDF2-HMAC-SHA256 (600k) → Fernet (AES-128-CBC + HMAC).
+
+For a supervised service with no terminal (oxmgr/systemd) set
+`SOLANA_KEY_PASSWORD`; the interactive prompt is preferred and is refused, not
+skipped, when there is no terminal. This protects the key *at rest* — it does
+not move it off the host, so pair it with a dedicated hot wallet and host
+hardening (`docs/KEY_CUSTODY.md`).
+
 ## Operate
 
 ```bash
