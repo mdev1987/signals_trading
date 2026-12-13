@@ -1,4 +1,4 @@
-# v8-directentry — entry-impact fallback, rent reclaim, 0.5 SOL stake
+# v8-directentry — entry-impact fallback, rent reclaim, 0.2 SOL stake
 
 Status: **pre-registered 2026-12-13, before the sample is read.** Paper only.
 Live trading stays disabled. The `stream_migrate_v8_firstprint05_20261211`
@@ -24,7 +24,7 @@ with this one.
 | --- | --- | --- |
 | `entry_impact_fallback` | absent (guard always drops) | `--entry-impact-fallback` |
 | `live_reclaim_ata_rent` | off | `--live-reclaim-ata-rent` |
-| `notional_sol` | 0.1 | **0.5** |
+| `notional_sol` | 0.1 | **0.2** |
 
 **`entry_impact_fallback`.** When the aggregator buy route reports an unusable
 impact (missing, or ≤ −ceiling) but the direct pump-amm pool quote for the same
@@ -38,7 +38,7 @@ is identical to v8. Paper only: the live path has no direct-pool router, so
 returns its 0.00203928 SOL. A no-op in paper; it exists so the live path does
 not lock 2.04 %/position, which on the 178-trade sample is 0.363 SOL.
 
-**`notional_sol 0.5`.** 5× the stake. PnL is linear in size and the book was
+**`notional_sol 0.2`.** Double the stake. PnL is linear in size and the book was
 idle; the tail is the risk (see §4).
 
 ## 3. What is NOT changed
@@ -53,7 +53,7 @@ no trailing, no new signal.
 | --- | --- |
 | run dir | `output/paper/stream_migrate_v8_directentry_20261213` |
 | starting SOL | 10.0 |
-| stake | 0.5 SOL |
+| stake | 0.2 SOL |
 | cost model | 1.25 %/side |
 | checkpoint | **300 closed** (minimum) |
 | promotion | PnL > 0, PF ≥ 1.20, `crash60` ≤ 2.5 %, no forced closes |

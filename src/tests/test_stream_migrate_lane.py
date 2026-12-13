@@ -179,8 +179,8 @@ class EnvFileTests(unittest.TestCase):
         self.assertEqual(env["TEST_LANE_TOKEN"], "123:abc")
         self.assertEqual(env["TEST_LANE_CHAT"], "42")
         self.assertEqual(env["TEST_LANE_PLAIN"], "value")
-        # Only a matching pair is syntax; a lone quote is part of the value.
-        self.assertEqual(env["TEST_LANE_UNBALANCED"], '"abc')
+        # A malformed line is dropped by python-dotenv, not kept raw.
+        self.assertNotIn("TEST_LANE_UNBALANCED", env)
 
 
 class ConsoleLogTests(unittest.TestCase):

@@ -1,19 +1,28 @@
-"""Pin the deployed lane definition in ``oxfile.toml``.
+"""Pin the deployed lane definition.
 
-The pre-registration in ``docs/V8_FIRST_PRINT_PREREGISTRATION.md`` says v8 keeps
-every v6 rule and adds one: the mint is abandoned when its first qualifying BUY
-print is below 0.5 SOL. This test fails if the tracked app definition drifts
-from that contract.
+The command in ``oxfile.toml`` carries only the sample identity
+(``--run-dir``); the strategy settings live in ``.env`` under ``LANE_*`` names
+(see ``.env.example``) and are resolved by ``src/config.py``. This test fails if
+the deployed sample, the "settings stay out of the command" rule, or the
+versioned copy of the settings drifts.
+
+The pre-registration is ``docs/DIRECTENTRY_PREREGISTRATION.md``.
 """
 
 from __future__ import annotations
 
 import shlex
+import sys
 import tomllib
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from config import read_env_file  # noqa: E402
 
 
 def _app() -> dict:
@@ -35,52 +44,58 @@ def _flags(app: dict) -> dict[str, str]:
 
 
 class OxfileLaneTests(unittest.TestCase):
-    def test_v6_holds_for_thirty_seconds(self) -> None:
-        flags = _flags(_app())
-        self.assertEqual(flags["--horizon-s"], "30")
-
-    def test_v6_uses_its_clean_run_directory(self) -> None:
+    def test_points_at_the_deployed_sample(self) -> None:
         flags = _flags(_app())
         self.assertEqual(
             Path(flags["--run-dir"]).name,
             "stream_migrate_v8_directentry_20261213",
         )
 
-    def test_v8_gate_is_deployed(self) -> None:
-        flags = _flags(_app())
-        self.assertEqual(flags["--min-first-print-sol"], "0.5")
-        self.assertEqual(flags["--notional-sol"], "0.5")
-
-    def test_directentry_fallback_and_rent_reclaim_are_deployed(self) -> None:
-        flags = _flags(_app())
-        # Both are present as bare boolean flags (no value token).
+    def test_settings_stay_out_of_the_command(self) -> None:
         command = _app()["command"]
-        self.assertIn("--entry-impact-fallback", command)
-        self.assertIn("--live-reclaim-ata-rent", command)
-
-    def test_v6_trades_only_pump_amm(self) -> None:
-        flags = _flags(_app())
-        self.assertEqual(flags["--allowed-pools"], "pump-amm")
-
-    def test_v6_keeps_the_150_ms_entry_deadline(self) -> None:
-        flags = _flags(_app())
-        self.assertEqual(flags["--entry-deadline-ms"], "150")
-        # The quote window stays at v5's 5 s; it must outlive the print
-        # deadline so a slow Jupiter quote cannot erase a fast print.
-        self.assertEqual(flags["--entry-window-ms"], "5000")
-        self.assertEqual(flags["--min-notional-sol"], "0.01")
-
-    def test_v6_keeps_the_v3_entry_guards_and_costs(self) -> None:
-        flags = _flags(_app())
-        self.assertEqual(flags["--max-entry-price-impact-pct"], "25")
-        self.assertEqual(flags["--max-entry-price-gap"], "3")
-        self.assertEqual(flags["--min-liquidity-sol"], "30")
-        self.assertEqual(flags["--notional-sol"], "0.5")
-        self.assertEqual(flags["--fee"], "0.0125")
-        self.assertEqual(flags["--freshness-ms"], "60000")
+        for flag in (
+            "--horizon-s",
+            "--notional-sol",
+            "--allowed-pools",
+            "--min-first-print-sol",
+            "--max-entry-price-impact-pct",
+            "--entry-impact-fallback",
+        ):
+            self.assertNotIn(flag, command)
 
     def test_lane_is_paper_only(self) -> None:
         self.assertNotIn("--mode", _flags(_app()))
+
+
+class DeployedSettingsTests(unittest.TestCase):
+    """The versioned ``.env.example`` carries the deployed strategy values."""
+
+    EXPECTED = {
+        "LANE_MIN_LIQUIDITY_SOL": "30",
+        "LANE_ALLOWED_POOLS": "pump-amm",
+        "LANE_HORIZON_S": "30",
+        "LANE_FRESHNESS_MS": "60000",
+        "LANE_ENTRY_WINDOW_MS": "5000",
+        "LANE_ENTRY_DEADLINE_MS": "150",
+        "LANE_MIN_NOTIONAL_SOL": "0.01",
+        "LANE_MIN_FIRST_PRINT_SOL": "0.5",
+        "LANE_NOTIONAL_SOL": "0.2",
+        "LANE_FEE": "0.0125",
+        "LANE_MAX_OPEN": "10",
+        "LANE_CABALSPY_SAMPLE": "0",
+        "LANE_QUOTE_SLIPPAGE_BPS": "50",
+        "LANE_QUOTE_MAX_SLIPPAGE_BPS": "1000",
+        "LANE_MAX_ENTRY_PRICE_IMPACT_PCT": "25",
+        "LANE_MAX_ENTRY_PRICE_GAP": "3",
+        "LANE_ENTRY_IMPACT_FALLBACK": "1",
+        "LANE_LIVE_RECLAIM_ATA_RENT": "1",
+        "LANE_NOTIFY": "1",
+    }
+
+    def test_env_example_matches_the_deployed_strategy(self) -> None:
+        env = read_env_file(ROOT / ".env.example")
+        for key, value in self.EXPECTED.items():
+            self.assertEqual(env.get(key), value, key)
 
 
 if __name__ == "__main__":

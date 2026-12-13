@@ -53,11 +53,12 @@ import time
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 import httpx
 import websockets
 
+from config import apply_env_defaults, read_env_file
 from paper_bot.execution import (
     ATA_RENT_SOL,
     NETWORK_FEE_SOL,
@@ -4038,23 +4039,7 @@ class StreamMigrateLane:
 # CLI
 # ---------------------------------------------------------------------------
 def load_env(path: Path) -> dict[str, str]:
-    env: dict[str, str] = {}
-    if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            if key.startswith("export "):
-                key = key[len("export ") :].strip()
-            value = value.strip()
-            # dotenv-style quoted values: the quotes are syntax, not data.
-            # Left in, a quoted bot token is sent with the quotes and Telegram
-            # answers "The token `\"...\"` was rejected by the server."
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-                value = value[1:-1]
-            env[key] = value
+    env = read_env_file(path)
     env.update(os.environ)
     return env
 
@@ -4077,7 +4062,9 @@ def parse_allowed_pools(value: str) -> frozenset[str]:
     return pools
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(
+    env: Mapping[str, str] | None = None,
+) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode", default="paper", choices=("paper", "live")
@@ -4291,6 +4278,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="print a console status block every N seconds (0 disables)",
     )
     parser.add_argument("--log-level", default="INFO")
+    if env:
+        apply_env_defaults(parser, env)
     return parser
 
 
@@ -4379,10 +4368,21 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
     return config
 
 
+def _env_file_arg(argv: list[str]) -> Path:
+    """The ``--env-file`` value, read before parsing so defaults can use it."""
+    for index, token in enumerate(argv):
+        if token == "--env-file" and index + 1 < len(argv):
+            return Path(argv[index + 1])
+        if token.startswith("--env-file="):
+            return Path(token.split("=", 1)[1])
+    return Path(".env")
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = list(sys.argv[1:]) if argv is None else list(argv)
+    env = load_env(_env_file_arg(argv))
+    args = build_parser(env).parse_args(argv)
     apply_preset(args)
-    env = load_env(args.env_file)
     if args.mode == "live":
         if not args.execute:
             raise SystemExit("--mode live requires --execute")

@@ -70,7 +70,7 @@ exec "$PY" "$ROOT/src/stream_migrate_lane.py" \
   --horizon-s 30 --freshness-ms 60000 \
   --entry-window-ms 5000 --entry-deadline-ms 150 \
   --min-notional-sol 0.01 --min-first-print-sol 0.5 \
-  --notional-sol 0.5 --fee 0.0125 --max-open 10 \
+  --notional-sol 0.2 --fee 0.0125 --max-open 10 \
   --cabalspy-sample 0 --record-min-liquidity-sol 0 \
   --quote-checks --entry-quote-required \
   --quote-slippage-bps 50 --quote-max-slippage-bps 1000 \
