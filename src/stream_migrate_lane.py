@@ -248,6 +248,12 @@ class LaneConfig:
     # that prices a different market from the feed print we signalled.
     max_entry_price_impact_pct: float = 0.0
     max_entry_price_gap: float = 0.0
+    # v8-directentry: when the aggregator buy route reports an unusable impact
+    # (missing or <= -ceiling) but the direct pump-amm pool quote for the same
+    # size is inside the ceiling, keep the candidate and route the pool instead
+    # of dropping it. The aggregator impact field is unreliable on a freshly
+    # migrated pump-amm pool. Paper only (live has no direct-pool router yet).
+    entry_impact_fallback: bool = False
     # Telegram lifecycle notifications (start/pause/open/close/stop).
     notify: bool = False
     # Execution mode. ``paper`` is the default and is unchanged; ``live``
@@ -315,6 +321,7 @@ STRATEGY_KEYS: tuple[str, ...] = (
     "quote_timeout_s",
     "max_entry_price_impact_pct",
     "max_entry_price_gap",
+    "entry_impact_fallback",
 )
 
 # Execution settings that only exist in live mode. They are part of the live
@@ -369,6 +376,7 @@ CANARY_V8: dict[str, Any] = {
     "quote_timeout_s": 8.0,
     "max_entry_price_impact_pct": 25.0,
     "max_entry_price_gap": 3.0,
+    "entry_impact_fallback": False,
     "live_max_notional_sol": 0.1,
     "live_min_sol_reserve": 0.05,
     "live_max_daily_loss_sol": 0.15,
@@ -1747,6 +1755,29 @@ class StreamMigrateLane:
                 reason,
             )
 
+    def _entry_impact_fallback_ok(self, row: dict[str, Any]) -> bool:
+        """True when the direct pool can stand in for an unusable aggregator route.
+
+        The aggregator's ``priceImpact`` is unreliable on a freshly migrated
+        pump-amm pool: it can report -25 %..-100 % for a 0.1 SOL order whose
+        real impact is ~0.1 %. When the direct pump-amm quote for the same size
+        is inside the ceiling, the candidate is worth keeping. Read-only: it
+        changes which candidates are accepted, never a price. Paper only.
+        """
+        if not self.config.entry_impact_fallback:
+            return False
+        direct = row.get("direct")
+        if not isinstance(direct, dict) or not direct.get("ok"):
+            return False
+        ceiling = self.config.max_entry_price_impact_pct
+        impact = direct.get("price_impact_pct")
+        if impact is None:
+            return True
+        try:
+            return float(impact) > -ceiling
+        except (TypeError, ValueError):
+            return False
+
     def _entry_quote_rejection(
         self, row: dict[str, Any], entry_px: float
     ) -> str | None:
@@ -1755,21 +1786,31 @@ class StreamMigrateLane:
         The guards are data-integrity checks, not return filters: a 0.1 SOL
         order in a >= 30 SOL pool should not show a double-digit impact, and a
         route should price the market the feed print belongs to.
+
+        With ``entry_impact_fallback`` the impact check accepts a route when the
+        direct pump-amm quote is usable, because the aggregator impact is the
+        field that lies on these pools; the price-gap check still applies.
         """
         ceiling = self.config.max_entry_price_impact_pct
         impact = row.get("price_impact_pct")
         if ceiling > 0:
+            impact_value: float | None = None
+            if impact is not None:
+                try:
+                    impact_value = float(impact)
+                except (TypeError, ValueError):
+                    impact_value = None
             # Fail closed: a route whose impact the provider could not report
-            # is not a route this guard has cleared. Missing or malformed data
-            # used to pass, which made the ceiling conditional on the API.
-            if impact is None:
-                return "entry_quote_impact_missing"
-            try:
-                impact_value = float(impact)
-            except (TypeError, ValueError):
-                return "entry_quote_impact_missing"
-            if impact_value <= -ceiling:
-                return "entry_quote_impact"
+            # is not a route this guard has cleared.
+            if impact_value is None or impact_value <= -ceiling:
+                if self._entry_impact_fallback_ok(row):
+                    row["entry_impact_fallback"] = True
+                else:
+                    return (
+                        "entry_quote_impact"
+                        if impact_value is not None
+                        else "entry_quote_impact_missing"
+                    )
         gap = self.config.max_entry_price_gap
         quote_px = row.get("price_sol")
         if gap > 0 and quote_px and entry_px > 0:
@@ -4166,6 +4207,12 @@ def build_parser() -> argparse.ArgumentParser:
         "(0 = off)",
     )
     parser.add_argument(
+        "--entry-impact-fallback",
+        action="store_true",
+        help="accept a buy route whose aggregator impact is unusable when the "
+        "direct pump-amm pool quote is inside the ceiling (paper only)",
+    )
+    parser.add_argument(
         "--live-max-notional-sol",
         type=float,
         default=0.02,
@@ -4309,6 +4356,7 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         quote_timeout_s=args.quote_timeout_s,
         max_entry_price_impact_pct=args.max_entry_price_impact_pct,
         max_entry_price_gap=args.max_entry_price_gap,
+        entry_impact_fallback=args.entry_impact_fallback,
         notify=args.notify,
         mode=args.mode,
         execute=args.execute,
@@ -4342,6 +4390,11 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--mode live requires LIVE_TRADING_ENABLED=1")
     elif args.execute:
         raise SystemExit("--execute is only valid with --mode live")
+    if args.entry_impact_fallback and args.mode == "live":
+        raise SystemExit(
+            "--entry-impact-fallback is paper-only: live must route the "
+            "direct pump-amm pool, which is not implemented"
+        )
     if not 0.0 <= args.cabalspy_sample <= 1.0:
         raise SystemExit("--cabalspy-sample must be between 0 and 1")
     if args.starting_sol <= 0:

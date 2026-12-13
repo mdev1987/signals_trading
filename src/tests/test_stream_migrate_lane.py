@@ -689,6 +689,59 @@ class QuoteGuardTests(unittest.TestCase):
             self._reject(price_sol=0.01e-6), "entry_quote_price_gap"
         )
 
+    def _reject_with(self, lane_kwargs: dict, row: dict) -> str | None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = self._lane(tmp, None, **lane_kwargs)
+            return lane._entry_quote_rejection(row, 1e-6)
+
+    @staticmethod
+    def _bad_impact_row(**overrides) -> dict:
+        row = {
+            "ok": True,
+            "price_sol": 1e-6,
+            "price_impact_pct": -100.0,
+            "direct": {"ok": True, "price_impact_pct": 0.11},
+        }
+        row.update(overrides)
+        return row
+
+    def test_impact_fallback_is_off_by_default(self) -> None:
+        self.assertEqual(
+            self._reject_with({}, self._bad_impact_row()),
+            "entry_quote_impact",
+        )
+
+    def test_impact_fallback_accepts_when_direct_route_is_fine(self) -> None:
+        row = self._bad_impact_row()
+        self.assertIsNone(
+            self._reject_with({"entry_impact_fallback": True}, row)
+        )
+        self.assertTrue(row.get("entry_impact_fallback"))
+
+    def test_impact_fallback_needs_a_direct_quote(self) -> None:
+        row = self._bad_impact_row()
+        row.pop("direct")
+        self.assertEqual(
+            self._reject_with({"entry_impact_fallback": True}, row),
+            "entry_quote_impact",
+        )
+
+    def test_impact_fallback_does_not_excuse_a_price_gap(self) -> None:
+        row = self._bad_impact_row(price_sol=10e-6)
+        self.assertEqual(
+            self._reject_with({"entry_impact_fallback": True}, row),
+            "entry_quote_price_gap",
+        )
+
+    def test_impact_fallback_needs_a_usable_direct_impact(self) -> None:
+        row = self._bad_impact_row(
+            direct={"ok": True, "price_impact_pct": -100.0}
+        )
+        self.assertEqual(
+            self._reject_with({"entry_impact_fallback": True}, row),
+            "entry_quote_impact",
+        )
+
     def test_guarded_entry_does_not_open_and_is_counted(self) -> None:
         class VoidRoute:
             async def entry_quote(self, *args, **kwargs):
@@ -2332,7 +2385,7 @@ class RunLaneScriptTests(unittest.TestCase):
     def test_canonical_directory_is_the_only_automatic_exception(self) -> None:
         text = self.SCRIPT.read_text(encoding="utf-8")
         self.assertIn(
-            "output/paper/stream_migrate_v8_firstprint05_20261211", text
+            "output/paper/stream_migrate_v8_directentry_20261213", text
         )
         self.assertIn("ALLOW_LEGACY_STATE", text)
         # The old unconditional opt-in must be gone.
@@ -2509,6 +2562,7 @@ class CanaryPresetTests(unittest.TestCase):
                 "quote_timeout_s": 8.0,
                 "max_entry_price_impact_pct": 25.0,
                 "max_entry_price_gap": 3.0,
+                "entry_impact_fallback": False,
                 "live_max_notional_sol": 0.1,
                 "live_min_sol_reserve": 0.05,
                 "live_max_daily_loss_sol": 0.15,

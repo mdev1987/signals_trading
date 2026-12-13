@@ -28,8 +28,8 @@ fi
 # Keep the sample name stable across restarts. On a host that already has the
 # canonical run directory, resume it; otherwise start a clearly separate one.
 if [[ -z "${RUN_DIR:-}" ]]; then
-  if [[ -d "$ROOT/output/paper/stream_migrate_v8_firstprint05_20261211" ]]; then
-    RUN_DIR="$ROOT/output/paper/stream_migrate_v8_firstprint05_20261211"
+  if [[ -d "$ROOT/output/paper/stream_migrate_v8_directentry_20261213" ]]; then
+    RUN_DIR="$ROOT/output/paper/stream_migrate_v8_directentry_20261213"
   else
     RUN_DIR="$ROOT/output/paper/stream_migrate_v8_panel"
   fi
@@ -42,7 +42,7 @@ export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 # pre-fingerprint state.json is refused unless ALLOW_LEGACY_STATE=1 is set
 # explicitly for a one-time audited migration. This prevents a user-supplied
 # directory from silently bypassing the strategy fingerprint check.
-CANONICAL_RUN_DIR="$ROOT/output/paper/stream_migrate_v8_firstprint05_20261211"
+CANONICAL_RUN_DIR="$ROOT/output/paper/stream_migrate_v8_directentry_20261213"
 _abs() { ( cd "$1" 2>/dev/null && pwd -P ) || printf '%s\n' "$1"; }
 LEGACY_FLAG=()
 if [[ -f "$RUN_DIR/state.json" ]] && ! grep -q '"strategy"' "$RUN_DIR/state.json"; then
@@ -70,10 +70,11 @@ exec "$PY" "$ROOT/src/stream_migrate_lane.py" \
   --horizon-s 30 --freshness-ms 60000 \
   --entry-window-ms 5000 --entry-deadline-ms 150 \
   --min-notional-sol 0.01 --min-first-print-sol 0.5 \
-  --notional-sol 0.1 --fee 0.0125 --max-open 10 \
+  --notional-sol 0.5 --fee 0.0125 --max-open 10 \
   --cabalspy-sample 0 --record-min-liquidity-sol 0 \
   --quote-checks --entry-quote-required \
   --quote-slippage-bps 50 --quote-max-slippage-bps 1000 \
   --max-entry-price-impact-pct 25 --max-entry-price-gap 3 \
+  --entry-impact-fallback --live-reclaim-ata-rent \
   --notify \
   "$@"

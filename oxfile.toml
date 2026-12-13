@@ -65,10 +65,19 @@ version = 1
 # Reset 2026-12-11: a fresh v8 sample starts in a new run directory at 10.00
 # SOL. The 20261206 sample (37 closed, -0.0561 SOL) is frozen and never
 # pooled with it.
+#
+# Reset 2026-12-13 (v8-directentry): the 20261211 sample is frozen at 178
+# closed (+0.9780 SOL, PF 1.98) and is never pooled. The new sample adds the
+# entry-impact fallback (keep a candidate the aggregator impact guard would
+# drop, when the direct pump-amm pool quote is inside the ceiling), enables
+# ATA-rent reclaim for the live path, and raises the stake to 0.50 SOL (the
+# 20261211 sample never used more than 0.20 SOL of the 10 SOL book). The
+# fallback is paper-only; live would have to route the direct pool.
+# Pre-registration: docs/DIRECTENTRY_PREREGISTRATION.md.
 
 [[apps]]
 name = "stream-migrate"
-command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v8_firstprint05_20261211 --starting-sol 10 --min-liquidity-sol 30 --allowed-pools pump-amm --horizon-s 30 --freshness-ms 60000 --entry-window-ms 5000 --entry-deadline-ms 150 --min-notional-sol 0.01 --min-first-print-sol 0.5 --notional-sol 0.1 --fee 0.0125 --max-open 10 --cabalspy-sample 0 --record-min-liquidity-sol 0 --quote-checks --entry-quote-required --quote-slippage-bps 50 --quote-max-slippage-bps 1000 --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --notify"
+command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v8_directentry_20261213 --starting-sol 10 --min-liquidity-sol 30 --allowed-pools pump-amm --horizon-s 30 --freshness-ms 60000 --entry-window-ms 5000 --entry-deadline-ms 150 --min-notional-sol 0.01 --min-first-print-sol 0.5 --notional-sol 0.5 --fee 0.0125 --max-open 10 --cabalspy-sample 0 --record-min-liquidity-sol 0 --quote-checks --entry-quote-required --quote-slippage-bps 50 --quote-max-slippage-bps 1000 --max-entry-price-impact-pct 25 --max-entry-price-gap 3 --entry-impact-fallback --live-reclaim-ata-rent --notify"
 cwd = "/home/mdev/Programming/signals_trading"
 restart_policy = "always"
 max_restarts = 100
