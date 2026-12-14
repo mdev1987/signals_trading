@@ -1,7 +1,7 @@
 # v8-firstquote — do not chase a mint the router cannot quote at the print
 
-Status: **pre-registered 2026-12-14, not launched, no trade exists.** Paper only.
-This is a **new sample in a new run directory**, never pooled with
+Status: **pre-registered and launched 2026-12-14, before any trade.** Paper
+only. This is a **new sample in a new run directory**, never pooled with
 `stream_migrate_v8_directentry_20261213`, the frozen
 `stream_migrate_v8_firstprint05_20261211`, v9, v4, TP50, Stage A or the
 archive. `LIVE_TRADING_ENABLED` stays `0`.
@@ -67,8 +67,11 @@ Inherited, unchanged: `--entry-impact-fallback`, `--max-entry-price-impact-pct
 `--entry-window-ms 5000`, `--min-first-print-sol 0.5`, the guards and the
 recording.
 
-The flag does not exist yet. It is added with its own tests **only as part of
-launching this sample**; until then this document is a plan, not a contract.
+The flag is implemented with its own tests: `--entry-quote-not-ready-retries`,
+part of the strategy fingerprint, exposed as
+`LANE_ENTRY_QUOTE_NOT_READY_RETRIES` (default 8, the v8 loop). The variant sets
+it to 0 in its app env block. `docs/FIRSTQUOTE_PREREGISTRATION.md` is committed
+before the run directory has its first trade.
 
 ## 3. Run identity
 
@@ -86,11 +89,10 @@ the same migration stream, and directentry's retry cohort **is** the
 counterfactual the gate skips. Same-stream, same-window comparison, not a
 cross-period pooling.
 
-**Recording precondition.** directentry trade rows gain
-`entry_quote_attempts` (1 = first quote ok, ≥2 = retried). Recording only: it
-is not a fingerprint field and does not change strategy. Without it the matched
-cohort has to be re-derived from `quotes.jsonl` on `(mint, entry_ts)`, which
-works today but is fragile.
+**Recording.** Trade rows now carry `entry_quote_attempts` (1 = first quote ok,
+≥2 = retried) on both lanes. Recording only: it is not a guard and does not
+change a fingerprint. Without it the matched cohort would have to be re-derived
+from `quotes.jsonl` on `(mint, entry_ts)`, which is fragile.
 
 ## 4. Bar and decision rule
 

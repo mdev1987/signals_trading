@@ -255,6 +255,13 @@ class LaneConfig:
     # of dropping it. The aggregator impact field is unreliable on a freshly
     # migrated pump-amm pool. Paper only (live has no direct-pool router yet).
     entry_impact_fallback: bool = False
+    # v8-firstquote: how many `quote_not_ready` failures the entry window may
+    # absorb before the candidate is dropped. The default (8) is the v8 retry
+    # loop: a freshly migrated mint often becomes routable ~650 ms after the
+    # print. ``0`` makes the first `quote_not_ready` terminal, which is the
+    # pre-registered firstquote variant (docs/FIRSTQUOTE_PREREGISTRATION.md).
+    # Other quote errors keep their own behaviour either way.
+    entry_quote_not_ready_retries: int = 8
     # Which field the *live* impact guard trusts. ``aggregator`` is the v3
     # behaviour: reject a buy whose Jupiter ``priceImpact`` is economically
     # void. That field is broken on fresh pump-amm mints (a 0.2 SOL order in a
@@ -264,7 +271,8 @@ class LaneConfig:
     # ``priceImpact`` check for live and relies on the price gap against the
     # feed print (``max_entry_price_gap``), which is the real economic guard:
     # it measures the effective quote price against the price the sample
-    # measured. Paper is unaffected (the flag is refused outside live mode).
+    # measured. Paper ignores it (and warns), so one shared .env cannot change
+    # a paper sample.
     entry_impact_source: str = "aggregator"
     # Telegram lifecycle notifications (start/pause/open/close/stop).
     notify: bool = False
@@ -337,6 +345,7 @@ STRATEGY_KEYS: tuple[str, ...] = (
     "max_entry_price_impact_pct",
     "max_entry_price_gap",
     "entry_impact_fallback",
+    "entry_quote_not_ready_retries",
 )
 
 # Execution settings that only exist in live mode. They are part of the live
@@ -398,6 +407,9 @@ CANARY_V8: dict[str, Any] = {
     # field is demonstrably wrong on fresh pump-amm mints; see
     # docs/LIVE_READINESS.md. Changing this is a new pre-registration.
     "entry_impact_source": "aggregator",
+    # The canary was registered with the v8 retry loop, so it pins the retry
+    # budget it was measured with. The firstquote variant is paper-only.
+    "entry_quote_not_ready_retries": 8,
     "live_max_notional_sol": 0.1,
     "live_min_sol_reserve": 0.05,
     "live_max_daily_loss_sol": 0.15,
@@ -468,6 +480,11 @@ class Position:
     # instead of being reconstructed from quotes.jsonl after the fact.
     entry_impact_pct: float | None = None
     entry_impact_fallback: bool = False
+    # How many entry quote attempts this trade needed (1 = the first quote was
+    # ready). The firstquote pre-registration compares the retry cohort with
+    # the first-attempt cohort, so it is recorded on the trade instead of being
+    # re-derived from quotes.jsonl. Recording only, never a guard.
+    entry_quote_attempts: int = 1
     # Intrabar mark range while the position is open (mark_log only). The
     # entry print initialises it, so a position with no further prints still
     # reports a valid zero-width range.
@@ -1741,7 +1758,10 @@ class StreamMigrateLane:
             return
         opened = False
         rejection: str | None = None
+        attempts = 0
+        not_ready = 0
         for _ in range(8):
+            attempts += 1
             row = await self._quote_entry(
                 pending.mint, entry_ts, self.config.notional_sol
             )
@@ -1754,6 +1774,7 @@ class StreamMigrateLane:
                             entry_ts,
                             entry_px,
                             entry_quote=row,
+                            entry_quote_attempts=attempts,
                         )
                         opened = True
                     break
@@ -1771,6 +1792,20 @@ class StreamMigrateLane:
                 return
             else:
                 rejection = "entry_quote_unavailable"
+                if str(row.get("error") or "").startswith("quote_not_ready"):
+                    not_ready += 1
+                    if not_ready > self.config.entry_quote_not_ready_retries:
+                        # v8-firstquote: a mint the router does not know at the
+                        # print is not chased. Pop the pending so the next print
+                        # cannot restart the loop, and count a distinct reason.
+                        self.skips["entry_quote_not_ready"] += 1
+                        self.pending.pop(pending.mint, None)
+                        self.quote_inflight.discard(pending.mint)
+                        LOGGER.info(
+                            "entry quote not ready for %s; candidate dropped",
+                            pending.mint,
+                        )
+                        return
             if self.pending.get(pending.mint) is not pending:
                 break
             if int(time.time() * 1000) >= pending.expires_ts:
@@ -2044,7 +2079,10 @@ class StreamMigrateLane:
             return
         opened = False
         rejection: str | None = None
+        attempts = 0
+        not_ready = 0
         for _ in range(8):
+            attempts += 1
             if self.live_blocked_reason:
                 rejection = "live_blocked"
                 break
@@ -2073,6 +2111,19 @@ class StreamMigrateLane:
                 # definitive: retrying just burns quotes or stays broken.
                 if exc.reason != "quote_not_ready":
                     break
+                not_ready += 1
+                if not_ready > self.config.entry_quote_not_ready_retries:
+                    # v8-firstquote: do not chase a mint the router cannot
+                    # quote at the print. The pending is dropped so the next
+                    # print cannot restart the loop.
+                    self.skips["entry_quote_not_ready"] += 1
+                    self.pending.pop(pending.mint, None)
+                    self.quote_inflight.discard(pending.mint)
+                    LOGGER.info(
+                        "live entry quote not ready for %s; candidate dropped",
+                        pending.mint,
+                    )
+                    return
             except Exception as exc:  # noqa: BLE001 - a failed quote is a record
                 LOGGER.warning("live prepare failed for %s: %s", pending.mint, exc)
                 rejection = "entry_quote_unavailable"
@@ -2102,7 +2153,13 @@ class StreamMigrateLane:
                     finally:
                         pending.in_flight = False
                     if fill is not None:
-                        self._open_live(pending, entry_ts, entry_px, fill)
+                        self._open_live(
+                            pending,
+                            entry_ts,
+                            entry_px,
+                            fill,
+                            entry_quote_attempts=attempts,
+                        )
                         opened = True
                     break
                 if rejection in {
@@ -2468,6 +2525,8 @@ class StreamMigrateLane:
         entry_ts: int,
         entry_px: float,
         fill: LiveFill,
+        *,
+        entry_quote_attempts: int = 1,
     ) -> None:
         current = self.pending.get(pending.mint)
         if current is not None and current is not pending:
@@ -2505,6 +2564,7 @@ class StreamMigrateLane:
             entry_out_amount=fill.quote.out_amount,
             entry_notional_sol=pending.accepted_notional_sol,
             entry_impact_pct=fill.quote.price_impact_pct,
+            entry_quote_attempts=entry_quote_attempts,
             live=True,
             signal_ts=entry_ts,
             signal_px=entry_px,
@@ -2866,6 +2926,7 @@ class StreamMigrateLane:
             "exit_reason": reason,
             "entry_impact_pct": position.entry_impact_pct,
             "entry_impact_fallback": position.entry_impact_fallback,
+            "entry_quote_attempts": position.entry_quote_attempts,
             "entry_out_amount": position.entry_out_amount,
             "entry_notional_sol": position.entry_notional_sol,
             "entry_value_sol": entry_value,
@@ -2931,6 +2992,7 @@ class StreamMigrateLane:
         entry_px: float,
         *,
         entry_quote: dict[str, Any] | None = None,
+        entry_quote_attempts: int = 1,
     ) -> None:
         if self.pending.get(pending.mint) is not pending:
             return
@@ -2961,6 +3023,7 @@ class StreamMigrateLane:
             entry_impact_fallback=bool(
                 entry_quote and entry_quote.get("entry_impact_fallback")
             ),
+            entry_quote_attempts=entry_quote_attempts,
         )
         self.positions[position.mint] = position
         self.prints[position.mint].append((entry_ts, entry_px))
@@ -3035,6 +3098,7 @@ class StreamMigrateLane:
             "exit_reason": reason,
             "entry_impact_pct": position.entry_impact_pct,
             "entry_impact_fallback": position.entry_impact_fallback,
+            "entry_quote_attempts": position.entry_quote_attempts,
             "entry_out_amount": position.entry_out_amount,
             "entry_notional_sol": position.entry_notional_sol,
         }
@@ -3815,6 +3879,14 @@ class StreamMigrateLane:
             c.quote_max_slippage_bps,
         )
         LOGGER.info("  telegram  %s", "on" if self._notifier_ready else "off")
+        LOGGER.info(
+            "  entry     quote_not_ready retries %s",
+            (
+                "off (first quote only)"
+                if c.entry_quote_not_ready_retries == 0
+                else str(c.entry_quote_not_ready_retries)
+            ),
+        )
         if c.mode != "live" and c.entry_impact_source == "price":
             LOGGER.warning(
                 "entry_impact_source=price is live-only; this paper run uses "
@@ -4277,6 +4349,13 @@ def build_parser(
         "direct pump-amm pool quote is inside the ceiling (paper only)",
     )
     parser.add_argument(
+        "--entry-quote-not-ready-retries",
+        type=int,
+        default=8,
+        help="quote_not_ready failures the entry window may absorb before the "
+        "candidate is dropped; 0 skips on the first one (firstquote variant)",
+    )
+    parser.add_argument(
         "--entry-impact-source",
         choices=("aggregator", "price"),
         default="aggregator",
@@ -4438,6 +4517,7 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         max_entry_price_gap=args.max_entry_price_gap,
         entry_impact_fallback=args.entry_impact_fallback,
         entry_impact_source=args.entry_impact_source,
+        entry_quote_not_ready_retries=args.entry_quote_not_ready_retries,
         notify=args.notify,
         mode=args.mode,
         execute=args.execute,
@@ -4497,6 +4577,8 @@ def main(argv: list[str] | None = None) -> int:
                 "--entry-impact-source price needs --max-entry-price-gap > 0: "
                 "the price gap is the only impact guard left"
             )
+    if args.entry_quote_not_ready_retries < 0:
+        raise SystemExit("--entry-quote-not-ready-retries must be >= 0")
     if args.mode == "live" and args.notional_sol > args.live_max_notional_sol:
         raise SystemExit(
             f"--notional-sol {args.notional_sol:g} exceeds the live cap "

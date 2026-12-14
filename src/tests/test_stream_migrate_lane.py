@@ -487,13 +487,14 @@ class LaneTests(unittest.TestCase):
 class QuoteGateTests(unittest.TestCase):
     """The lane must exercise the same Jupiter endpoints live trading uses."""
 
-    def _lane(self, tmp: str, *, quotes) -> StreamMigrateLane:
+    def _lane(self, tmp: str, *, quotes, **overrides) -> StreamMigrateLane:
         config = LaneConfig(
             run_dir=Path(tmp),
             record_filters=False,
             quote_checks=True,
             entry_quote_required=True,
             quote_timeout_s=0.2,
+            **overrides,
         )
         lane = StreamMigrateLane(config, {})
         lane.quotes = quotes  # type: ignore[assignment]
@@ -526,6 +527,99 @@ class QuoteGateTests(unittest.TestCase):
             self.assertEqual(rows[0]["kind"], "entry")
             self.assertFalse(rows[0]["ok"])
             self.assertIn("quote_no_route", rows[0]["error"])
+
+    def test_firstquote_skips_on_the_first_missing_route(self) -> None:
+        """The pre-registered variant: no second ask for an unindexed mint."""
+
+        class NotIndexed:
+            def __init__(self) -> None:
+                self.entry_calls = 0
+
+            async def entry_quote(self, *args, **kwargs):
+                self.entry_calls += 1
+                raise QuoteError("quote_not_ready", "not a valid token mint")
+
+            async def exit_quote(self, *args, **kwargs):
+                raise QuoteError("quote_not_ready", "not a valid token mint")
+
+        async def scenario(tmp: str) -> None:
+            quotes = NotIndexed()
+            lane = self._lane(
+                tmp, quotes=quotes, entry_quote_not_ready_retries=0
+            )
+            pending = PendingEntry(
+                mint="MINT",
+                trigger_ts=1_000_000,
+                expires_ts=int(time.time() * 1000) + 60_000,
+                liquidity_sol=40.0,
+                pool="pump-amm",
+                mcap_sol=None,
+            )
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open(pending, 1_000_000, 1e-6)
+            self.assertEqual(quotes.entry_calls, 1)
+            self.assertEqual(lane.skips["entry_quote_not_ready"], 1)
+            self.assertNotIn("MINT", lane.pending)
+            self.assertEqual(lane.positions, {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_retry_count_is_recorded_on_the_trade_row(self) -> None:
+        """The firstquote comparison needs the attempt count after the fact."""
+
+        class Flaky:
+            def __init__(self) -> None:
+                self.entry_calls = 0
+
+            async def entry_quote(self, *args, **kwargs):
+                self.entry_calls += 1
+                if self.entry_calls == 1:
+                    raise QuoteError("quote_not_ready", "not a valid token mint")
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                )
+
+            async def exit_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=1,
+                    out_amount=1,
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=100_000_000,
+                )
+
+        async def scenario(tmp: str) -> None:
+            quotes = Flaky()
+            lane = self._lane(tmp, quotes=quotes)
+            pending = PendingEntry(
+                mint="MINT",
+                trigger_ts=1_000_000,
+                expires_ts=int(time.time() * 1000) + 60_000,
+                liquidity_sol=40.0,
+                pool="pump-amm",
+                mcap_sol=None,
+            )
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open(pending, 1_000_000, 1e-6)
+            self.assertEqual(quotes.entry_calls, 2)
+            self.assertEqual(lane.positions["MINT"].entry_quote_attempts, 2)
+            lane.close_due(1_060_100)
+            await asyncio.sleep(0.05)
+            self.assertEqual(lane.trades[0]["entry_quote_attempts"], 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
 
     def test_entry_opens_at_the_print_after_the_quote_succeeds(self) -> None:
         quoted: list[float] = []
@@ -1572,6 +1666,25 @@ class LiveLaneTests(unittest.TestCase):
             self.assertEqual(lane.skips["live_exit_prepare_failed"], 3)
             # The position stays on the book and is retried, not dropped.
             self.assertIn("MINT", lane.positions)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_firstquote_skips_once_in_live_too(self) -> None:
+        """The rule is shared with the live path, not a paper-only overlay."""
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, entry_quote_not_ready_retries=0)
+            fake = _FakeLiveExecutor(
+                entry=LiveExecutionError("quote_not_ready", "not indexed"),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            self.assertEqual(len(fake.prepare_buy_calls), 1)
+            self.assertEqual(lane.skips["entry_quote_not_ready"], 1)
+            self.assertEqual(lane.positions, {})
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
@@ -2658,6 +2771,7 @@ class CanaryPresetTests(unittest.TestCase):
                 "max_entry_price_impact_pct": 25.0,
                 "max_entry_price_gap": 3.0,
                 "entry_impact_fallback": False,
+                "entry_quote_not_ready_retries": 8,
                 "entry_impact_source": "aggregator",
                 "live_max_notional_sol": 0.1,
                 "live_min_sol_reserve": 0.05,
