@@ -51,6 +51,10 @@ Properties worth knowing:
   tarball untouched;
 - `umask 077`, so the tarball is `0600` — it contains the whole trade history;
 - it refuses to archive an empty `output/`;
+- the lane appends while `tar` reads, so the last line of a `.jsonl` can be
+  caught half-written. Every reader in the repo skips an unparsable line, and
+  the next night's tarball has the complete one; this is a snapshot, not a
+  consistent database dump;
 - a non-zero exit means **no new backup was kept**.
 
 ## On the lane host
