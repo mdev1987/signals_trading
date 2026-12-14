@@ -87,10 +87,39 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   --horizon-s 30 --freshness-ms 60000 \
   --entry-window-ms 5000 --entry-deadline-ms 150 \
   --min-notional-sol 0.01 --min-first-print-sol 0.5 \
-  --notional-sol 0.5 --fee 0.0125 --max-open 10 \
+  --notional-sol 0.2 --fee 0.0125 --max-open 10 \
   --cabalspy-sample 0 --record-min-liquidity-sol 0 \
   --quote-checks --entry-quote-required \
   --quote-slippage-bps 50 --quote-max-slippage-bps 1000 \
   --max-entry-price-impact-pct 25 --max-entry-price-gap 3 \
   --entry-impact-fallback --live-reclaim-ata-rent --notify
 ```
+
+## 7. Interim observation (2026-12-14, not a decision)
+
+Read at **187 closed**, before the 300-close checkpoint. The rules above are
+unchanged; this is recorded so the number is not re-derived later.
+
+| metric | value |
+| --- | --- |
+| closed / balance | 187 / 11.6468 SOL (+1.6468) |
+| PF / win rate | 1.91 / 49.7 % (the frozen 0.1 sample was PF 1.99 / 72.1 %) |
+| mean / median gross return | +7.05 % / +2.29 % |
+| max realised drawdown | 0.4720 SOL (peak 2.1045 at close 118) |
+| peak-to-now give-back | −0.4576 SOL over 68 closes |
+| fallback share | **128 / 187 (68 %)** reconstructed from `quotes.jsonl` |
+| fallback cohort | n=128, +0.988 SOL, PF 1.65, 43.8 % net winners |
+| guarded cohort | n=59, +0.659 SOL, PF 3.26, 62.7 % net winners |
+
+Two observations, both consistent with the contract rather than a defect:
+
+1. The profit is tail-driven. Six trades produced 0.93 SOL, 57 % of the sample.
+   After the peak the largest winner was 0.135 SOL, so the equity curve went
+   flat and then down while the losses kept arriving — the 2.10 → 1.65 leg is
+   a quiet tail plus three ≤ −65 % marks, not a broken rule.
+2. The give-back is fallback-dominated: in the 68-close window after the peak
+   the fallback cohort lost 0.565 SOL and the guarded cohort made 0.108.
+   That is the comparison §4 asks for, and it is the first evidence that the
+   fallback cohort is the *volatile* half: it supplied 1.553 SOL before the
+   peak and gave back 0.565 after. With n=128 and PF 1.65 the fallback's own
+   edge is still unproven, so the decision waits for 300 closes.

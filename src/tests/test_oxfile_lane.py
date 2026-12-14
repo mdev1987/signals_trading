@@ -90,6 +90,11 @@ class DeployedSettingsTests(unittest.TestCase):
         "LANE_ENTRY_IMPACT_FALLBACK": "1",
         "LANE_LIVE_RECLAIM_ATA_RENT": "1",
         "LANE_NOTIFY": "1",
+        "LANE_LIVE_MAX_NOTIONAL_SOL": "0.25",
+        "LANE_LIVE_MIN_SOL_RESERVE": "1.0",
+        "LANE_LIVE_MAX_DAILY_LOSS_SOL": "1.0",
+        "LANE_LIVE_EXIT_ALERT_ATTEMPTS": "12",
+        "LANE_ENTRY_IMPACT_SOURCE": "aggregator",
     }
 
     def test_env_example_matches_the_deployed_strategy(self) -> None:

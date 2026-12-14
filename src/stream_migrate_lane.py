@@ -255,6 +255,17 @@ class LaneConfig:
     # of dropping it. The aggregator impact field is unreliable on a freshly
     # migrated pump-amm pool. Paper only (live has no direct-pool router yet).
     entry_impact_fallback: bool = False
+    # Which field the *live* impact guard trusts. ``aggregator`` is the v3
+    # behaviour: reject a buy whose Jupiter ``priceImpact`` is economically
+    # void. That field is broken on fresh pump-amm mints (a 0.2 SOL order in a
+    # 67 SOL pool reports -62 % median, -100 % on half of the routes, while the
+    # route prices 0.3 % *better* than the pool spot), so live would reject
+    # most candidates on a number that cannot be true. ``price`` drops the
+    # ``priceImpact`` check for live and relies on the price gap against the
+    # feed print (``max_entry_price_gap``), which is the real economic guard:
+    # it measures the effective quote price against the price the sample
+    # measured. Paper is unaffected (the flag is refused outside live mode).
+    entry_impact_source: str = "aggregator"
     # Telegram lifecycle notifications (start/pause/open/close/stop).
     notify: bool = False
     # Execution mode. ``paper`` is the default and is unchanged; ``live``
@@ -272,6 +283,9 @@ class LaneConfig:
     live_priority_fee_lamports: int | None = None
     live_jito_tip_lamports: int | None = None
     live_close_retry_s: float = 5.0
+    # Exit attempts before one operator alert fires. 12 × 5 s ≈ 1 min past the
+    # horizon: long enough to ride out a quote outage, short enough to matter.
+    live_exit_alert_attempts: int = 12
     # Close open positions on SIGTERM, bounded by ``live_stop_close_s``. This
     # is live-only; paper keeps its persisted, resumable positions.
     live_close_on_stop: bool = True
@@ -343,6 +357,7 @@ LIVE_STRATEGY_KEYS: tuple[str, ...] = (
     "live_wallet_drift_sol",
     "live_reconcile_interval_s",
     "live_max_fee_sol",
+    "entry_impact_source",
 )
 
 
@@ -378,6 +393,11 @@ CANARY_V8: dict[str, Any] = {
     "max_entry_price_impact_pct": 25.0,
     "max_entry_price_gap": 3.0,
     "entry_impact_fallback": False,
+    # The canary keeps the v3 guard it was pre-registered with. ``price``
+    # exists for a future live variant because the aggregator ``priceImpact``
+    # field is demonstrably wrong on fresh pump-amm mints; see
+    # docs/LIVE_READINESS.md. Changing this is a new pre-registration.
+    "entry_impact_source": "aggregator",
     "live_max_notional_sol": 0.1,
     "live_min_sol_reserve": 0.05,
     "live_max_daily_loss_sol": 0.15,
@@ -441,6 +461,13 @@ class Position:
     quote_mint: str = ""
     entry_out_amount: int | None = None
     entry_notional_sol: float | None = None
+    # Entry route provenance: the aggregator ``priceImpact`` as reported (a
+    # diagnostic, not a cost) and whether the paper guard admitted the route
+    # through the direct pump-amm fallback. The pre-registration compares the
+    # fallback and guarded cohorts, so the split is recorded on the trade
+    # instead of being reconstructed from quotes.jsonl after the fact.
+    entry_impact_pct: float | None = None
+    entry_impact_fallback: bool = False
     # Intrabar mark range while the position is open (mark_log only). The
     # entry print initialises it, so a position with no further prints still
     # reports a valid zero-width range.
@@ -464,6 +491,9 @@ class Position:
     entry_fill_ratio: float | None = None
     exit_attempts: int = 0
     exit_last_attempt_ms: int = 0
+    # One operator alert when a live exit keeps failing; the position stays on
+    # the book and is retried, so this is a nudge, not a state change.
+    exit_alerted: bool = False
 
 
 _DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
@@ -1794,7 +1824,18 @@ class StreamMigrateLane:
         """
         ceiling = self.config.max_entry_price_impact_pct
         impact = row.get("price_impact_pct")
-        if ceiling > 0:
+        # Live may deliberately drop the aggregator impact check: on a fresh
+        # pump-amm mint the field is not an impact estimate (it reports -62 %
+        # median for a route that prices *better* than the pool spot), and
+        # live cannot fall back to the direct model because it executes the
+        # aggregator transaction. The price gap below is the guard that
+        # survives: it compares the effective route price with the feed print
+        # the sample measured. Refused outside live mode in ``main``.
+        price_guard = (
+            self.config.mode == "live"
+            and self.config.entry_impact_source == "price"
+        )
+        if ceiling > 0 and not price_guard:
             impact_value: float | None = None
             if impact is not None:
                 try:
@@ -2463,6 +2504,7 @@ class StreamMigrateLane:
             quote_mint=pending.quote_mint,
             entry_out_amount=fill.quote.out_amount,
             entry_notional_sol=pending.accepted_notional_sol,
+            entry_impact_pct=fill.quote.price_impact_pct,
             live=True,
             signal_ts=entry_ts,
             signal_px=entry_px,
@@ -2540,6 +2582,20 @@ class StreamMigrateLane:
             return
         position.exit_attempts += 1
         position.exit_last_attempt_ms = int(time.time() * 1000)
+        if position.exit_attempts == self.config.live_exit_alert_attempts:
+            position.exit_alerted = True
+            LOGGER.error(
+                "live exit still failing for %s after %d attempts; position "
+                "kept and retried",
+                position.mint,
+                position.exit_attempts,
+            )
+            self._notify(
+                "⚠️ **Live exit is not landing**\n"
+                f"`{position.mint}`\n"
+                f"{position.exit_attempts} attempts · position kept · "
+                "entries keep running"
+            )
         self.persist_state()
         raw_amount = position.entry_out_amount
         if not raw_amount:
@@ -2808,6 +2864,8 @@ class StreamMigrateLane:
             "mcap_sol": position.mcap_sol,
             "delay_ms": position.delay_ms,
             "exit_reason": reason,
+            "entry_impact_pct": position.entry_impact_pct,
+            "entry_impact_fallback": position.entry_impact_fallback,
             "entry_out_amount": position.entry_out_amount,
             "entry_notional_sol": position.entry_notional_sol,
             "entry_value_sol": entry_value,
@@ -2897,6 +2955,12 @@ class StreamMigrateLane:
                 else None
             ),
             entry_notional_sol=pending.accepted_notional_sol,
+            entry_impact_pct=(
+                entry_quote.get("price_impact_pct") if entry_quote else None
+            ),
+            entry_impact_fallback=bool(
+                entry_quote and entry_quote.get("entry_impact_fallback")
+            ),
         )
         self.positions[position.mint] = position
         self.prints[position.mint].append((entry_ts, entry_px))
@@ -2969,6 +3033,8 @@ class StreamMigrateLane:
             "mcap_sol": position.mcap_sol,
             "delay_ms": position.delay_ms,
             "exit_reason": reason,
+            "entry_impact_pct": position.entry_impact_pct,
+            "entry_impact_fallback": position.entry_impact_fallback,
             "entry_out_amount": position.entry_out_amount,
             "entry_notional_sol": position.entry_notional_sol,
         }
@@ -3733,9 +3799,15 @@ class StreamMigrateLane:
         LOGGER.info(
             "  guards    quote %s | impact <= %s | gap <= %s | slippage %d..%d bps",
             quote_state,
-            f"{c.max_entry_price_impact_pct:.0f}%"
-            if c.max_entry_price_impact_pct
-            else "off",
+            (
+                f"off (source=price, gap-only)"
+                if c.mode == "live" and c.entry_impact_source == "price"
+                else (
+                    f"{c.max_entry_price_impact_pct:.0f}%"
+                    if c.max_entry_price_impact_pct
+                    else "off"
+                )
+            ),
             f"{c.max_entry_price_gap:.2f}%"
             if c.max_entry_price_gap
             else "off",
@@ -3743,6 +3815,11 @@ class StreamMigrateLane:
             c.quote_max_slippage_bps,
         )
         LOGGER.info("  telegram  %s", "on" if self._notifier_ready else "off")
+        if c.mode != "live" and c.entry_impact_source == "price":
+            LOGGER.warning(
+                "entry_impact_source=price is live-only; this paper run uses "
+                "the aggregator impact field (see docs/LIVE_READINESS.md)"
+            )
 
     def log_status(self) -> None:
         """One status block: uptime, feed liveness, gate and sample totals."""
@@ -4200,6 +4277,14 @@ def build_parser(
         "direct pump-amm pool quote is inside the ceiling (paper only)",
     )
     parser.add_argument(
+        "--entry-impact-source",
+        choices=("aggregator", "price"),
+        default="aggregator",
+        help="live impact guard: trust Jupiter's priceImpact (default) or, "
+        "when that field is unreliable on fresh pump-amm mints, guard on the "
+        "price gap against the feed print instead (live only)",
+    )
+    parser.add_argument(
         "--live-max-notional-sol",
         type=float,
         default=0.02,
@@ -4228,6 +4313,12 @@ def build_parser(
         type=float,
         default=5.0,
         help="minimum delay between live exit attempts for one position",
+    )
+    parser.add_argument(
+        "--live-exit-alert-attempts",
+        type=int,
+        default=12,
+        help="failed live exit attempts before one operator alert (0 disables)",
     )
     parser.add_argument(
         "--live-close-on-stop",
@@ -4346,6 +4437,7 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         max_entry_price_impact_pct=args.max_entry_price_impact_pct,
         max_entry_price_gap=args.max_entry_price_gap,
         entry_impact_fallback=args.entry_impact_fallback,
+        entry_impact_source=args.entry_impact_source,
         notify=args.notify,
         mode=args.mode,
         execute=args.execute,
@@ -4358,6 +4450,7 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         live_priority_fee_lamports=args.live_priority_fee_lamports,
         live_jito_tip_lamports=args.live_jito_tip_lamports,
         live_close_retry_s=args.live_close_retry_s,
+        live_exit_alert_attempts=args.live_exit_alert_attempts,
         live_close_on_stop=args.live_close_on_stop,
         live_stop_close_s=args.live_stop_close_s,
         live_reclaim_ata_rent=args.live_reclaim_ata_rent,
@@ -4395,6 +4488,21 @@ def main(argv: list[str] | None = None) -> int:
             "--entry-impact-fallback is paper-only: live must route the "
             "direct pump-amm pool, which is not implemented"
         )
+    if args.entry_impact_source == "price":
+        # A single .env is shared by paper and live, so an explicit live-only
+        # value must not stop a paper run. The guard ignores it outside live
+        # mode and the startup block says so.
+        if args.mode == "live" and args.max_entry_price_gap <= 0:
+            raise SystemExit(
+                "--entry-impact-source price needs --max-entry-price-gap > 0: "
+                "the price gap is the only impact guard left"
+            )
+    if args.mode == "live" and args.notional_sol > args.live_max_notional_sol:
+        raise SystemExit(
+            f"--notional-sol {args.notional_sol:g} exceeds the live cap "
+            f"--live-max-notional-sol {args.live_max_notional_sol:g}; live "
+            "would reject every entry with live_notional_cap"
+        )
     if not 0.0 <= args.cabalspy_sample <= 1.0:
         raise SystemExit("--cabalspy-sample must be between 0 and 1")
     if args.starting_sol <= 0:
@@ -4422,12 +4530,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_open <= 0:
         raise SystemExit("--max-open must be positive")
     if args.mode == "live":
-        if args.notional_sol > args.live_max_notional_sol:
-            raise SystemExit(
-                "--notional-sol exceeds --live-max-notional-sol"
-            )
         if args.live_min_sol_reserve < 0:
             raise SystemExit("--live-min-sol-reserve must be >= 0")
+        if args.live_exit_alert_attempts < 0:
+            raise SystemExit("--live-exit-alert-attempts must be >= 0")
         if args.live_max_daily_loss_sol < 0:
             raise SystemExit("--live-max-daily-loss-sol must be >= 0")
         if not 0 <= args.live_slippage_bps <= args.live_max_slippage_bps <= 10_000:

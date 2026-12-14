@@ -242,6 +242,27 @@ class LaneTests(unittest.TestCase):
             trade["pnl_sol"], 0.1 * (2.0 * 0.9875 / 1.0125 - 1.0)
         )
 
+    def test_trade_records_the_entry_impact_provenance(self) -> None:
+        """The pre-registration compares fallback vs guarded cohorts."""
+        self.feed(migrate())
+        pending = self.lane.pending["MINT"]
+        self.lane._open(
+            pending,
+            1_000_100,
+            1e-6,
+            entry_quote={
+                "ok": True,
+                "out_amount": 1_000_000,
+                "price_impact_pct": -62.0,
+                "entry_impact_fallback": True,
+            },
+        )
+        self.feed(buy(1_030_000, 2e-6))
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertTrue(trade["entry_impact_fallback"])
+        self.assertEqual(trade["entry_impact_pct"], -62.0)
+
     def test_mark_log_records_the_intrabar_range(self) -> None:
         config = LaneConfig(
             run_dir=Path(self.tmp.name),
@@ -740,6 +761,48 @@ class QuoteGuardTests(unittest.TestCase):
         self.assertEqual(
             self._reject_with({"entry_impact_fallback": True}, row),
             "entry_quote_impact",
+        )
+
+    def test_live_aggregator_source_is_the_default(self) -> None:
+        self.assertEqual(
+            self._reject_with({"mode": "live"}, self._bad_impact_row()),
+            "entry_quote_impact",
+        )
+
+    def test_price_source_is_ignored_for_paper(self) -> None:
+        # A shared .env may carry the live-only value; paper must keep the
+        # aggregator check rather than silently change contract.
+        self.assertEqual(
+            self._reject_with(
+                {"entry_impact_source": "price"}, self._bad_impact_row()
+            ),
+            "entry_quote_impact",
+        )
+
+    def test_live_price_source_ignores_the_broken_impact_field(self) -> None:
+        row = self._bad_impact_row()
+        self.assertIsNone(
+            self._reject_with(
+                {"mode": "live", "entry_impact_source": "price"}, row
+            )
+        )
+        # No fallback is claimed: live did not route the direct pool.
+        self.assertFalse(row.get("entry_impact_fallback"))
+
+    def test_live_price_source_still_rejects_an_off_market_route(self) -> None:
+        row = self._bad_impact_row(price_sol=10e-6)
+        self.assertEqual(
+            self._reject_with(
+                {"mode": "live", "entry_impact_source": "price"}, row
+            ),
+            "entry_quote_price_gap",
+        )
+        row = self._bad_impact_row(price_sol=0.01e-6)
+        self.assertEqual(
+            self._reject_with(
+                {"mode": "live", "entry_impact_source": "price"}, row
+            ),
+            "entry_quote_price_gap",
         )
 
     def test_guarded_entry_does_not_open_and_is_counted(self) -> None:
@@ -1477,6 +1540,38 @@ class LiveLaneTests(unittest.TestCase):
             self.assertEqual(
                 restored.live_blocked_reason, "resumed_open_position"
             )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_repeated_exit_failures_alert_once(self) -> None:
+        """A stuck live exit must reach the operator, once, not per attempt."""
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_exit_alert_attempts=2)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                exit_order=LiveExecutionError("quote_not_ready", "no route"),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+
+            alerts: list[str] = []
+            lane._notify = lambda text, **kwargs: alerts.append(text)  # type: ignore[method-assign]
+            position = lane.positions["MINT"]
+            await lane._close_live(position)
+            self.assertEqual(alerts, [])
+            await lane._close_live(position)
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("Live exit is not landing", alerts[0])
+            self.assertTrue(position.exit_alerted)
+            await lane._close_live(position)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(lane.skips["live_exit_prepare_failed"], 3)
+            # The position stays on the book and is retried, not dropped.
+            self.assertIn("MINT", lane.positions)
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
@@ -2563,6 +2658,7 @@ class CanaryPresetTests(unittest.TestCase):
                 "max_entry_price_impact_pct": 25.0,
                 "max_entry_price_gap": 3.0,
                 "entry_impact_fallback": False,
+                "entry_impact_source": "aggregator",
                 "live_max_notional_sol": 0.1,
                 "live_min_sol_reserve": 0.05,
                 "live_max_daily_loss_sol": 0.15,
