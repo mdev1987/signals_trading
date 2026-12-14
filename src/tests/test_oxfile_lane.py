@@ -72,33 +72,18 @@ class OxfileLaneTests(unittest.TestCase):
     def test_lane_is_paper_only(self) -> None:
         self.assertNotIn("--mode", _flags(_app()))
 
-    def test_firstquote_variant_is_a_separate_paper_lane(self) -> None:
-        apps = _apps()
-        self.assertEqual(
-            set(apps), {"stream-migrate", "stream-migrate-firstquote"}
-        )
-        variant = apps["stream-migrate-firstquote"]
-        self.assertEqual(
-            Path(_flags(variant)["--run-dir"]).name,
-            "stream_migrate_v8_firstquote_20261214",
-        )
-        # The single change lives in this app's env, not the command and not
-        # the shared .env, so the parent sample keeps the v8 contract.
-        self.assertEqual(
-            variant["env"]["LANE_ENTRY_QUOTE_NOT_READY_RETRIES"], "0"
-        )
-        self.assertNotIn(
-            "LANE_ENTRY_QUOTE_NOT_READY_RETRIES",
-            apps["stream-migrate"]["env"],
-        )
-        self.assertNotIn(
-            "--entry-quote-not-ready-retries", variant["command"]
-        )
-        self.assertNotIn("--mode", _flags(variant))
+    def test_firstquote_variant_is_not_a_second_process(self) -> None:
+        """One feed connection per key, so the variant is a cohort, not a lane.
 
-    def test_each_lane_has_its_own_run_directory(self) -> None:
-        dirs = [_flags(app)["--run-dir"] for app in _apps().values()]
-        self.assertEqual(len(dirs), len(set(dirs)))
+        A second app was tried on 2026-12-14 and disconnected with 1008 policy
+        violation "please keep only one websocket connection". The rule is
+        evaluated as the parent's complementary cohort instead; see
+        docs/FIRSTQUOTE_PREREGISTRATION.md §3.
+        """
+        self.assertEqual(set(_apps()), {"stream-migrate"})
+        self.assertNotIn(
+            "LANE_ENTRY_QUOTE_NOT_READY_RETRIES", _app().get("env", {})
+        )
 
 
 class DeployedSettingsTests(unittest.TestCase):

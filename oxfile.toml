@@ -74,6 +74,11 @@ version = 1
 # fallback is paper-only; live would have to route the direct pool.
 # Pre-registration: docs/DIRECTENTRY_PREREGISTRATION.md.
 #
+# The firstquote filter (skip a mint whose first buy quote is quote_not_ready)
+# is evaluated from this sample's own trade rows, not from a second app: the
+# feed allows one WebSocket per key and a second lane is disconnected with
+# 1008 (policy violation). See docs/FIRSTQUOTE_PREREGISTRATION.md.
+#
 # Strategy settings are read from .env (LANE_* names, see .env.example); the
 # command carries only the sample identity. A value on the command line still
 # wins, so run_lane.sh stays explicit for panels without oxmgr.
@@ -96,33 +101,3 @@ unified_logs = true
 PATH = "/home/mdev/.local/bin:/usr/local/bin:/usr/bin:/bin"
 HOME = "/home/mdev"
 PYTHONUNBUFFERED = "1"
-
-# ---------------------------------------------------------------------------
-# v8-firstquote — the one-rule variant of the sample above.
-#
-# Same entry, guard, fallback, size (0.2 SOL), max-open, fee and 30 s exit as
-# `stream-migrate`; the only difference is `LANE_ENTRY_QUOTE_NOT_READY_RETRIES=0`,
-# set in this app's env block so the shared .env keeps the v8 contract. A mint
-# Jupiter cannot quote at the print is skipped instead of quoted again ~650 ms
-# later. It runs alongside the parent sample on purpose: the two see the same
-# migration stream, so the parent's retry cohort is the matched counterfactual
-# this variant skips. Pre-registration and decision rule:
-# docs/FIRSTQUOTE_PREREGISTRATION.md. Paper only, never pooled with the parent.
-# ---------------------------------------------------------------------------
-[[apps]]
-name = "stream-migrate-firstquote"
-command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v8_firstquote_20261214"
-cwd = "/home/mdev/Programming/signals_trading"
-restart_policy = "always"
-max_restarts = 100
-crash_restart_limit = 5
-restart_delay_secs = 10
-stop_signal = "SIGTERM"
-stop_timeout_secs = 45
-unified_logs = true
-
-[apps.env]
-PATH = "/home/mdev/.local/bin:/usr/local/bin:/usr/bin:/bin"
-HOME = "/home/mdev"
-PYTHONUNBUFFERED = "1"
-LANE_ENTRY_QUOTE_NOT_READY_RETRIES = "0"

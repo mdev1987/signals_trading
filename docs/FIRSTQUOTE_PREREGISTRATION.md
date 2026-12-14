@@ -1,15 +1,16 @@
 # v8-firstquote — do not chase a mint the router cannot quote at the print
 
-Status: **pre-registered and launched 2026-12-14, before any trade.** Paper
-only. This is a **new sample in a new run directory**, never pooled with
-`stream_migrate_v8_directentry_20261213`, the frozen
-`stream_migrate_v8_firstprint05_20261211`, v9, v4, TP50, Stage A or the
-archive. `LIVE_TRADING_ENABLED` stays `0`.
+Status: **pre-registered 2026-12-14; evaluation starts at the parent lane's
+restart onto the recording build.** Paper only. The variant is **not** a second
+process (the feed allows one WebSocket) and **not** a new run directory: it is
+the parent's complementary cohort, defined below. Never pooled with the frozen
+`stream_migrate_v8_firstprint05_20261211`, v9, v4, TP50, Stage A or the archive.
+`LIVE_TRADING_ENABLED` stays `0`.
 
 It changes **one** rule against directentry. The entry-impact fallback, the
 impact ceiling, the price-gap guard, the 0.2 SOL stake, `max_open`, the 30 s
 exit and the fee are inherited unchanged, so a difference between the two
-lanes is attributable to this rule alone.
+cohorts is attributable to this rule alone.
 
 ## 1. Why
 
@@ -69,53 +70,62 @@ recording.
 
 The flag is implemented with its own tests: `--entry-quote-not-ready-retries`,
 part of the strategy fingerprint, exposed as
-`LANE_ENTRY_QUOTE_NOT_READY_RETRIES` (default 8, the v8 loop). The variant sets
-it to 0 in its app env block. `docs/FIRSTQUOTE_PREREGISTRATION.md` is committed
-before the run directory has its first trade.
+`LANE_ENTRY_QUOTE_NOT_READY_RETRIES` (default 8, the v8 loop). Setting it to 0
+is the variant. The rule lands in the code before the window opens; the parent
+keeps the default 8 through the restart.
 
-## 3. Run identity
+## 3. How it is evaluated (no second process)
+
+The feed permits **one** WebSocket per key. A second lane was started on
+2026-12-14 and disconnected in a loop: `1008 policy violation ... please keep
+only one websocket connection`. The parent was not disturbed, but the second
+process never saw a migration, so it was stopped. The variant is **not**
+deployed as a lane, and no second sample directory exists.
+
+It does not need one. The rule only *removes* candidates, and everything that
+could make a removed trade change a kept trade is fixed: the signal, guards,
+size (a flat 0.2 SOL, not a fraction of balance), `max_open`, fee and 30 s
+mark are identical, and peak concurrency is 3 of 10. So the retained trades'
+prices, sizes and capacity are unaffected by the skip, and the variant's
+realised sample **is** the parent's first-attempt cohort.
 
 | item | value |
 | --- | --- |
-| run directory | `output/paper/stream_migrate_v8_firstquote_20261214` |
-| app name | `stream-migrate-firstquote` (second process, own state, own lock) |
-| spawn | own migration watcher, separate from `stream-migrate` |
-| `.env` | unchanged, shared; the new knob is set on the app, not in `.env` |
+| parent run dir | `output/paper/stream_migrate_v8_directentry_20261213` |
+| variant sample | parent rows with `entry_quote_attempts == 1` in the window |
+| counterfactual skipped | parent rows with `entry_quote_attempts >= 2` in the window |
 | mode | paper, `LIVE_TRADING_ENABLED=0` |
-| starting balance | 10.00 SOL (sample accounting only) |
+| window anchor | the parent's restart onto the recording build (2026-12-14) |
 
-A second lane is legitimate here because the two form a matched pair: both see
-the same migration stream, and directentry's retry cohort **is** the
-counterfactual the gate skips. Same-stream, same-window comparison, not a
-cross-period pooling.
+Rows written before the anchor have no `entry_quote_attempts` and are excluded:
+they are the development sample that motivated the rule, not evidence.
 
-**Recording.** Trade rows now carry `entry_quote_attempts` (1 = first quote ok,
-≥2 = retried) on both lanes. Recording only: it is not a guard and does not
-change a fingerprint. Without it the matched cohort would have to be re-derived
-from `quotes.jsonl` on `(mint, entry_ts)`, which is fragile.
+**Recording.** Trade rows carry `entry_quote_attempts` (1 = first quote ok,
+≥2 = retried) on both the paper and live builders. Recording only: it is not a
+guard and does not change a fingerprint. Without it the cohort would have to be
+re-derived from `quotes.jsonl` on `(mint, entry_ts)`, which is fragile.
 
 ## 4. Bar and decision rule
 
-Window: **until directentry has 100 retry closes inside the window, capped at
-4 days** (expected ~1.6 days at the current rate: ~210 closes/day, ~30 %
-retried). The variant is expected to close ~30 % fewer trades, ~150/day.
+Window: **until the parent has 100 retry closes with `entry_ts` after the
+anchor, capped at 4 days** (expected ~1.6 days at the current rate: ~210
+closes/day, ~30 % retried).
 
-Primary endpoint — the **counterfactual**, not the variant's own PnL:
-directentry's retry cohort over the same window, matched on `(mint, entry_ts)`
-and taken from trades whose `entry_ts` falls inside the window.
+Primary endpoint — the **counterfactual**, not the variant's own PnL: the
+parent's retry cohort inside the window.
 
 | outcome | decision |
 | --- | --- |
 | mean PnL/trade ≤ −0.002 SOL **and** the 90 % bootstrap CI is entirely below 0 | **adopt** the gate and queue it for the next live variant |
 | CI includes 0, or mean ≥ 0 | **shelve**; the gate is a coincidence of the first sample |
 
-Secondary sanity checks, reported not decisive: variant PF and mean vs
-directentry-all; variant max drawdown vs directentry; the variant's own
-tail (top-5 contribution); and the two +71 %-type winners the gate gave up.
+Secondary sanity checks, reported not decisive: variant PF and mean vs the
+parent's whole window; variant max drawdown; the variant's own tail (top-5
+contribution); and the two +71 %-type winners the gate gave up.
 
-The decision is recorded even if the answer is "shelve". The lane is stopped or
-frozen at the bar, not extended, and never retuned mid-run. Any change to the
-rule is a new pre-registration and a new run directory.
+The decision is recorded even if the answer is "shelve". The sample is frozen
+at the bar, not extended, and never retuned mid-window. Any change to the rule
+is a new pre-registration.
 
 ## 5. What would falsify it
 
