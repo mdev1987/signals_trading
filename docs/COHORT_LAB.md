@@ -61,18 +61,17 @@ Without `--decision`, every number is descriptive. Reading ten cohorts and
 picking the best-looking one is the multiple-comparison trap; only the cohort
 named in the pre-registration is a decision.
 
-## State on 2026-12-14 (anchor + 3.5 h)
+## State on 2026-12-14 17:15 UTC (anchor + 3 h)
 
 | | n | mean SOL | 90 % CI | verdict |
 | --- | ---: | ---: | --- | --- |
-| kept (first attempt) | 25 | −0.00204 | [−0.01981, +0.01248] | — |
-| skipped (retry) | 1 | +0.00518 | [+0.00518, +0.00518] | — |
+| kept (first attempt) | 26 | −0.00184 | [−0.01803, +0.01233] | — |
+| skipped (retry) | 2 | −0.00598 | [−0.01713, +0.00518] | — |
 
-The window is at **1/100 retries**, so the verdict is **`not yet`**. The first
-eight post-anchor closes were all first-attempt against a historical ~30 %
-retry rate; if that persists the 100-retry bar will not be reached inside four
-days and the pre-registered contingency (read at the cap, possibly
-`inconclusive`) applies.
+The window is at **2/100 retries**, so the verdict is **`not yet`**. The
+post-anchor retry rate is ~7 % against the historical ~30 %; if that persists
+the 100-retry bar will not be reached inside four days and the pre-registered
+contingency (read at the cap, possibly `inconclusive`) applies.
 
 ## Tests
 
