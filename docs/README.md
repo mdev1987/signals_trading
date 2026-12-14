@@ -12,6 +12,7 @@ of strategies that were rejected — they are kept on purpose, not maintained.
 | [`STREAM_MIGRATE_LANE.md`](STREAM_MIGRATE_LANE.md) | the deployed lane's changelog and readings, v4 → v8 |
 | [`../DEPLOY.md`](../DEPLOY.md) | operating a host that already has the project |
 | [`VPS_MIGRATION.md`](VPS_MIGRATION.md) | moving to a new VPS, with the post-move checklist |
+| [`BACKUPS.md`](BACKUPS.md) | nightly run-directory tarballs, retention, restore, off-host copy |
 
 ## The current sample (v8)
 
@@ -40,6 +41,12 @@ of strategies that were rejected — they are kept on purpose, not maintained.
 - [`EXECUTION_COST.md`](EXECUTION_COST.md), [`EXECUTION_RESEARCH.md`](EXECUTION_RESEARCH.md),
   [`EXECUTION_FEE_AUDIT.md`](EXECUTION_FEE_AUDIT.md), [`POOL_FEE_MEASUREMENT.md`](POOL_FEE_MEASUREMENT.md)
   — what a round trip really costs, and why 1.25 %/side is a model.
+- [`QUOTE_PNL.md`](QUOTE_PNL.md) — shadow quote PnL recorded on every exit
+  quote row: the mark-vs-executable gap.
+- [`FIRSTQUOTE_PREREGISTRATION.md`](FIRSTQUOTE_PREREGISTRATION.md) — the
+  first-attempt retry cohort bar, evaluated with [`COHORT_LAB.md`](COHORT_LAB.md).
+- [`CAPACITY_CURVE.md`](CAPACITY_CURVE.md) — impact vs size from the recorded
+  pump-amm reserves.
 
 ## Retired lanes and research tools
 
