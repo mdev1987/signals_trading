@@ -123,3 +123,40 @@ Two observations, both consistent with the contract rather than a defect:
    fallback cohort is the *volatile* half: it supplied 1.553 SOL before the
    peak and gave back 0.565 after. With n=128 and PF 1.65 the fallback's own
    edge is still unproven, so the decision waits for 300 closes.
+
+### Correction (same day): the sharper cut is the quote attempt, not the impact
+
+The paragraph above reads the give-back through the fallback cohort. The
+cleaner split is whether the **first buy quote was ready**:
+
+| entry | n | PnL | mean/trade | net winners | PF |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| first attempt ok | 132 | +1.917 | +0.0146 | 67.2 % | 2.54 |
+| needed a retry | 57 | −0.300 | −0.0053 | 8.8 % | 0.48 |
+
+Every first attempt that failed did so with `quote_not_ready` ("not a valid
+token mint"); the retry succeeded ~650 ms later. Those 57 entries are bad: their
+30 s paths are flat (median gross +0.4 % vs +8.7 % for first-attempt entries),
+which after a 2.5 % round trip is a loss, and the loss is not two outliers —
+without the two +71 % winners the cohort is **−0.57 SOL**.
+
+Three things stop this being a conclusion today:
+
+* **Confounded with the fallback.** 55 of the 57 retries also sit in the
+  fallback cohort, so "the first quote was missing" and "admitted without a
+  real aggregator route" cannot be separated inside this sample.
+* **Inverted in the other sample.** The frozen 0.1 sample is the only clean
+  look at unindexed mints that still passed the v3 guard: only 4 traded, and
+  all 4 won (+0.103 SOL). n=4 cannot outweigh 57, but the gate would have
+  removed a population that was once profitable.
+* **Not a fill-price effect.** The retry quote's direct pool spot is a median
+  −0.18 % from the print, so the paper entry is not materially optimistic;
+  these mints simply do not move after the window. The cause — move already
+  spent, or no buyers — is not in the trade log.
+
+The fallback/guarded comparison itself carries no signal once conditioned on
+the retry flag: fallback vs guarded is −0.0035 ± 0.006 SOL/trade (t ≈ −0.6),
+and within first-attempt-only entries the fallback half is *better*
+(+0.0172 vs +0.0114). **Do not build a variant on `priceImpact`.** The gate
+worth testing is the missing first quote: it is pre-registered separately in
+`docs/FIRSTQUOTE_PREREGISTRATION.md`, and nothing in this sample changes.

@@ -1,0 +1,147 @@
+# v8-firstquote — do not chase a mint the router cannot quote at the print
+
+Status: **pre-registered 2026-12-14, not launched, no trade exists.** Paper only.
+This is a **new sample in a new run directory**, never pooled with
+`stream_migrate_v8_directentry_20261213`, the frozen
+`stream_migrate_v8_firstprint05_20261211`, v9, v4, TP50, Stage A or the
+archive. `LIVE_TRADING_ENABLED` stays `0`.
+
+It changes **one** rule against directentry. The entry-impact fallback, the
+impact ceiling, the price-gap guard, the 0.2 SOL stake, `max_open`, the 30 s
+exit and the fee are inherited unchanged, so a difference between the two
+lanes is attributable to this rule alone.
+
+## 1. Why
+
+In the first 189 closes of directentry, the cleanest split is not the impact
+field, it is whether the **first buy quote was ready** at the print
+(`docs/DIRECTENTRY_PREREGISTRATION.md`, correction section):
+
+| entry | n | PnL | mean/trade | net winners | PF |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| first quote ok | 132 | +1.917 | +0.0146 | 67.2 % | 2.54 |
+| needed a `quote_not_ready` retry | 57 | −0.300 | −0.0053 | 8.8 % | 0.48 |
+
+Every failed first attempt was `quote_not_ready` ("inputMint or outputMint is
+not a valid token mint"): Jupiter has not indexed the freshly migrated mint.
+The retry succeeds ~650 ms later and the lane books the entry at the original
+print. Those entries have no 30 s move (median gross +0.4 % vs +8.7 %), so
+after the round trip they lose, and the loss is not two outliers: without the
+two +71 % winners the cohort is −0.57 SOL.
+
+This is development evidence, not an edge claim, and it is confounded:
+
+* **55 of the 57 retries are also fallback trades**, so "no first quote" and
+  "admitted without a real aggregator route" cannot be separated in that
+  sample. The fallback/guarded split carries no signal once conditioned on the
+  retry flag (t ≈ −0.6).
+* The frozen 0.1 sample is the only clean look at unindexed mints that still
+  passed the v3 guard: **4 traded, all 4 won** (+0.103 SOL). n=4 cannot
+  outweigh 57, but the gate would remove a population that was profitable
+  there.
+* The effect is on the 30 s path, not on the fill: the retry quote's pool spot
+  is a median −0.18 % from the print, so paper is not materially optimistic.
+
+So the hypothesis is **not** "unindexed mints are bad". It is: *if the router
+cannot quote the mint at the print, the trade that the print implies is not
+available, and chasing the route 650 ms later buys a flat path.* That is
+testable forward, and that is all this sample does.
+
+## 2. The change
+
+```
+--entry-quote-not-ready-retries 0
+```
+
+* `quote_not_ready` on the **first** entry quote attempt is **terminal**: the
+  candidate is skipped and recorded as `entry_quote_not_ready` instead of being
+  retried inside the 5 s window.
+* Nothing else changes. A non-`quote_not_ready` order error, a timeout, a guard
+  rejection and a missing round-trip quote behave exactly as in directentry.
+* Paper and live share the rule. The live path has the same retry loop, so a
+  live variant would behave the same way — this is not a paper-only overlay.
+
+Inherited, unchanged: `--entry-impact-fallback`, `--max-entry-price-impact-pct
+25`, `--max-entry-price-gap 3`, `--notional-sol 0.2`, `--max-open 10`,
+`--horizon-s 30`, `--fee 0.0125`, `--entry-deadline-ms 150`,
+`--entry-window-ms 5000`, `--min-first-print-sol 0.5`, the guards and the
+recording.
+
+The flag does not exist yet. It is added with its own tests **only as part of
+launching this sample**; until then this document is a plan, not a contract.
+
+## 3. Run identity
+
+| item | value |
+| --- | --- |
+| run directory | `output/paper/stream_migrate_v8_firstquote_20261214` |
+| app name | `stream-migrate-firstquote` (second process, own state, own lock) |
+| spawn | own migration watcher, separate from `stream-migrate` |
+| `.env` | unchanged, shared; the new knob is set on the app, not in `.env` |
+| mode | paper, `LIVE_TRADING_ENABLED=0` |
+| starting balance | 10.00 SOL (sample accounting only) |
+
+A second lane is legitimate here because the two form a matched pair: both see
+the same migration stream, and directentry's retry cohort **is** the
+counterfactual the gate skips. Same-stream, same-window comparison, not a
+cross-period pooling.
+
+**Recording precondition.** directentry trade rows gain
+`entry_quote_attempts` (1 = first quote ok, ≥2 = retried). Recording only: it
+is not a fingerprint field and does not change strategy. Without it the matched
+cohort has to be re-derived from `quotes.jsonl` on `(mint, entry_ts)`, which
+works today but is fragile.
+
+## 4. Bar and decision rule
+
+Window: **until directentry has 100 retry closes inside the window, capped at
+4 days** (expected ~1.6 days at the current rate: ~210 closes/day, ~30 %
+retried). The variant is expected to close ~30 % fewer trades, ~150/day.
+
+Primary endpoint — the **counterfactual**, not the variant's own PnL:
+directentry's retry cohort over the same window, matched on `(mint, entry_ts)`
+and taken from trades whose `entry_ts` falls inside the window.
+
+| outcome | decision |
+| --- | --- |
+| mean PnL/trade ≤ −0.002 SOL **and** the 90 % bootstrap CI is entirely below 0 | **adopt** the gate and queue it for the next live variant |
+| CI includes 0, or mean ≥ 0 | **shelve**; the gate is a coincidence of the first sample |
+
+Secondary sanity checks, reported not decisive: variant PF and mean vs
+directentry-all; variant max drawdown vs directentry; the variant's own
+tail (top-5 contribution); and the two +71 %-type winners the gate gave up.
+
+The decision is recorded even if the answer is "shelve". The lane is stopped or
+frozen at the bar, not extended, and never retuned mid-run. Any change to the
+rule is a new pre-registration and a new run directory.
+
+## 5. What would falsify it
+
+* Retry closes forward make money (mean ≥ 0), i.e. the first sample's −0.300 is
+  a late-sample artifact.
+* The apparent effect is carried by a couple of rugs: if the retry cohort's
+  forward mean is positive once its worst 3 trades are removed, the gate is
+  tail-trimming, not filtering.
+* The gate removes a disproportionate share of the big winners (the frozen
+  sample's 4-for-4), so the variant's own PF drops below directentry's.
+
+## 6. Explicitly not changed
+
+Impact source (still `aggregator`; `price` remains a live-only pre-registration
+decision), the fallback, size, max-open, exit horizon, stops (closed: v9 fixed
+stop and ratchet both rejected), fees, Telegram, the canary fingerprint, the
+frozen samples, and `LIVE_TRADING_ENABLED`.
+
+## Appendix — hypotheses examined on the same data and **not** registered
+
+* **Rich-migration gate** (`liquidity_sol ≥ 70` or `mcap_sol ≥ 450` → skip).
+  Improves the in-sample number in both samples (frozen +0.993 → +1.070;
+  directentry +1.632 → +1.983), but it is a post-hoc tail trim: the 70–71 SOL /
+  437–450 mcap band contains both +12 % winners and a −65 % mark, the cut
+  sensitivity is non-monotone (the gain disappears as the cut moves to 90/600),
+  and the mechanism is unproven. Not a variant.
+* **Impact/fallback variants.** No signal once conditioned on the retry flag
+  (t ≈ −0.6); within first-attempt-only entries the fallback half is better.
+* **Longer horizon, fixed stop, ratchet.** Already closed out of sample
+  (`docs/EXIT_HORIZON_UPSIDE.md`, `docs/V9_PREREGISTRATION.md`,
+  `docs/V9_RATCHET_PREREGISTRATION.md`). Not reopened.
