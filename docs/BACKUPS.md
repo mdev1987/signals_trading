@@ -105,9 +105,18 @@ Then follow the post-move checklist in [`VPS_MIGRATION.md`](VPS_MIGRATION.md):
 `closed` in the restored `summary.json` must match the host's, and the lane
 must log `resumed ... closed trades` rather than starting at zero.
 
-## What is still missing
+## Current state (2026-12-14)
 
-- The off-host destination is not wired yet: the tarball policy above is local
-  to the lane host until one of the three options is chosen.
+- Nightly tarball installed on the lane host: cron `20 3 * * *`, destination
+  `$HOME/backups/signals_trading`, 14 retained. First archive
+  `runs-20261214T170000Z.tar.gz` (1.2 MB, 51 entries) verified with `tar -tzf`.
+- One off-host copy pulled to the dev machine at
+  `~/backups/signals_trading_vps/runs-20261214T170000Z.tar.gz`. This was a
+  manual `scp`; it is not a recurring job yet.
 - The live key is not in these archives on purpose. Its custody is
   [`KEY_CUSTODY.md`](KEY_CUSTODY.md), a separate problem.
+
+**Still missing:** a scheduled off-host copy. The manual pull above proves the
+destination works; putting it on a local cron (option 1) is a one-line entry on
+the dev machine, and it should be added before the sample matters more than a
+lost day.
