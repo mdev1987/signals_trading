@@ -1,9 +1,9 @@
 # v8 live canary — pre-registration
 
-Status: **pre-registered 2026-12-08, never started, no live trade exists.**
-This fixes the rules before the first v8 live trade. Once a live trade exists,
-none of the numbers below may be edited; a change is a new pre-registration and
-a new run directory.
+Status: **pre-registered 2026-12-08, amended 2026-12-14 before any fill, never
+started, no live trade exists.** This fixes the rules before the first v8 live
+trade. Once a live trade exists, none of the numbers below may be edited; a
+change is a new pre-registration and a new run directory.
 
 The canary tests the **execution path**, not the edge. It is never pooled with
 paper v8, v7, v6, v5, frozen v4, the v4 canary, v3/v2/v1 or the archive study.
@@ -35,7 +35,7 @@ the stop rules in §5 end the canary early.
 | first-print gate | first qualifying BUY print `< 0.5 SOL` → abandon the mint |
 | entry | first `buy` within 150 ms, notional `>= 0.01 SOL` |
 | entry mode | `prepare → guard → execute` (G1 split) |
-| guards | impact ceiling 25 %, quote/feed price gap 3×, wallet + gas reserve |
+| guards | impact ceiling 25 % (inert, §2a), quote/feed price gap 3×, wallet + gas reserve |
 | exit | exact raw `entry_out_amount` at entry + 30 s, real sell |
 | paper fee overlay | **not applied**; live PnL is executed SOL net of fees |
 | sample window | **30 closed live trades or 3 days**, whichever comes first |
@@ -43,6 +43,42 @@ the stop rules in §5 end the canary early.
 
 The signal, gate, guards, horizon and size are unchanged from the frozen v8
 pre-registration. The only change is paper → live execution.
+
+## 2a. Amendment 1 — 2026-12-14: the impact guard is the price gap
+
+Made **before any fill**, so the contract is still the pre-first-trade one. The
+rule change is one field: `entry_impact_source` goes from `aggregator` to
+`price`. `CANARY_V8` pins `price`, and the fingerprint test pins it too. Every
+other number in §2 and §3 is unchanged; `max_entry_price_impact_pct` stays
+pinned at 25 % but is inert under this source (it is kept so the fingerprint
+still states it explicitly).
+
+Why, measured on the 213 closes of
+`output/paper/stream_migrate_v8_directentry_20261213`:
+
+| observation | value |
+| --- | --- |
+| closes where the aggregator `priceImpact` is present at all | **25 / 213** |
+| sign of that field when present | **negative on most** (median −1.9 %) |
+| entries a 10 %, 15 % or 25 % ceiling would have blocked | **0** |
+| rank correlation between that field and the trade's return | **+0.22** |
+| AMM-exact impact of the same 0.2 SOL orders (pool reserves) | **0.21 % median, 0.39 % max** |
+
+A guard that fires on 0 of 213 trades and reads a field that is absent on 88 %
+of them is not a guard; it is a no-op with a fail-closed branch that would
+reject a live entry whenever the provider omits the number. The economically
+real check is the one that already exists: the quote price against the feed
+print (3×, which did fire 3 times in this sample) plus the 30 SOL liquidity
+floor, the 0.1 SOL notional cap, the slippage ladder and `max_open 1`.
+
+Rejected alternative: gating on the **direct AMM** impact. The live path cannot
+use it — live executes the aggregator route, and the executor's prepared order
+carries no pool-reserve snapshot — so it would be a fail-closed guard built on
+data the live path does not have. At 0.2 SOL the AMM impact is 0.21 %, so there
+is nothing left for it to catch.
+
+This is an amendment, not a retune: no canary trade exists, the sample is empty,
+and the change makes the contract testable rather than decorative.
 
 ## 3. Size and risk caps
 
@@ -164,8 +200,9 @@ bash deploy/canary_v8.sh
 ```
 
 The preset sets the 0.1 SOL notional, `max_open 1`, the 0.15 SOL daily loss cap,
-the 30 s horizon, the 0.5 SOL first-print gate, the 150 ms deadline, the
-25 % / 3× entry guards, the 0.05 SOL wallet drift alert / entry block, the 300 s
+the 30 s horizon, the 0.5 SOL first-print gate, the 150 ms deadline, the 3×
+price-gap entry guard (§2a; the 25 % impact ceiling is pinned but inert), the
+0.05 SOL wallet drift alert / entry block, the 300 s
 reconcile interval, and the 30 s close-on-stop deadline. It also pins the whole
 experimental fingerprint — feed URL, 250 ms tick, quote checks and the 50/100
 bps quote ladder with its 8 s timeout — and a test fails if a fingerprint field

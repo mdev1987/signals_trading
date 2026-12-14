@@ -127,6 +127,23 @@ The decision is recorded even if the answer is "shelve". The sample is frozen
 at the bar, not extended, and never retuned mid-window. Any change to the rule
 is a new pre-registration.
 
+**Window-rate contingency (fixed 2026-12-14, before any post-anchor retry
+close).** The 100-retry bar assumes the ~30 % retry rate of the development
+sample. The first eight post-anchor closes were all first-attempt
+(`entry_quote_attempts = 1`), which at a 30 % rate has probability ≈ 6 %. If the
+rate stays low the bar will not be reached inside four days, so the response is
+fixed in advance:
+
+* count retry closes with `entry_ts` at or after the anchor, daily;
+* at the 4-day cap, read the primary endpoint on the retries that exist, report
+  the 90 % bootstrap CI at that `n`, and record **`inconclusive`** if the CI
+  spans 0 — a shortfall is not a decision;
+* never widen the rule, pool samples, extend on a hunch, or substitute the
+  variant's own PnL for the counterfactual.
+
+A low retry rate can only change whether the bar is read at full power, never
+the bar itself.
+
 ## 5. What would falsify it
 
 * Retry closes forward make money (mean ≥ 0), i.e. the first sample's −0.300 is

@@ -162,6 +162,31 @@ def trade_return(
     return ret, pnl
 
 
+def quote_return(
+    notional_sol: float | None,
+    exit_out_amount: int | None,
+) -> tuple[float | None, float | None]:
+    """Return the round trip the two quotes imply, as ``(ret, pnl_sol)``.
+
+    The entry quote was taken at ``notional_sol``, so the lamports the exit
+    quote would return for exactly those tokens, divided by the notional, is
+    the whole round trip: both AMM fees and both price impacts are already
+    inside it. Nothing is subtracted again, which keeps it comparable with
+    :func:`trade_return` -- that one models a flat fee and zero execution
+    cost.
+
+    This is a shadow measure of the paper lane: it is recorded next to the
+    mark-based PnL and never moves it. See ``docs/QUOTE_PNL.md``.
+    """
+    if not notional_sol or exit_out_amount is None:
+        return None, None
+    in_lamports = int(round(notional_sol * 1_000_000_000))
+    if in_lamports <= 0:
+        return None, None
+    ret = exit_out_amount / in_lamports - 1.0
+    return ret, ret * notional_sol
+
+
 def is_liquidity_candidate(
     liquidity_sol: float | None,
     pool: str | None,
@@ -402,11 +427,15 @@ CANARY_V8: dict[str, Any] = {
     "max_entry_price_impact_pct": 25.0,
     "max_entry_price_gap": 3.0,
     "entry_impact_fallback": False,
-    # The canary keeps the v3 guard it was pre-registered with. ``price``
-    # exists for a future live variant because the aggregator ``priceImpact``
-    # field is demonstrably wrong on fresh pump-amm mints; see
-    # docs/LIVE_READINESS.md. Changing this is a new pre-registration.
-    "entry_impact_source": "aggregator",
+    # Amendment 1 (2026-12-14, before any fill): the aggregator `priceImpact`
+    # field is not an impact on fresh pump-amm mints -- it is missing on 188 of
+    # 213 directentry closes, mostly negative when present, and a 25 % ceiling
+    # blocked 0 of 213 while the direct AMM model priced the same orders at
+    # 0.21 % median. The canary guards on the price gap only and drops the dead
+    # field. `max_entry_price_impact_pct` stays pinned (inert under
+    # source=price) so the fingerprint still states it. See
+    # docs/V8_LIVE_CANARY_PREREGISTRATION.md section 2a.
+    "entry_impact_source": "price",
     # The canary was registered with the v8 retry loop, so it pins the retry
     # budget it was measured with. The firstquote variant is paper-only.
     "entry_quote_not_ready_retries": 8,
@@ -3487,6 +3516,15 @@ class StreamMigrateLane:
             "entry_ts": position.entry_ts,
             "exit_reason": trade.get("exit_reason"),
             "quoted_at": int(time.time() * 1000),
+            # The mark-based close this quote is compared with, so one row is
+            # self-describing: what the paper lane booked and what the route
+            # would have paid (docs/QUOTE_PNL.md). `notional_sol` is the stake
+            # here; the trade row's `entry_notional_sol` is the accepted feed
+            # print size and means something else.
+            "notional_sol": position.notional_sol,
+            "entry_out_amount": position.entry_out_amount,
+            "mark_return": trade.get("return_pct"),
+            "mark_pnl_sol": trade.get("pnl_sol"),
         }
         size_tokens = position.notional_sol / position.entry_px
         amount_raw = position.entry_out_amount
@@ -3542,6 +3580,9 @@ class StreamMigrateLane:
             )
             self.quote_errors["exit"] += 1
         else:
+            quote_ret, quote_pnl_sol = quote_return(
+                position.notional_sol, quote.out_amount
+            )
             row.update(
                 {
                     "ok": True,
@@ -3557,6 +3598,10 @@ class StreamMigrateLane:
                     "router": quote.router,
                     "request_id": quote.request_id,
                     "route_plan": route_plan_summary(quote.raw),
+                    # Shadow execution PnL: what this round trip would have
+                    # returned, fees and impact included. Never booked.
+                    "quote_return": quote_ret,
+                    "quote_pnl_sol": quote_pnl_sol,
                 }
             )
             self.quote_ok["exit"] += 1

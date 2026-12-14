@@ -44,6 +44,7 @@ from stream_migrate_lane import (  # noqa: E402
     main,
     parse_allowed_pools,
     pick_exit_price,
+    quote_return,
     trade_return,
 )
 from paper_bot.execution import (  # noqa: E402
@@ -617,6 +618,59 @@ class QuoteGateTests(unittest.TestCase):
             lane.close_due(1_060_100)
             await asyncio.sleep(0.05)
             self.assertEqual(lane.trades[0]["entry_quote_attempts"], 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_quote_return_prices_the_round_trip(self) -> None:
+        """The shadow PnL is the two quotes, with nothing added back."""
+        ret, pnl = quote_return(0.2, 210_000_000)
+        self.assertAlmostEqual(ret, 0.05)
+        self.assertAlmostEqual(pnl, 0.01)
+        # The entry quote is the denominator, so a missing side is not priced.
+        self.assertEqual(quote_return(0.0, 210_000_000), (None, None))
+        self.assertEqual(quote_return(0.2, None), (None, None))
+
+    def test_exit_quote_records_the_executable_pnl(self) -> None:
+        """One exit row carries both the booked mark and the quote outcome."""
+
+        class Sellable:
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=210_000_000,
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Sellable())
+            position = Position(
+                mint="MINT",
+                trigger_ts=1_000_000,
+                entry_ts=1_000_000,
+                entry_px=1e-6,
+                notional_sol=0.2,
+                liquidity_sol=40.0,
+                pool="pump-amm",
+                mcap_sol=None,
+                delay_ms=10,
+                last_px=1e-6,
+                last_ts=1_000_000,
+                entry_out_amount=200_000_000_000,
+            )
+            trade = {
+                "exit_reason": "horizon",
+                "return_pct": 0.04,
+                "pnl_sol": 0.0033,
+            }
+            row = await lane._quote_exit(position, trade)
+            # 0.21 SOL back on 0.20 in, both AMM fees and impacts included.
+            self.assertAlmostEqual(row["quote_return"], 0.05)
+            self.assertAlmostEqual(row["quote_pnl_sol"], 0.01)
+            self.assertEqual(row["notional_sol"], 0.2)
+            self.assertEqual(row["mark_return"], 0.04)
+            self.assertEqual(row["mark_pnl_sol"], 0.0033)
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
@@ -2634,6 +2688,9 @@ class CanaryPresetTests(unittest.TestCase):
         self.assertEqual(CANARY_V8["max_open"], 1)
         self.assertEqual(CANARY_V8["max_entry_price_impact_pct"], 25.0)
         self.assertEqual(CANARY_V8["max_entry_price_gap"], 3.0)
+        # Amendment 1 (2026-12-14, no fills): the aggregator impact field is
+        # dead on fresh pump-amm mints, so the canary guards on the price gap.
+        self.assertEqual(CANARY_V8["entry_impact_source"], "price")
         self.assertEqual(CANARY_V8["live_max_notional_sol"], 0.1)
         self.assertEqual(CANARY_V8["live_max_daily_loss_sol"], 0.15)
         # Safety envelope: these must not be weakenable by a forwarded flag.
@@ -2772,7 +2829,7 @@ class CanaryPresetTests(unittest.TestCase):
                 "max_entry_price_gap": 3.0,
                 "entry_impact_fallback": False,
                 "entry_quote_not_ready_retries": 8,
-                "entry_impact_source": "aggregator",
+                "entry_impact_source": "price",
                 "live_max_notional_sol": 0.1,
                 "live_min_sol_reserve": 0.05,
                 "live_max_daily_loss_sol": 0.15,

@@ -87,10 +87,14 @@ Consequences:
 | `price` | **live only**: drop the `priceImpact` check and guard on the price gap against the feed print (and the slippage ladder) |
 
 `price` is the economically correct guard (it measures what the sample
-measured), but switching the live contract to it is a **new pre-registration**,
-not a bug fix. The canary preset pins `aggregator` so the frozen contract
-cannot drift. To launch live with `price`, write the variant first: a new
-document, a new run directory, a fresh fingerprint.
+measured). **Resolved 2026-12-14, before any fill:** the canary now pins
+`price` — `docs/V8_LIVE_CANARY_PREREGISTRATION.md` §2a. Basis: on the 213
+directentry closes the aggregator field is present on 25, mostly negative when
+present, a 10/15/25 % ceiling blocked **0**, and the AMM-exact impact of the
+same orders is **0.21 % median** (0.39 % max). No live trade existed when the
+pin changed, so this is the pre-first-trade contract, not a retune. The
+direct-AMM alternative was rejected: the live path executes the aggregator
+order and carries no reserve snapshot to gate on.
 
 Paper ignores `price` (it logs a warning) so one shared `.env` cannot silently
 change a paper sample.
@@ -127,10 +131,13 @@ sample, `LIVE_TRADING_ENABLED`.
 - [ ] **Wallet.** Small hot wallet; sweep profit; `live_min_sol_reserve` sized
       for gas + ATA rent (0.2 SOL/position locks ~0.002).
 - [ ] **Pre-register** the live variant you intend (size 0.2, `max_open`,
-      impact source). The canary is 0.1 SOL, `max_open 1`, `aggregator`.
+      impact source). The canary is 0.1 SOL, `max_open 1`, `price` (price-gap
+      guard only, §2a).
 - [ ] **Round-trip measurement.** Paper books the feed print; live books the
-      aggregator fill. The gap is unmeasured until a funded 0.2 SOL round trip
-      exists (blocked while signing stays off).
+      aggregator fill. The paper side now records a shadow quote PnL per trade
+      (`docs/QUOTE_PNL.md`: median mark −1.0 return point, 30 % of trades
+      overstated). The remaining residual — quote vs actual fill — still needs
+      a funded round trip and is blocked while signing stays off.
 - [ ] **Watch the tail, not the rate.** 3 trades ≤ −65 % (−0.43 SOL at 0.2)
       produced most of the current drawdown. The daily loss cap must be able to
       absorb several of those, or it stops entries after one bad cluster.
