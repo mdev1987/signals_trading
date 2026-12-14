@@ -1,11 +1,11 @@
 # v8-firstquote — do not chase a mint the router cannot quote at the print
 
 Status: **pre-registered 2026-12-14; evaluation starts at the parent lane's
-restart onto the recording build.** Paper only. The variant is **not** a second
-process (the feed allows one WebSocket) and **not** a new run directory: it is
-the parent's complementary cohort, defined below. Never pooled with the frozen
-`stream_migrate_v8_firstprint05_20261211`, v9, v4, TP50, Stage A or the archive.
-`LIVE_TRADING_ENABLED` stays `0`.
+restart onto the recording build, 2026-12-14 14:18 UTC.** Paper only. The
+variant is **not** a second process (the feed allows one WebSocket) and **not**
+a new run directory: it is the parent's complementary cohort, defined below.
+Never pooled with the frozen `stream_migrate_v8_firstprint05_20261211`, v9, v4,
+TP50, Stage A or the archive. `LIVE_TRADING_ENABLED` stays `0`.
 
 It changes **one** rule against directentry. The entry-impact fallback, the
 impact ceiling, the price-gap guard, the 0.2 SOL stake, `max_open`, the 30 s
@@ -95,7 +95,7 @@ realised sample **is** the parent's first-attempt cohort.
 | variant sample | parent rows with `entry_quote_attempts == 1` in the window |
 | counterfactual skipped | parent rows with `entry_quote_attempts >= 2` in the window |
 | mode | paper, `LIVE_TRADING_ENABLED=0` |
-| window anchor | the parent's restart onto the recording build (2026-12-14) |
+| window anchor | the parent's restart onto the recording build, 2026-12-14 14:18 UTC |
 
 Rows written before the anchor have no `entry_quote_attempts` and are excluded:
 they are the development sample that motivated the rule, not evidence.
