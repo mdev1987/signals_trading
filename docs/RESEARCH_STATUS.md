@@ -1,12 +1,20 @@
-# Research status — 2026-12-06
+# Research status — 2026-12-15
 
-**Current (2026-12-09):** the deployed lane is **v8** (`stream-migrate`, oxmgr
-app 51) and it is paper-only. It has **153 closed, +1.1530 SOL, PF 5.09,
-88.2 % win, median +10.1 %, zero crashes**. The frozen contract is
-[`V8_FIRST_PRINT_PREREGISTRATION.md`](V8_FIRST_PRINT_PREREGISTRATION.md), the
-300-trade decision is [`V8_CHECKPOINT_300.md`](V8_CHECKPOINT_300.md), and
-running/deploying it is in the root [`README.md`](../README.md). The narrative
-below is the research trail from 2026-12-06 and is kept as evidence.
+**Current (2026-12-15):** the deployed lane is **v8-directentry**
+(`stream-migrate`, `output/paper/stream_migrate_v8_directentry_20261213`) and it
+is paper-only. It reached its **300-close checkpoint on 2026-12-14 23:31 UTC**:
+**+1.9688 SOL, PF 1.66, 56.0 % win, median +4.3 %, crash 1.67 %, 0 forced
+closes**, gate audited 300/300 with minimum first print 0.50 SOL — no
+falsification rule fired, so it continues (a keep/stop answer, not an edge
+verdict). Marking exits at the recorded Jupiter exit quote instead of the feed
+print gives **+1.1062 SOL, PF 1.34, 90 % CI [−0.00054, +0.00783]**, the number
+the live canary has to match. The pre-registrations are
+[`DIRECTENTRY_PREREGISTRATION.md`](DIRECTENTRY_PREREGISTRATION.md) and
+[`FIRSTQUOTE_PREREGISTRATION.md`](FIRSTQUOTE_PREREGISTRATION.md); the full
+checkpoint is
+[`V8_DIRECTENTRY_CHECKPOINT_300.md`](V8_DIRECTENTRY_CHECKPOINT_300.md). Live
+trading is disabled. The narrative below is the research trail from 2026-12-06
+and is kept as evidence.
 
 Historical status (2026-12-06): **v4 and v5 passed their pre-registered paper checkpoints and are
 frozen. v5 (`pump-amm` only) closed 300 trades at +0.8077 SOL, PF 1.373,

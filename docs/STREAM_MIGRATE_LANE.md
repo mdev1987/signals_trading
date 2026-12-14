@@ -926,3 +926,29 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   never read by the entry guard or the close logic, no strategy key changed and
   no PnL moved. `src/execution_cost_spike.py` aggregates it into a `routes`
   block and prints it in the report. Live trading remains disabled.
+* **2026-12-13 — v8-directentry started (0.2 SOL, impact fallback, rent
+  reclaim).** Pre-registered in
+  [`DIRECTENTRY_PREREGISTRATION.md`](DIRECTENTRY_PREREGISTRATION.md) before the
+  first trade, as `output/paper/stream_migrate_v8_directentry_20261213`, never
+  pooled with the frozen 0.1 SOL sample. Three bundled changes: keep a candidate
+  whose aggregator buy route reports an unusable `priceImpact` but whose direct
+  pump-amm quote is inside the ceiling (`entry_impact_fallback`), reclaim ATA
+  rent in the live path (paper no-op), and double the stake to 0.2 SOL. The
+  gate, 150 ms deadline, 30 s horizon, `max_open 10` and exit are unchanged.
+  Two interim reads at 187 closed are in the pre-registration: the fallback
+  cohort looked like the volatile half, but the sharper cut is whether the
+  first buy quote was ready, and the two are confounded.
+* **2026-12-14 23:31 UTC — v8-directentry 300-trade checkpoint passed.** First
+  300 closes: **+1.9688 SOL, PF 1.66, win 56.0 %, median +4.3 %, crash 1.67 %**,
+  0 forced closes, gate audited 300/300 with min 0.50. No falsification rule
+  fired and the deployment/promotion bar is met, so the lane continues — this is
+  a keep/stop answer, not an edge verdict and not a live authorisation. Marking
+  exits at the recorded Jupiter exit quote instead of the feed print gives
+  **+1.1062 SOL, PF 1.34, 90 % CI [−0.00054, +0.00783]**: the exit mark is a
+  median −1.54 % optimistic (≈44 % of the edge), which is the number the canary
+  has to match. The raw fallback cohort is worse than guarded, but the
+  pre-registration's correction is confirmed at 300 (80 of 82 retries are
+  fallback; conditional on the first attempt the fallback half is **better**),
+  so the fallback is **not** dropped on that comparison — the clean lever is
+  the firstquote window, which is at 25/100 retries and therefore `not yet`.
+  Full record: [`V8_DIRECTENTRY_CHECKPOINT_300.md`](V8_DIRECTENTRY_CHECKPOINT_300.md).
