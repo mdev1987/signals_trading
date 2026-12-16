@@ -241,6 +241,12 @@ class LaneConfig:
     # instead of quoting it. 0 disables the gate. A dust first buy is usually a
     # seller exiting into the migrate, and those trades do not recover.
     min_first_print_sol: float = 0.0
+    # If the first qualifying BUY print is at least this large, abandon the
+    # mint instead of quoting it. 0 disables the gate. A large first print is
+    # usually a sniper/bundle buying the whole launch; the lane would be
+    # entering after the pump. Pre-registration:
+    # docs/PRINTCAP_PREREGISTRATION.md.
+    max_first_print_sol: float = 0.0
     notional_sol: float = 0.1
     starting_sol: float = 10.0
     fee: float = 0.0125
@@ -358,6 +364,7 @@ STRATEGY_KEYS: tuple[str, ...] = (
     "entry_deadline_ms",
     "min_notional_sol",
     "min_first_print_sol",
+    "max_first_print_sol",
     "notional_sol",
     "starting_sol",
     "fee",
@@ -415,6 +422,9 @@ CANARY_V8: dict[str, Any] = {
     "entry_deadline_ms": 150,
     "min_notional_sol": 0.01,
     "min_first_print_sol": 0.5,
+    # No upper first-print cap in the canary: it inherits the frozen v8 gate
+    # unchanged. The print-cap variant is paper-only until pre-registered.
+    "max_first_print_sol": 0.0,
     "notional_sol": 0.1,
     "starting_sol": 0.4,
     "fee": 0.0125,
@@ -1529,6 +1539,7 @@ class StreamMigrateLane:
                 "entry_deadline_ms": self.config.entry_deadline_ms,
                 "min_notional_sol": self.config.min_notional_sol,
                 "min_first_print_sol": self.config.min_first_print_sol,
+                "max_first_print_sol": self.config.max_first_print_sol,
                 "notional_sol": self.config.notional_sol,
                 "fee": self.config.fee,
             },
@@ -1691,6 +1702,23 @@ class StreamMigrateLane:
                     mint,
                     notional,
                     self.config.min_first_print_sol,
+                )
+                return
+            if (
+                self.config.max_first_print_sol > 0
+                and notional >= self.config.max_first_print_sol
+            ):
+                # A large first buy is a sniper/bundle that already moved the
+                # mint; entering now buys the top. Abandon it, like the dust
+                # gate above.
+                self.skips["first_print_too_large"] += 1
+                self.pending.pop(mint, None)
+                self._direct_snapshots.pop(mint, None)
+                LOGGER.info(
+                    "skip      %s  first buy %.3f SOL >= %.2f SOL cap",
+                    mint,
+                    notional,
+                    self.config.max_first_print_sol,
                 )
                 return
             self.first_print_accepted += 1
@@ -3894,10 +3922,12 @@ class StreamMigrateLane:
             c.starting_sol,
         )
         LOGGER.info(
-            "  entry     %s | liq >= %.1f SOL | first buy >= %.2f SOL | deadline %d ms",
+            "  entry     %s | liq >= %.1f SOL | first buy >= %.2f SOL | "
+            "first buy < %.2f SOL | deadline %d ms",
             pools,
             c.min_liquidity_sol,
             c.min_first_print_sol,
+            c.max_first_print_sol if c.max_first_print_sol > 0 else float("inf"),
             c.entry_deadline_ms,
         )
         LOGGER.info(
@@ -4006,6 +4036,7 @@ class StreamMigrateLane:
                 "entry_deadline_ms": self.config.entry_deadline_ms,
                 "min_notional_sol": self.config.min_notional_sol,
                 "min_first_print_sol": self.config.min_first_print_sol,
+                "max_first_print_sol": self.config.max_first_print_sol,
                 "notional_sol": self.config.notional_sol,
                 "starting_sol": self.config.starting_sol,
                 "fee": self.config.fee,
@@ -4324,6 +4355,15 @@ def build_parser(
             "many SOL (0 disables the gate)"
         ),
     )
+    parser.add_argument(
+        "--max-first-print-sol",
+        type=float,
+        default=0.0,
+        help=(
+            "abandon a mint when its first qualifying BUY print is at least "
+            "this many SOL (0 disables the gate)"
+        ),
+    )
     parser.add_argument("--notional-sol", type=float, default=0.1)
     parser.add_argument(
         "--starting-sol",
@@ -4541,6 +4581,7 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         entry_deadline_ms=args.entry_deadline_ms,
         min_notional_sol=args.min_notional_sol,
         min_first_print_sol=args.min_first_print_sol,
+        max_first_print_sol=args.max_first_print_sol,
         notional_sol=args.notional_sol,
         starting_sol=args.starting_sol,
         fee=args.fee,
@@ -4642,6 +4683,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--min-notional-sol must be positive")
     if args.min_first_print_sol < 0:
         raise SystemExit("--min-first-print-sol must be >= 0")
+    if args.max_first_print_sol < 0:
+        raise SystemExit("--max-first-print-sol must be >= 0")
     if args.min_liquidity_sol < 0:
         raise SystemExit("--min-liquidity-sol must be >= 0")
     if not 0.0 <= args.fee < 1.0:

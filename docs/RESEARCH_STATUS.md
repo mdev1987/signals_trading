@@ -16,7 +16,12 @@ checkpoint is
 trading is disabled. The pre-registered firstquote gate (skip a mint the router
 cannot quote at the print) was read on its 100th retry on 2026-12-16 and
 **shelved**: the retry cohort lost a mean −0.00415 SOL/trade but its 90 % CI
-still included 0, so the gate is neither adopted nor queued for live. The
+still included 0, so the gate is neither adopted nor queued for live. The next
+variant, `v8-printcap`, is **pre-registered 2026-12-16 and not active**: abandon
+a mint whose first qualifying buy print is ≥ 10 SOL (on the 602-trade sample
+that cohort lost −2.03 SOL at PF 0.21 while the kept `< 10 SOL` cohort made
++5.08 SOL at PF 2.58). The flag is off by default and the parent keeps running
+unchanged. The
 narrative below is the research trail from 2026-12-06 and is kept as evidence.
 
 Historical status (2026-12-06): **v4 and v5 passed their pre-registered paper checkpoints and are

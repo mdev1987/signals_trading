@@ -431,6 +431,52 @@ class LaneTests(unittest.TestCase):
         self.assertIn("MINT", self.lane.positions)
         self.assertEqual(self.lane.skips["first_print_too_small"], 0)
 
+    def test_first_print_cap_rejects_a_large_first_buy(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_deadline_ms=150,
+            min_first_print_sol=0.5,
+            max_first_print_sol=10.0,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, notional=10.0)))
+        self.assertNotIn("MINT", lane.positions)
+        self.assertNotIn("MINT", lane.pending)
+        self.assertEqual(lane.skips["first_print_too_large"], 1)
+        self.assertEqual(lane.first_print_accepted, 0)
+        # The abandoned mint must not be revived by a later small print.
+        lane.handle_raw(json.dumps(buy(1_000_120, 1e-6, notional=1.0)))
+        self.assertNotIn("MINT", lane.positions)
+
+    def test_first_print_cap_accepts_a_smaller_first_buy(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_deadline_ms=150,
+            min_first_print_sol=0.5,
+            max_first_print_sol=10.0,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, notional=1.0)))
+        self.assertIn("MINT", lane.positions)
+        self.assertEqual(lane.skips["first_print_too_large"], 0)
+        self.assertEqual(lane.first_print_accepted, 1)
+
+    def test_first_print_cap_is_off_by_default(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6, notional=50.0))
+        self.assertIn("MINT", self.lane.positions)
+        self.assertEqual(self.lane.skips["first_print_too_large"], 0)
+
     def test_stale_mark_writes_off(self) -> None:
         config = LaneConfig(
             run_dir=Path(self.tmp.name),
@@ -2684,6 +2730,7 @@ class CanaryPresetTests(unittest.TestCase):
         self.assertEqual(CANARY_V8["horizon_s"], 30.0)
         self.assertEqual(CANARY_V8["entry_deadline_ms"], 150)
         self.assertEqual(CANARY_V8["min_first_print_sol"], 0.5)
+        self.assertEqual(CANARY_V8["max_first_print_sol"], 0.0)
         self.assertEqual(CANARY_V8["notional_sol"], 0.1)
         self.assertEqual(CANARY_V8["max_open"], 1)
         self.assertEqual(CANARY_V8["max_entry_price_impact_pct"], 25.0)
@@ -2816,6 +2863,7 @@ class CanaryPresetTests(unittest.TestCase):
                 "entry_deadline_ms": 150,
                 "min_notional_sol": 0.01,
                 "min_first_print_sol": 0.5,
+                "max_first_print_sol": 0.0,
                 "notional_sol": 0.1,
                 "starting_sol": 0.4,
                 "fee": 0.0125,

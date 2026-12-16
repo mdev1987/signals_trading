@@ -98,6 +98,7 @@ class DeployedSettingsTests(unittest.TestCase):
         "LANE_ENTRY_DEADLINE_MS": "150",
         "LANE_MIN_NOTIONAL_SOL": "0.01",
         "LANE_MIN_FIRST_PRINT_SOL": "0.5",
+        "LANE_MAX_FIRST_PRINT_SOL": "0",
         "LANE_NOTIONAL_SOL": "0.2",
         "LANE_FEE": "0.0125",
         "LANE_MAX_OPEN": "10",

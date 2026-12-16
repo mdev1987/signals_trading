@@ -963,3 +963,14 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   live**, the parent keeps retries 8, no second sample exists and nothing is
   retuned. The window is frozen at the bar, not extended. Full record:
   [`FIRSTQUOTE_PREREGISTRATION.md`](FIRSTQUOTE_PREREGISTRATION.md) §7.
+* **2026-12-16 — `v8-printcap` pre-registered (not active).** The 602-trade
+  directentry sample shows the other end of the first-print distribution is the
+  larger leak: a first qualifying print `< 10 SOL` made **+5.0802 SOL, PF 2.58,
+  76.5 % net wins, max DD −0.373** (n=302) while `≥ 10 SOL` lost **−2.0265 SOL,
+  PF 0.21, 25.0 % wins** (n=300, including 161 prints larger than the whole
+  pool). The parent at 602 was +3.0537 SOL, PF 1.53, 50.8 % wins. The new
+  variant adds one off-by-default flag, `--max-first-print-sol` (10 = abandon a
+  mint whose first buy is a large sniper/bundle print), in a new run directory;
+  the parent stays unchanged until activation. 125 of the 128 recorded retries
+  live in this cohort, so the cap subsumes the firstquote filter. Full
+  pre-registration: [`PRINTCAP_PREREGISTRATION.md`](PRINTCAP_PREREGISTRATION.md).
