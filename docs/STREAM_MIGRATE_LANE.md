@@ -952,3 +952,14 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   so the fallback is **not** dropped on that comparison — the clean lever is
   the firstquote window, which is at 25/100 retries and therefore `not yet`.
   Full record: [`V8_DIRECTENTRY_CHECKPOINT_300.md`](V8_DIRECTENTRY_CHECKPOINT_300.md).
+* **2026-12-16 02:31 UTC — firstquote window closed: `shelve`.** The 100th
+  post-anchor retry landed at 02:31:40 UTC and froze the pre-registered window.
+  Counterfactual retry cohort: **n=100, −0.4153 SOL, mean −0.00415, 90 % CI
+  [−0.00953, +0.00253], PF 0.58, 22.0 % net winners**; first-attempt cohort to
+  that instant: **n=236, +2.3177 SOL, mean +0.00982, PF 2.16, 69.1 %**. The
+  point estimate clears the mean bar and the direction is as predicted, but the
+  CI is not entirely below 0, so the pre-registered rule is **shelve**: the
+  `--entry-quote-not-ready-retries 0` gate is **not adopted and not queued for
+  live**, the parent keeps retries 8, no second sample exists and nothing is
+  retuned. The window is frozen at the bar, not extended. Full record:
+  [`FIRSTQUOTE_PREREGISTRATION.md`](FIRSTQUOTE_PREREGISTRATION.md) §7.

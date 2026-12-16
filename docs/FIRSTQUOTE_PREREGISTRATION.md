@@ -1,8 +1,9 @@
 # v8-firstquote — do not chase a mint the router cannot quote at the print
 
 Status: **pre-registered 2026-12-14; evaluation starts at the parent lane's
-restart onto the recording build, 2026-12-14 14:18 UTC.** Paper only. The
-variant is **not** a second process (the feed allows one WebSocket) and **not**
+restart onto the recording build, 2026-12-14 14:18 UTC. Read on the 100th
+retry, 2026-12-16 02:31 UTC: `shelve` (§7); the gate is not adopted.** Paper
+only. The variant is **not** a second process (the feed allows one WebSocket) and **not**
 a new run directory: it is the parent's complementary cohort, defined below.
 Never pooled with the frozen `stream_migrate_v8_firstprint05_20261211`, v9, v4,
 TP50, Stage A or the archive. `LIVE_TRADING_ENABLED` stays `0`.
@@ -160,6 +161,36 @@ Impact source (still `aggregator`; `price` remains a live-only pre-registration
 decision), the fallback, size, max-open, exit horizon, stops (closed: v9 fixed
 stop and ratchet both rejected), fees, Telegram, the canary fingerprint, the
 frozen samples, and `LIVE_TRADING_ENABLED`.
+
+## 7. Result — 2026-12-16 02:31 UTC: **shelve**
+
+The window closed on the 100th post-anchor retry, `entry_ts`
+**2026-12-16 02:31:40 UTC** (anchor 2026-12-14 14:18 UTC). The sample is frozen
+at the bar; it is not extended.
+
+| side | n | PnL SOL | mean | median | 90 % CI mean | PF | net win |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| first attempt (kept) | 236 | +2.3177 | +0.00982 | +0.00879 | [+0.00494, +0.01526] | 2.16 | 69.1 % |
+| retry (counterfactual) | 100 | −0.4153 | −0.00415 | −0.00414 | **[−0.00953, +0.00253]** | 0.58 | 22.0 % |
+
+The primary endpoint is the retried cohort. The point estimate clears the bar
+(mean −0.00415 ≤ −0.002 SOL/trade) and the direction is exactly as the
+hypothesis predicted — 100 retries, PF 0.58, 22 % winners — but the **90 %
+bootstrap CI is not entirely below zero** (upper end +0.00253).
+
+**Verdict: `shelve`.** The gate is not adopted and is **not queued for live**.
+The rule is `adopt` only when the mean is ≤ −0.002 SOL *and* the whole 90 % CI
+is below 0; a CI that includes 0, or a non-negative mean, is `shelve` (§4). The
+parent lane continues unchanged with `--entry-quote-not-ready-retries 8`, no
+second sample is created, and the retry cohort is never pooled or retuned. A
+different rule is a new pre-registration.
+
+Recorded for the trail: the point estimate stayed negative and stable for most
+of the window (mean ≈ −0.003 to −0.004 throughout), so the shelve is a power
+result, not a contradiction — 100 retries with a per-trade sd this wide cannot
+exclude zero. The gate did give up real winners (the retry cohort's top-5 is
++0.4919 SOL), which is the tail-trimming risk flagged in §5. The executable
+read is unchanged by this result.
 
 ## Appendix — hypotheses examined on the same data and **not** registered
 
