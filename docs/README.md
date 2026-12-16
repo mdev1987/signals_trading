@@ -22,6 +22,8 @@ of strategies that were rejected — they are kept on purpose, not maintained.
 | [`V8_FIRST_PRINT_ADDENDUM.md`](V8_FIRST_PRINT_ADDENDUM.md) | the gate is regime-dependent by construction; recent-regime evidence |
 | [`V8_CHECKPOINT_300.md`](V8_CHECKPOINT_300.md) | what 300 closed trades can decide, and what is forbidden at that point |
 | [`V8_DIRECTENTRY_CHECKPOINT_300.md`](V8_DIRECTENTRY_CHECKPOINT_300.md) | the 0.2 SOL directentry variant at its 300-close checkpoint (passed; lane continues) |
+| [`PRINTCAP_PREREGISTRATION.md`](PRINTCAP_PREREGISTRATION.md) | first-print cap variant; frozen 2026-12-16 at 15 closes after archive replay did not support it |
+| [`NOCAP_PREREGISTRATION.md`](NOCAP_PREREGISTRATION.md) | active replacement: cap off, everything else inherited; new run directory |
 | [`V8_LIVE_CANARY_PREREGISTRATION.md`](V8_LIVE_CANARY_PREREGISTRATION.md) | the 30-trade live execution test (0.1 SOL, `max_open 1`), not started |
 
 ## Why the earlier versions stopped

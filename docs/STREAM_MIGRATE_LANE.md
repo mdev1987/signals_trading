@@ -982,6 +982,20 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   never extended or pooled. Everything else is inherited: 0.2 SOL stake, 0.5
   SOL first-print floor, 150 ms deadline, 30 s horizon, `max_open 10`, quote
   guards/fallback and retries 8. Paper only; `LIVE_TRADING_ENABLED=0`.
+* **2026-12-16 — `v8-printcap10` frozen; `v8-nocap` pre-registered.** The
+  printcap sample stopped at **15 closed, +0.0071 SOL, PF 1.0312, 66.7 % wins,
+  median +6.94 %**, 0 forced closes and 21 `first_print_too_large` skips; its
+  `NOTE.md` records the freeze and it is never extended or pooled. The archive
+  replay of the latest five available days (14:00–23:59 UTC,
+  2026-11-18..22) did not support the cap: cap10 made **+1.3325 SOL over 172
+  trades** while uncapped made **+6.8829 SOL over 310** after excluding
+  implausible >10×-pool prints (better PF and tail). The most recent 10-hour
+  window alone (2026-11-22) was cap10 −0.0866 SOL vs uncapped +0.1191 SOL.
+  The replay contains huge notional artifacts, so the no-cap rule is re-tested
+  forward rather than assumed correct. New pre-registration:
+  [`NOCAP_PREREGISTRATION.md`](NOCAP_PREREGISTRATION.md); new run directory
+  `output/paper/stream_migrate_v8_nocap_20261216`; one change against printcap10:
+  `LANE_MAX_FIRST_PRINT_SOL=0`.
 * **2026-12-16 — live failure normalization (no strategy change).** The live
   executor and lane now convert metadata, quote, HTTP/JSON, RPC, journal,
   configuration and task failures into stable `live_*` reasons or fail-closed

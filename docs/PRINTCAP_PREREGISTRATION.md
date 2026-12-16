@@ -1,9 +1,13 @@
 # v8-printcap — abandon a mint whose first buy is a large sniper print
 
-Status: **pre-registered and activated 2026-12-16.** The managed lane runs in
+Status: **frozen 2026-12-16 at 15 closed trades.** The managed lane ran in
 `output/paper/stream_migrate_v8_printcap10_20261216` with
-`LANE_MAX_FIRST_PRINT_SOL=10`; the parent lane is frozen. Paper only;
-`LIVE_TRADING_ENABLED=0`. This is a new variant in a
+`LANE_MAX_FIRST_PRINT_SOL=10`; the parent lane is frozen. Final sample:
+**+0.007101 SOL, PF 1.0312, 66.7 % wins, median +6.94 %**, 0 forced closes,
+21 `first_print_too_large` skips. The directory is never extended, pooled or
+retuned. The replacement no-cap sample is
+[`NOCAP_PREREGISTRATION.md`](NOCAP_PREREGISTRATION.md), pre-registered before
+its first trade. Paper only; `LIVE_TRADING_ENABLED=0`. This was a new variant in a
 new run directory, never a retune of `stream_migrate_v8_directentry_20261213`
 and never pooled with it or with any earlier sample.
 
@@ -117,14 +121,18 @@ Entry deadline, horizon, quote guards, fallback, impact source, slippage,
 retries, stake, fee, `max_open`, Telegram, `LIVE_TRADING_ENABLED=0`. No change
 to the parent lane's running command or `.env`.
 
-## 7. Activation
+## 7. Activation and freeze
 
-Activation is a separate, explicit operator action: point `oxfile.toml` at the
+Activation was a separate, explicit operator action: point `oxfile.toml` at the
 new run directory, set `LANE_MAX_FIRST_PRINT_SOL=10` in `.env`, and restart
-`stream-migrate`. **Activated 2026-12-16**: the VPS `.env` carries
-`LANE_MAX_FIRST_PRINT_SOL=10`, `oxfile.toml` points at the new run directory,
-and the parent sample is frozen at its last trade. The flag stays `10` for this
-run; changing it starts a different experiment.
+`stream-migrate`. **Activated 2026-12-16**; the VPS `.env` carried
+`LANE_MAX_FIRST_PRINT_SOL=10`, `oxfile.toml` pointed at the new run directory,
+and the parent sample was frozen at its last trade.
+
+**Frozen 2026-12-16 at 15 closed trades** after the archive replay did not
+support the cap. See the run-directory `NOTE.md` and
+[`NOCAP_PREREGISTRATION.md`](NOCAP_PREREGISTRATION.md). This directory is never
+extended, pooled or retuned; the flag is `0` for the replacement sample.
 
 `--preset canary-v8` pins `max_first_print_sol: 0.0`; a live variant would need
 its own pre-registration and amendment before any fill.
