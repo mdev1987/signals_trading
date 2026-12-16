@@ -156,6 +156,9 @@ absorbs. It changes no strategy key, no size, no guard and no sample.
 
 - malformed `LIVE_HTTP_TIMEOUT_S` / `LIVE_HTTP_RETRIES` / fee values are rejected
   at configuration time (including NaN/inf) instead of failing later in a quote;
+- an encrypted-key unlock failure (wrong password, missing terminal, missing
+  crypto dependency or any unexpected backend error) becomes
+  `live_key_unlock_failed`, never a traceback;
 - token metadata errors (`unknown_decimals`, metadata HTTP errors) become
   `live_metadata_failed`, not a bare `QuoteError`;
 - non-object HTTP/JSON payloads, malformed balances, token-account lists,
@@ -177,6 +180,9 @@ strand accounting:
 - `_quoted_open_live`, `_execute_live_prepared`, `_close_live`, `_reclaim_live`,
   `_reconcile_wallet`, `_refresh_live_balance`, `_attach_fee`, `_open_live` and
   every tracked task callback catch unexpected errors, log them and fail closed;
+- a malformed entry guard or persisted exit amount becomes a stable skip
+  (`entry_quote_invalid`, `live_exit_bad_amount`) and leaves the position on the
+  book rather than killing the task;
 - an unbookable confirmed entry blocks entries (`live_entry_record_failed`); an
   unbookable confirmed exit blocks retries (`unresolved_live_exit_record`);
   ambiguous broadcasts keep the `unresolved_*` block and are never retried;
@@ -185,6 +191,6 @@ strand accounting:
 - startup failures (balance read, intent recovery, state write, notifier) exit
   with one clean `SystemExit` message instead of a traceback.
 
-Verified with mocked execution only: **1,168 tests passed, 111 subtests
+Verified with mocked execution only: **1,172 tests passed, 111 subtests
 passed**. No key was read, no transaction was signed or broadcast, and
 `LIVE_TRADING_ENABLED` remains `0`.

@@ -350,13 +350,23 @@ def live_config_from_env(
         # A password-encrypted envelope (SOLANA_PRIVATE_KEY_ENC) is decrypted
         # here, on boot, so the plain key never has to sit in .env. Imported
         # lazily so paper mode does not need cryptography.
-        from key_crypto import KeyCryptoError, resolve_private_key
-
+        try:
+            from key_crypto import KeyCryptoError, resolve_private_key
+        except Exception as exc:  # noqa: BLE001 - missing crypto dependency
+            raise LiveExecutionError(
+                "live_key_unlock_failed",
+                f"key crypto is unavailable: {type(exc).__name__}: {exc}",
+            ) from exc
         try:
             private_key = resolve_private_key(env)
         except KeyCryptoError as exc:
             raise LiveExecutionError(
                 "live_key_unlock_failed", str(exc)
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - unlock must fail closed
+            raise LiveExecutionError(
+                "live_key_unlock_failed",
+                f"{type(exc).__name__}: {exc}",
             ) from exc
     return LiveExecutionConfig(
         enabled=live_enabled,

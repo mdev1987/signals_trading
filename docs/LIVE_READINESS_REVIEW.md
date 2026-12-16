@@ -205,7 +205,9 @@ The adapter's semantics were unchanged; the error surface was closed. The
 executor now converts metadata `QuoteError`s, malformed HTTP/JSON/RPC payloads
 and unexpected transport exceptions into stable `live_*` reasons, rejects
 non-finite or malformed numeric configuration at startup, and treats a
-pre-broadcast journal failure as a definite no-broadcast. A confirmed fill is
+pre-broadcast journal failure as a definite no-broadcast. Encrypted-key unlock
+failures (wrong password, no terminal, missing crypto backend or unexpected
+error) are `live_key_unlock_failed`, not a traceback. A confirmed fill is
 never lost because its fee or confirmed-journal lookup failed. An unexpected
 exception after the broadcast starts is ambiguous and reconciled, never retried
 blindly.
@@ -216,9 +218,11 @@ The lane's live tasks (`_quoted_open_live`, `_execute_live_prepared`,
 unexpected errors, fail closed, and preserve the existing blocks:
 `unresolved_*` for an ambiguous broadcast, `live_entry_record_failed` for an
 unbookable confirmed entry, and `unresolved_live_exit_record` for an unbookable
-confirmed exit. Tick-loop and shutdown state-write failures are logged rather
+confirmed exit. A malformed entry guard or persisted exit amount is a stable
+skip (`entry_quote_invalid`, `live_exit_bad_amount`) and leaves the position on
+the book. Tick-loop and shutdown state-write failures are logged rather
 than fatal; startup and `main` configuration failures exit with a clean
-`SystemExit`. The full suite is **1,168 passed, 111 subtests passed**, with
+`SystemExit`. The full suite is **1,172 passed, 111 subtests passed**, with
 mocked execution only. G3 and G5 remain partial; this pass does not authorise
 live trading.
 

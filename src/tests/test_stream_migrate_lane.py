@@ -2589,6 +2589,62 @@ class LiveHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
 
+    def test_entry_guard_crash_is_a_skip_not_a_task_exception(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+
+            def explode(*_args: object, **_kwargs: object) -> str | None:
+                raise RuntimeError("guard exploded")
+
+            lane._entry_quote_rejection = explode  # type: ignore[method-assign]
+            pending = LiveRaceTests._pending()
+            pending.accepted_ts = 1
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open_live(pending, 1_000_100, 1e-6)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(lane.skips["entry_quote_invalid"], 1)
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(fake.executed, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_malformed_daily_pnl_rows_are_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            now = int(time.time() * 1000)
+            lane.trades = [
+                {"live": True, "exit_ts": now, "pnl_sol": "not-a-number"},
+                {"live": True, "exit_ts": now, "pnl_sol": 0.25},
+                {"live": False, "exit_ts": now, "pnl_sol": -1.0},
+            ]
+            self.assertAlmostEqual(lane._live_daily_pnl(), 0.25)
+
+    def test_invalid_exit_amount_keeps_the_position_and_skips(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            position = self._position()
+            position.entry_out_amount = "not-a-number"  # type: ignore[assignment]
+            lane.positions[position.mint] = position
+            fake = _FakeLiveExecutor(
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                )
+            )
+            lane.live = fake  # type: ignore[assignment]
+            await lane._close_live(position)
+            self.assertIs(lane.positions.get(position.mint), position)
+            self.assertEqual(lane.skips["live_exit_bad_amount"], 1)
+            self.assertEqual(fake.executed, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
     def test_entry_execution_backstop_blocks_and_drops_pending(self) -> None:
         async def scenario(tmp: str) -> None:
             lane = _live_lane(tmp)

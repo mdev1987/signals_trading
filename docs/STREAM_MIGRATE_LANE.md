@@ -989,6 +989,6 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   post-broadcast error is reconciled as ambiguous, and confirmed fills survive
   fee/journal lookup failures. Live tasks, tick-loop state writes and shutdown
   no longer leak exceptions; startup errors exit with a clean `SystemExit`.
-  Verified with mocked execution only (**1,168 tests passed, 111 subtests**).
+  Verified with mocked execution only (**1,172 tests passed, 111 subtests**).
   No key was read and no transaction was signed or broadcast. See
   [`LIVE_READINESS.md`](LIVE_READINESS.md) §7.

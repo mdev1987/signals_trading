@@ -116,6 +116,19 @@ class LiveConfigLoadsEncryptedKeyTests(unittest.TestCase):
             )
         self.assertIn("live_key_unlock_failed", str(raised.exception))
 
+    def test_unexpected_unlock_failure_raises_a_live_error(self) -> None:
+        env = self._env()
+        with mock.patch(
+            "key_crypto.resolve_private_key",
+            side_effect=RuntimeError("crypto backend exploded"),
+        ):
+            with self.assertRaises(LiveExecutionError) as raised:
+                live_config_from_env(
+                    env, enabled=True, slippage_bps=50, max_notional_sol=0.02
+                )
+        self.assertIn("live_key_unlock_failed", str(raised.exception))
+        self.assertIn("crypto backend exploded", str(raised.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

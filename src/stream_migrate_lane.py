@@ -1976,7 +1976,10 @@ class StreamMigrateLane:
                 continue
             if time.strftime("%Y-%m-%d", time.gmtime(exit_ts / 1000)) != today:
                 continue
-            total += float(trade.get("pnl_sol") or 0.0)
+            try:
+                total += float(trade.get("pnl_sol") or 0.0)
+            except (TypeError, ValueError):
+                continue
         return total
 
     async def _live_balance_ok(self, notional_sol: float) -> bool:
@@ -2216,9 +2219,18 @@ class StreamMigrateLane:
                 rejection = "entry_quote_unavailable"
                 break
             else:
-                rejection = self._entry_quote_rejection(
-                    prepared.to_row(), entry_px
-                )
+                try:
+                    rejection = self._entry_quote_rejection(
+                        prepared.to_row(), entry_px
+                    )
+                except Exception as exc:  # noqa: BLE001 - malformed route
+                    LOGGER.warning(
+                        "live entry guard failed for %s: %s: %s",
+                        pending.mint,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    rejection = "entry_quote_invalid"
                 if rejection is None and not await self._live_balance_ok(
                     self.config.notional_sol
                 ):
@@ -2298,6 +2310,7 @@ class StreamMigrateLane:
                 if rejection in {
                     "entry_quote_impact",
                     "entry_quote_price_gap",
+                    "entry_quote_invalid",
                     "live_insufficient_balance",
                     "live_daily_loss_cap",
                 }:
@@ -2973,8 +2986,19 @@ class StreamMigrateLane:
             )
             return
         try:
+            raw_units = int(raw_amount)
+        except (TypeError, ValueError, OverflowError):
+            self.skips["live_exit_bad_amount"] += 1
+            LOGGER.error(
+                "live exit has an invalid token amount for %s (%r); "
+                "position kept",
+                position.mint,
+                raw_amount,
+            )
+            return
+        try:
             prepared = await self.live.prepare_sell_raw(
-                position.mint, int(raw_amount)
+                position.mint, raw_units
             )
         except LiveExecutionError as exc:
             self.skips["live_exit_prepare_failed"] += 1
