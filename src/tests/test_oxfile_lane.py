@@ -54,7 +54,7 @@ class OxfileLaneTests(unittest.TestCase):
         flags = _flags(_app())
         self.assertEqual(
             Path(flags["--run-dir"]).name,
-            "stream_migrate_v8_directentry_20261213",
+            "stream_migrate_v8_printcap10_20261216",
         )
 
     def test_settings_stay_out_of_the_command(self) -> None:
@@ -98,7 +98,7 @@ class DeployedSettingsTests(unittest.TestCase):
         "LANE_ENTRY_DEADLINE_MS": "150",
         "LANE_MIN_NOTIONAL_SOL": "0.01",
         "LANE_MIN_FIRST_PRINT_SOL": "0.5",
-        "LANE_MAX_FIRST_PRINT_SOL": "0",
+        "LANE_MAX_FIRST_PRINT_SOL": "10",
         "LANE_NOTIONAL_SOL": "0.2",
         "LANE_FEE": "0.0125",
         "LANE_MAX_OPEN": "10",

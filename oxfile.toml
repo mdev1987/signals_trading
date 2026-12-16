@@ -75,9 +75,22 @@ version = 1
 # Pre-registration: docs/DIRECTENTRY_PREREGISTRATION.md.
 #
 # The firstquote filter (skip a mint whose first buy quote is quote_not_ready)
-# is evaluated from this sample's own trade rows, not from a second app: the
-# feed allows one WebSocket per key and a second lane is disconnected with
-# 1008 (policy violation). See docs/FIRSTQUOTE_PREREGISTRATION.md.
+# was read on its 100th retry on 2026-12-16 and shelved: the retry cohort lost
+# -0.00415 SOL/trade but its 90 % CI still included 0, so it is neither adopted
+# nor queued. It was evaluated from this sample's own trade rows, not from a
+# second app: the feed allows one WebSocket per key and a second lane is
+# disconnected with 1008 (policy violation). See docs/FIRSTQUOTE_PREREGISTRATION.md.
+#
+# Reset 2026-12-16 (v8-printcap10): the directentry sample is frozen at its
+# last trade (~604 closed, +3.06 SOL, PF 1.53) and is never pooled. The new
+# sample adds one rule: abandon a mint whose first qualifying BUY print is
+# >= 10 SOL (a large sniper/bundle print). On the 602-trade directentry sample
+# that cohort lost -2.03 SOL at PF 0.21 / 25 % wins while the kept < 10 SOL
+# cohort made +5.08 SOL, PF 2.58, 76.5 % wins. 125 of 128 retries live in the
+# dropped cohort. Everything else inherited unchanged: 0.2 SOL, 0.5 SOL floor,
+# 150 ms deadline, 30 s horizon, max_open 10, quote guards + fallback, retries
+# 8. Pre-registration: docs/PRINTCAP_PREREGISTRATION.md. LANE_MAX_FIRST_PRINT_SOL
+# is 10 in .env; the flag defaults to 0 (off) so the live canary is unchanged.
 #
 # Strategy settings are read from .env (LANE_* names, see .env.example); the
 # command carries only the sample identity. A value on the command line still
@@ -85,7 +98,7 @@ version = 1
 
 [[apps]]
 name = "stream-migrate"
-command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v8_directentry_20261213"
+command = "env PYTHONPATH=/home/mdev/Programming/signals_trading/src /home/mdev/Programming/signals_trading/.venv/bin/python /home/mdev/Programming/signals_trading/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v8_printcap10_20261216"
 cwd = "/home/mdev/Programming/signals_trading"
 restart_policy = "always"
 max_restarts = 100
