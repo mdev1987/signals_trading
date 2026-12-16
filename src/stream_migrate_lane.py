@@ -1794,6 +1794,16 @@ class StreamMigrateLane:
             # otherwise the mint could never be quoted again.
             self.quote_inflight.discard(mint)
             self.quote_tasks.discard(_task)
+            if _task.cancelled():
+                return
+            exc = _task.exception()
+            if exc is not None:
+                LOGGER.error(
+                    "entry quote task failed for %s: %s: %s",
+                    mint,
+                    type(exc).__name__,
+                    exc,
+                )
 
         task.add_done_callback(_done)
 
@@ -1977,6 +1987,13 @@ class StreamMigrateLane:
         except LiveExecutionError as exc:
             LOGGER.warning("live balance check failed: %s", exc.reason)
             return False
+        except Exception as exc:  # noqa: BLE001 - balance check is fail-closed
+            LOGGER.warning(
+                "live balance check failed unexpectedly: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return False
         self._live_balance = balance
         return balance >= self._live_entry_requirement(notional_sol)
 
@@ -2024,6 +2041,12 @@ class StreamMigrateLane:
             self._live_balance = await self.live.sol_balance()
         except LiveExecutionError as exc:
             LOGGER.warning("live balance refresh failed: %s", exc.reason)
+        except Exception as exc:  # noqa: BLE001 - background task must survive
+            LOGGER.warning(
+                "live balance refresh failed unexpectedly: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
 
     def _ledger_balance(self) -> float:
         """Expected wallet balance from this process's live ledger.
@@ -2079,6 +2102,13 @@ class StreamMigrateLane:
             chain = await self.live.sol_balance()
         except LiveExecutionError as exc:
             LOGGER.warning("live wallet reconcile failed: %s", exc.reason)
+            return
+        except Exception as exc:  # noqa: BLE001 - background task must survive
+            LOGGER.warning(
+                "live wallet reconcile failed unexpectedly: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
             return
         self._live_balance = chain
         self.wallet_drift_sol = chain - self._ledger_balance()
@@ -2207,17 +2237,63 @@ class StreamMigrateLane:
                             mint=pending.mint,
                             pending=pending,
                         )
+                    except Exception as exc:  # noqa: BLE001 - task must survive
+                        LOGGER.error(
+                            "live entry execution failed unexpectedly for %s: "
+                            "%s: %s",
+                            pending.mint,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        self.live_blocked_reason = (
+                            self.live_blocked_reason
+                            or "unresolved_live_execute_error"
+                        )
+                        rejection = "live_execute_error"
+                        fill = None
                     finally:
                         pending.in_flight = False
                     if fill is not None:
-                        self._open_live(
-                            pending,
-                            entry_ts,
-                            entry_px,
-                            fill,
-                            entry_quote_attempts=attempts,
-                        )
-                        opened = True
+                        try:
+                            self._open_live(
+                                pending,
+                                entry_ts,
+                                entry_px,
+                                fill,
+                                entry_quote_attempts=attempts,
+                            )
+                            opened = True
+                        except Exception as exc:  # noqa: BLE001 - task must survive
+                            # The buy may have landed. Never drop the pending
+                            # and never retry: block new entries instead.
+                            self.pending.pop(pending.mint, None)
+                            self.live_blocked_reason = (
+                                self.live_blocked_reason
+                                or "live_entry_record_failed"
+                            )
+                            self.skips["live_entry_record_failed"] += 1
+                            LOGGER.error(
+                                "live entry filled for %s but could not be "
+                                "booked: %s: %s; entries blocked",
+                                pending.mint,
+                                type(exc).__name__,
+                                exc,
+                            )
+                            self._notify(
+                                "\n".join(
+                                    [
+                                        "⚠️ **LIVE ENTRY RECORD FAILED**",
+                                        _DIVIDER,
+                                        f"🪙 **Token** · "
+                                        f"`{_mint_short(pending.mint)}`",
+                                        "🧾 The buy broadcast succeeded but "
+                                        "the position could not be recorded.",
+                                        "🛑 Entries are blocked; reconcile "
+                                        "the wallet.",
+                                    ]
+                                )
+                            )
+                            rejection = "live_entry_record_failed"
                     break
                 if rejection in {
                     "entry_quote_impact",
@@ -2352,20 +2428,29 @@ class StreamMigrateLane:
         if fill.fee_known and fill.rent_known:
             return fill
         tip = self._effective_jito_tip_lamports() / 1_000_000_000
-        deltas = await self.live.transaction_deltas(fill.signature, mint)
-        if deltas is not None and "fee_sol" in deltas:
-            fill.fee_sol = float(deltas["fee_sol"]) + tip
-            fill.fee_known = True
-            fill.rent_sol = float(deltas.get("rent_sol") or 0.0)
-            fill.rent_known = bool(deltas.get("rent_known", False))
-            return fill
-        fee = await self.live.transaction_fee(fill.signature)
-        if fee is not None:
-            fill.fee_sol = fee + tip
-            fill.fee_known = True
-        elif tip > 0:
-            fill.fee_sol = tip
-            fill.fee_known = False
+        try:
+            deltas = await self.live.transaction_deltas(fill.signature, mint)
+            if deltas is not None and "fee_sol" in deltas:
+                fill.fee_sol = float(deltas["fee_sol"]) + tip
+                fill.fee_known = True
+                fill.rent_sol = float(deltas.get("rent_sol") or 0.0)
+                fill.rent_known = bool(deltas.get("rent_known", False))
+                return fill
+            fee = await self.live.transaction_fee(fill.signature)
+            if fee is not None:
+                fill.fee_sol = fee + tip
+                fill.fee_known = True
+            elif tip > 0:
+                fill.fee_sol = tip
+                fill.fee_known = False
+        except Exception as exc:  # noqa: BLE001 - fee lookup is best effort
+            LOGGER.warning(
+                "live fee lookup failed for %s (%s): %s: %s",
+                mint,
+                fill.signature,
+                type(exc).__name__,
+                exc,
+            )
         return fill
 
     async def _reconcile_broadcast(
@@ -2383,13 +2468,42 @@ class StreamMigrateLane:
         """
         if self.live is None:
             return "unknown", None
-        state = await self.live.reconcile(signature)
+        try:
+            state = await self.live.reconcile(signature)
+        except Exception as exc:  # noqa: BLE001 - unknown blocks safely
+            LOGGER.warning(
+                "live reconcile failed for %s: %s: %s",
+                prepared.mint,
+                type(exc).__name__,
+                exc,
+            )
+            return "unknown", None
         if state != "confirmed":
             return state, None
-        deltas = await self.live.transaction_deltas(signature, prepared.mint)
+        try:
+            deltas = await self.live.transaction_deltas(
+                signature, prepared.mint
+            )
+        except Exception as exc:  # noqa: BLE001 - unresolved, not a crash
+            LOGGER.warning(
+                "live transaction_deltas failed for %s: %s: %s",
+                prepared.mint,
+                type(exc).__name__,
+                exc,
+            )
+            return "confirmed_unverified", None
         if deltas is None:
             return "confirmed_unverified", None
-        fill = self._fill_from_chain(prepared, signature, deltas)
+        try:
+            fill = self._fill_from_chain(prepared, signature, deltas)
+        except Exception as exc:  # noqa: BLE001 - unresolved, not a crash
+            LOGGER.warning(
+                "live fill rebuild failed for %s: %s: %s",
+                prepared.mint,
+                type(exc).__name__,
+                exc,
+            )
+            return "confirmed_unverified", None
         if fill is None:
             return "confirmed_unverified", None
         return state, fill
@@ -2408,12 +2522,21 @@ class StreamMigrateLane:
         # The signature is per execution. Concurrent entry/exit orders must
         # never share it, or a timeout could reconcile the other order.
         broadcast: dict[str, str | None] = {"signature": None}
+        broadcast_started = False
 
         async def journal(
             order: PreparedOrder, signed: str, signature: str | None
         ) -> None:
+            nonlocal broadcast_started
             broadcast["signature"] = signature
-            await self._journal_broadcast(order, signed, signature)
+            try:
+                await self._journal_broadcast(order, signed, signature)
+            except Exception as exc:  # noqa: BLE001 - do not broadcast blind
+                raise LiveExecutionError(
+                    "live_journal_failed",
+                    f"{type(exc).__name__}: {exc}",
+                ) from exc
+            broadcast_started = True
 
         prepared_row: dict[str, Any] = {
             "event": "prepared",
@@ -2438,20 +2561,54 @@ class StreamMigrateLane:
                     "quote_mint": pending.quote_mint,
                 }
             )
-        self._append_intent(prepared_row)
+        try:
+            self._append_intent(prepared_row)
+        except Exception as exc:  # noqa: BLE001 - no journal, no broadcast
+            LOGGER.error(
+                "live intent journal write failed before %s for %s: %s: %s",
+                action,
+                mint,
+                type(exc).__name__,
+                exc,
+            )
+            self.live_blocked_reason = (
+                self.live_blocked_reason or "live_journal_failed"
+            )
+            return None
+
+        failure: LiveExecutionError | None = None
+        fill: LiveFill | None = None
         try:
             fill = await self.live.execute_prepared(
                 prepared, before_broadcast=journal
             )
-            fill = await self._attach_fee(fill, prepared.mint)
         except LiveExecutionError as exc:
+            failure = exc
+        except Exception as exc:  # noqa: BLE001 - normalize unexpected errors
+            LOGGER.error(
+                "live %s for %s raised unexpectedly: %s: %s",
+                action,
+                mint,
+                type(exc).__name__,
+                exc,
+            )
+            failure = LiveExecutionError(
+                "live_execute_unexpected",
+                f"{type(exc).__name__}: {exc}",
+            )
+
+        if failure is not None:
+            exc = failure
             ambiguous = exc.reason in {
                 "live_execute_timeout",
                 "live_execute_network",
                 "live_execute_json",
                 "live_missing_signature",
                 "live_missing_executed_amounts",
-            }
+                "live_execute_result_failed",
+            } or (
+                exc.reason == "live_execute_unexpected" and broadcast_started
+            )
             recovered: LiveFill | None = None
             state = "failed"
             if ambiguous:
@@ -2459,7 +2616,16 @@ class StreamMigrateLane:
                     prepared, broadcast["signature"]
                 )
                 if recovered is not None:
-                    recovered = await self._attach_fee(recovered, prepared.mint)
+                    try:
+                        recovered = await self._attach_fee(
+                            recovered, prepared.mint
+                        )
+                    except Exception as fee_exc:  # noqa: BLE001 - best effort
+                        LOGGER.warning(
+                            "live recovered fee lookup failed for %s: %s",
+                            prepared.mint,
+                            fee_exc,
+                        )
             unresolved = {
                 "unknown",
                 "pending",
@@ -2476,35 +2642,58 @@ class StreamMigrateLane:
                 # Persist the recovered fill with its real amounts. Resume and
                 # crash accounting read this row, so it must carry value, fee
                 # and rent exactly like a normal confirmation.
-                self._journal_confirmed(
-                    intent_id=intent_id,
-                    action=action,
-                    prepared=prepared,
-                    mint=mint,
-                    fill=recovered,
-                    extra={
-                        "reconcile": state,
-                        "reason": exc.reason,
-                        "recovered": True,
-                    },
-                )
+                try:
+                    self._journal_confirmed(
+                        intent_id=intent_id,
+                        action=action,
+                        prepared=prepared,
+                        mint=mint,
+                        fill=recovered,
+                        extra={
+                            "reconcile": state,
+                            "reason": exc.reason,
+                            "recovered": True,
+                        },
+                    )
+                except Exception as journal_exc:  # noqa: BLE001
+                    LOGGER.error(
+                        "live recovered %s for %s could not be journaled: %s",
+                        action,
+                        mint,
+                        journal_exc,
+                    )
+                    self.live_blocked_reason = (
+                        self.live_blocked_reason or "live_journal_failed"
+                    )
                 return recovered
             event = "unknown" if state in unresolved else "failed"
-            self._append_intent(
-                {
-                    "event": event,
-                    "intent_id": intent_id,
-                    "action": action,
-                    "side": prepared.side,
-                    "mint": mint,
-                    "request_id": prepared.request_id,
-                    "signature": broadcast["signature"],
-                    "reason": exc.reason,
-                    "reconcile": state,
-                    "detail": str(exc)[:240],
-                    "at": int(time.time() * 1000),
-                }
-            )
+            if exc.reason == "live_journal_failed":
+                self.live_blocked_reason = (
+                    self.live_blocked_reason or "live_journal_failed"
+                )
+            try:
+                self._append_intent(
+                    {
+                        "event": event,
+                        "intent_id": intent_id,
+                        "action": action,
+                        "side": prepared.side,
+                        "mint": mint,
+                        "request_id": prepared.request_id,
+                        "signature": broadcast["signature"],
+                        "reason": exc.reason,
+                        "reconcile": state,
+                        "detail": str(exc)[:240],
+                        "at": int(time.time() * 1000),
+                    }
+                )
+            except Exception as journal_exc:  # noqa: BLE001
+                LOGGER.error(
+                    "live %s outcome for %s could not be journaled: %s",
+                    event,
+                    mint,
+                    journal_exc,
+                )
             if event == "failed":
                 LOGGER.warning(
                     "live %s failed for %s (%s)", action, mint, exc.reason
@@ -2532,13 +2721,37 @@ class StreamMigrateLane:
                 )
             )
             return None
-        self._journal_confirmed(
-            intent_id=intent_id,
-            action=action,
-            prepared=prepared,
-            mint=mint,
-            fill=fill,
-        )
+        assert fill is not None
+        # The broadcast succeeded. A fee/rent lookup failure must never turn
+        # a confirmed fill into a failed or ambiguous one.
+        try:
+            fill = await self._attach_fee(fill, prepared.mint)
+        except Exception as fee_exc:  # noqa: BLE001 - best effort
+            LOGGER.warning(
+                "live fee lookup failed after confirmed %s for %s: %s",
+                action,
+                mint,
+                fee_exc,
+            )
+        try:
+            self._journal_confirmed(
+                intent_id=intent_id,
+                action=action,
+                prepared=prepared,
+                mint=mint,
+                fill=fill,
+            )
+        except Exception as journal_exc:  # noqa: BLE001
+            LOGGER.error(
+                "live confirmed %s for %s could not be journaled: %s; "
+                "entries blocked",
+                action,
+                mint,
+                journal_exc,
+            )
+            self.live_blocked_reason = (
+                self.live_blocked_reason or "live_journal_failed"
+            )
         return fill
 
     def _journal_confirmed(
@@ -2691,6 +2904,16 @@ class StreamMigrateLane:
         def _done(_task: asyncio.Task[None], mint: str = position.mint) -> None:
             self._live_close_tasks.discard(mint)
             self._live_close_handles.discard(_task)
+            if _task.cancelled():
+                return
+            exc = _task.exception()
+            if exc is not None:
+                LOGGER.error(
+                    "live close task failed for %s: %s: %s",
+                    mint,
+                    type(exc).__name__,
+                    exc,
+                )
 
         task.add_done_callback(_done)
 
@@ -2713,7 +2936,15 @@ class StreamMigrateLane:
                 f"{position.exit_attempts} attempts · position kept · "
                 "entries keep running"
             )
-        self.persist_state()
+        try:
+            self.persist_state()
+        except Exception as exc:  # noqa: BLE001 - exit attempt must continue
+            LOGGER.warning(
+                "live exit state persist failed for %s: %s: %s",
+                position.mint,
+                type(exc).__name__,
+                exc,
+            )
         raw_amount = position.entry_out_amount
         if not raw_amount:
             try:
@@ -2723,6 +2954,15 @@ class StreamMigrateLane:
                     "live exit balance check failed for %s (%s)",
                     position.mint,
                     exc.reason,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - position stays on book
+                LOGGER.warning(
+                    "live exit balance check failed for %s unexpectedly: "
+                    "%s: %s",
+                    position.mint,
+                    type(exc).__name__,
+                    exc,
                 )
                 return
         if not raw_amount:
@@ -2744,13 +2984,58 @@ class StreamMigrateLane:
                 exc.reason,
             )
             return
-        fill = await self._execute_live_prepared(
-            prepared, action="exit", mint=position.mint
-        )
+        except Exception as exc:  # noqa: BLE001 - keep position, retry later
+            self.skips["live_exit_prepare_failed"] += 1
+            LOGGER.warning(
+                "live exit prepare failed unexpectedly for %s: %s: %s",
+                position.mint,
+                type(exc).__name__,
+                exc,
+            )
+            return
+        try:
+            fill = await self._execute_live_prepared(
+                prepared, action="exit", mint=position.mint
+            )
+        except Exception as exc:  # noqa: BLE001 - exit task must not crash
+            self.skips["live_exit_execute_failed"] += 1
+            LOGGER.error(
+                "live exit execution failed unexpectedly for %s: %s: %s",
+                position.mint,
+                type(exc).__name__,
+                exc,
+            )
+            return
         if fill is None:
             return
         if position.mint in self.positions:
-            self._close_live_position(position, fill, reason)
+            try:
+                self._close_live_position(position, fill, reason)
+            except Exception as exc:  # noqa: BLE001 - never double-sell
+                self.live_blocked_reason = (
+                    self.live_blocked_reason
+                    or "unresolved_live_exit_record"
+                )
+                LOGGER.error(
+                    "live exit sold for %s but could not be recorded: %s: %s; "
+                    "entries and retries blocked",
+                    position.mint,
+                    type(exc).__name__,
+                    exc,
+                )
+                self._notify(
+                    "\n".join(
+                        [
+                            "⚠️ **LIVE EXIT RECORD FAILED**",
+                            _DIVIDER,
+                            f"🪙 **Token** · `{_mint_short(position.mint)}`",
+                            "🧾 The sell broadcast succeeded but the position "
+                            "could not be recorded.",
+                            "🛑 Entries and exit retries are blocked; reconcile "
+                            "the wallet.",
+                        ]
+                    )
+                )
 
     def _close_live_position(
         self, position: Position, fill: LiveFill, reason: str = "horizon"
@@ -2795,6 +3080,16 @@ class StreamMigrateLane:
         def _done(_task: asyncio.Task[None], mint: str = mint) -> None:
             self._reclaim_tasks.discard(mint)
             self._reclaim_handles.discard(_task)
+            if _task.cancelled():
+                return
+            exc = _task.exception()
+            if exc is not None:
+                LOGGER.error(
+                    "ata reclaim task failed for %s: %s: %s",
+                    mint,
+                    type(exc).__name__,
+                    exc,
+                )
 
         task.add_done_callback(_done)
 
@@ -2847,15 +3142,24 @@ class StreamMigrateLane:
                 mint, timeout_s=max(1.0, self.config.live_stop_close_s)
             )
         except Exception as exc:  # noqa: BLE001 - maintenance must not crash
-            self._append_intent(
-                {
-                    "event": "ata_close_failed",
-                    "mint": mint,
-                    "reason": type(exc).__name__,
-                    "at": now,
-                }
-            )
             LOGGER.warning("ata reclaim failed for %s: %s", mint, exc)
+            try:
+                self._append_intent(
+                    {
+                        "event": "ata_close_failed",
+                        "mint": mint,
+                        "reason": str(
+                            getattr(exc, "reason", "") or type(exc).__name__
+                        ),
+                        "at": now,
+                    }
+                )
+            except Exception as journal_exc:  # noqa: BLE001
+                LOGGER.warning(
+                    "ata reclaim failure journal write failed for %s: %s",
+                    mint,
+                    journal_exc,
+                )
             return
         row = {
             "event": (
@@ -2872,16 +3176,24 @@ class StreamMigrateLane:
             "detail": result.detail,
             "at": int(time.time() * 1000),
         }
-        self._append_intent(row)
-        if (
-            result.state == "closed"
-            and result.net_sol is not None
-            and self._live_balance is not None
-        ):
-            # The refund (minus fee) landed in the wallet; keep the ledger
-            # aligned so the drift check does not flag it as unexplained.
-            self._live_balance += result.net_sol
-            self.persist_state()
+        try:
+            self._append_intent(row)
+            if (
+                result.state == "closed"
+                and result.net_sol is not None
+                and self._live_balance is not None
+            ):
+                # The refund (minus fee) landed in the wallet; keep the ledger
+                # aligned so the drift check does not flag it as unexplained.
+                self._live_balance += result.net_sol
+                self.persist_state()
+        except Exception as exc:  # noqa: BLE001 - maintenance must not crash
+            LOGGER.warning(
+                "ata reclaim bookkeeping failed for %s: %s: %s",
+                mint,
+                type(exc).__name__,
+                exc,
+            )
         LOGGER.info(
             "ata reclaim %s state=%s net=%s fee=%s refund=%s",
             mint,
@@ -2931,7 +3243,14 @@ class StreamMigrateLane:
                 LOGGER.warning(
                     "live stop close failed for %s: %s", position.mint, exc
                 )
-        self.persist_state()
+        try:
+            self.persist_state()
+        except Exception as exc:  # noqa: BLE001 - stop must finish
+            LOGGER.warning(
+                "live stop state persist failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
 
     def _record_live_trade(
         self,
@@ -4075,7 +4394,20 @@ class StreamMigrateLane:
         """Start a tracked background RPC task."""
         task = asyncio.create_task(coro)
         self._rpc_tasks.add(task)
-        task.add_done_callback(self._rpc_tasks.discard)
+
+        def _done(_task: asyncio.Task[None]) -> None:
+            self._rpc_tasks.discard(_task)
+            if _task.cancelled():
+                return
+            exc = _task.exception()
+            if exc is not None:
+                LOGGER.error(
+                    "live background task failed: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+
+        task.add_done_callback(_done)
         return task
 
     async def tick_loop(self) -> None:
@@ -4105,7 +4437,14 @@ class StreamMigrateLane:
             ):
                 self._last_live_reconcile = now
                 self._spawn_rpc(self._reconcile_wallet())
-            self.write_summary()
+            try:
+                self.write_summary()
+            except Exception as exc:  # noqa: BLE001 - tick loop must survive
+                LOGGER.warning(
+                    "state summary write failed: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=interval)
             except asyncio.TimeoutError:
@@ -4128,10 +4467,21 @@ class StreamMigrateLane:
                     raise SystemExit(
                         f"live startup balance check failed: {exc.reason}"
                     ) from exc
+                except Exception as exc:  # noqa: BLE001 - clean startup fail
+                    raise SystemExit(
+                        "live startup balance check failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
             self._started_at = int(time.time() * 1000)
             self.load_state()
             if self.config.mode == "live":
-                self.recover_live_intents()
+                try:
+                    self.recover_live_intents()
+                except Exception as exc:  # noqa: BLE001 - fail closed cleanly
+                    raise SystemExit(
+                        "live intent recovery failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
                 now = int(time.time() * 1000)
                 for position in list(self.positions.values()):
                     if position.entry_ts + self.config.horizon_ms <= now:
@@ -4141,6 +4491,14 @@ class StreamMigrateLane:
                     self._schedule_live_reclaim(mint, 1.0)
             self.persist_state()
             await self.start_notifier()
+        except SystemExit:
+            self.release_instance_lock()
+            raise
+        except Exception as exc:  # noqa: BLE001 - clean startup failure
+            self.release_instance_lock()
+            raise SystemExit(
+                f"startup failed: {type(exc).__name__}: {exc}"
+            ) from exc
         except BaseException:
             self.release_instance_lock()
             raise
@@ -4232,8 +4590,22 @@ class StreamMigrateLane:
         # not sell is persisted and resumed on the next start; in live mode the
         # tokens stay on chain and the intent journal marks an in-flight
         # broadcast.
-        self.persist_state()
-        self.write_summary(force=True)
+        try:
+            self.persist_state()
+        except Exception as exc:  # noqa: BLE001 - shutdown must finish
+            LOGGER.warning(
+                "shutdown state persist failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+        try:
+            self.write_summary(force=True)
+        except Exception as exc:  # noqa: BLE001 - shutdown must finish
+            LOGGER.warning(
+                "shutdown summary write failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
         if self.quote_tasks:
             for task in list(self.quote_tasks):
                 task.cancel()
@@ -4243,11 +4615,28 @@ class StreamMigrateLane:
                 task.cancel()
             await asyncio.gather(*self._rpc_tasks, return_exceptions=True)
         if self.recorder is not None:
-            await self.recorder.aclose()
+            try:
+                await self.recorder.aclose()
+            except Exception as exc:  # noqa: BLE001 - shutdown must finish
+                LOGGER.warning(
+                    "recorder close failed: %s: %s", type(exc).__name__, exc
+                )
         if self.quotes is not None:
-            await self.quotes.close()
+            try:
+                await self.quotes.close()
+            except Exception as exc:  # noqa: BLE001 - shutdown must finish
+                LOGGER.warning(
+                    "quote client close failed: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
         if self.live is not None:
-            await self.live.close()
+            try:
+                await self.live.close()
+            except Exception as exc:  # noqa: BLE001 - shutdown must finish
+                LOGGER.warning(
+                    "live client close failed: %s: %s", type(exc).__name__, exc
+                )
         self.release_instance_lock()
         stats = self.stats()
         LOGGER.info(
@@ -4733,8 +5122,8 @@ def main(argv: list[str] | None = None) -> int:
                 jito_tip_lamports=args.live_jito_tip_lamports,
                 max_slippage_bps=args.live_max_slippage_bps,
             )
-        except ValueError as exc:
-            raise SystemExit(f"invalid live fee configuration: {exc}") from exc
+        except (ValueError, LiveExecutionError) as exc:
+            raise SystemExit(f"invalid live configuration: {exc}") from exc
         fee_total = (
             resolved.priority_fee_lamports + resolved.jito_tip_lamports
         ) / 1_000_000_000 + NETWORK_FEE_SOL
@@ -4761,8 +5150,20 @@ def main(argv: list[str] | None = None) -> int:
     # string, so keep that logger quiet regardless of --log-level.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
-    config = lane_config_from_args(args)
-    lane = StreamMigrateLane(config, env)
+    try:
+        config = lane_config_from_args(args)
+        lane = StreamMigrateLane(config, env)
+    except LiveExecutionError as exc:
+        detail = f": {exc.detail}" if exc.detail else ""
+        raise SystemExit(
+            f"live startup failed: {exc.reason}{detail}"
+        ) from exc
+    except ValueError as exc:
+        raise SystemExit(f"invalid configuration: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - clean startup failure
+        raise SystemExit(
+            f"startup failed: {type(exc).__name__}: {exc}"
+        ) from exc
 
     async def runner() -> None:
         loop = asyncio.get_running_loop()

@@ -21,6 +21,7 @@ contract in [`V8_LIVE_CANARY_PREREGISTRATION.md`](V8_LIVE_CANARY_PREREGISTRATION
 | live size vs cap | **broken before this pass** — `notional 0.2` vs default cap `0.02` would reject every entry |
 | impact guard on live | **wrong input** — Jupiter `priceImpact` is provably not an impact on fresh pump-amm mints |
 | stuck live exit | silent before this pass; now one operator alert |
+| live failure handling | **normalized 2026-12-16** — execution, metadata, RPC, journal and task failures become stable `live_*` reasons or fail-closed skips; no uncaught task exceptions |
 | key at rest | **migrated 2026-12-16** — encrypted envelope active, plaintext removed from `.env` (`600`), password held off-host |
 
 Live is **ready at the mechanical level** after this pass. Two things still
@@ -144,3 +145,46 @@ sample, `LIVE_TRADING_ENABLED`.
 - [ ] **Watch the tail, not the rate.** 3 trades ≤ −65 % (−0.43 SOL at 0.2)
       produced most of the current drawdown. The daily loss cap must be able to
       absorb several of those, or it stops entries after one bad cluster.
+
+## 7. Live failure normalization (2026-12-16)
+
+This pass made the live path absorb the failures the paper path already
+absorbs. It changes no strategy key, no size, no guard and no sample.
+
+**Executor (`paper_bot/execution.py`).** Every live operation now leaves as a
+`LiveExecutionError` with a stable `live_*` reason:
+
+- malformed `LIVE_HTTP_TIMEOUT_S` / `LIVE_HTTP_RETRIES` / fee values are rejected
+  at configuration time (including NaN/inf) instead of failing later in a quote;
+- token metadata errors (`unknown_decimals`, metadata HTTP errors) become
+  `live_metadata_failed`, not a bare `QuoteError`;
+- non-object HTTP/JSON payloads, malformed balances, token-account lists,
+  signature statuses and transaction records become explicit
+  `live_order_json`, `live_execute_json`, `live_rpc_json`,
+  `live_rpc_balance`, `live_rpc_token_balance` or `unknown` states;
+- unexpected transport exceptions are normalized to network reasons;
+- a pre-broadcast journal failure is `live_journal_failed` and **never**
+  broadcasts; an unexpected exception after the broadcast starts is treated as
+  ambiguous and reconciled;
+- a confirmed fill keeps its fill even if the fee lookup or confirmed-journal
+  write fails;
+- fee, rent and ATA-close economics are best-effort and cannot turn a confirmed
+  trade into a crash.
+
+**Lane (`stream_migrate_lane.py`).** The live tasks cannot leak an exception or
+strand accounting:
+
+- `_quoted_open_live`, `_execute_live_prepared`, `_close_live`, `_reclaim_live`,
+  `_reconcile_wallet`, `_refresh_live_balance`, `_attach_fee`, `_open_live` and
+  every tracked task callback catch unexpected errors, log them and fail closed;
+- an unbookable confirmed entry blocks entries (`live_entry_record_failed`); an
+  unbookable confirmed exit blocks retries (`unresolved_live_exit_record`);
+  ambiguous broadcasts keep the `unresolved_*` block and are never retried;
+- a failed state/summary write in the tick loop or shutdown is logged, not fatal;
+  shutdown still drains tasks, closes the executor and releases the run lock;
+- startup failures (balance read, intent recovery, state write, notifier) exit
+  with one clean `SystemExit` message instead of a traceback.
+
+Verified with mocked execution only: **1,168 tests passed, 111 subtests
+passed**. No key was read, no transaction was signed or broadcast, and
+`LIVE_TRADING_ENABLED` remains `0`.

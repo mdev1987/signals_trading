@@ -1,27 +1,31 @@
-# Research status — 2026-12-15
+# Research status — 2026-12-16
 
-**Current (2026-12-15):** the deployed lane is **v8-directentry**
-(`stream-migrate`, `output/paper/stream_migrate_v8_directentry_20261213`) and it
-is paper-only. It reached its **300-close checkpoint on 2026-12-14 23:31 UTC**:
+**Current (2026-12-16):** the deployed lane is **v8-printcap10**
+(`stream-migrate`,
+`output/paper/stream_migrate_v8_printcap10_20261216`) and it is paper-only. The
+pre-registered variant abandons a mint whose first qualifying buy print is
+≥ 10 SOL; the parent **v8-directentry** sample
+(`stream_migrate_v8_directentry_20261213`) is frozen at its last trade and is
+never extended, pooled or retuned. It reached its **300-close checkpoint on
+2026-12-14 23:31 UTC**:
 **+1.9688 SOL, PF 1.66, 56.0 % win, median +4.3 %, crash 1.67 %, 0 forced
 closes**, gate audited 300/300 with minimum first print 0.50 SOL — no
-falsification rule fired, so it continues (a keep/stop answer, not an edge
+falsification rule fired, so it continued (a keep/stop answer, not an edge
 verdict). Marking exits at the recorded Jupiter exit quote instead of the feed
 print gives **+1.1062 SOL, PF 1.34, 90 % CI [−0.00054, +0.00783]**, the number
 the live canary has to match. The pre-registrations are
-[`DIRECTENTRY_PREREGISTRATION.md`](DIRECTENTRY_PREREGISTRATION.md) and
-[`FIRSTQUOTE_PREREGISTRATION.md`](FIRSTQUOTE_PREREGISTRATION.md); the full
+[`DIRECTENTRY_PREREGISTRATION.md`](DIRECTENTRY_PREREGISTRATION.md),
+[`FIRSTQUOTE_PREREGISTRATION.md`](FIRSTQUOTE_PREREGISTRATION.md) and
+[`PRINTCAP_PREREGISTRATION.md`](PRINTCAP_PREREGISTRATION.md); the full
 checkpoint is
 [`V8_DIRECTENTRY_CHECKPOINT_300.md`](V8_DIRECTENTRY_CHECKPOINT_300.md). Live
 trading is disabled. The pre-registered firstquote gate (skip a mint the router
 cannot quote at the print) was read on its 100th retry on 2026-12-16 and
 **shelved**: the retry cohort lost a mean −0.00415 SOL/trade but its 90 % CI
 still included 0, so the gate is neither adopted nor queued for live. The next
-variant, `v8-printcap`, is **pre-registered 2026-12-16 and not active**: abandon
-a mint whose first qualifying buy print is ≥ 10 SOL (on the 602-trade sample
-that cohort lost −2.03 SOL at PF 0.21 while the kept `< 10 SOL` cohort made
-+5.08 SOL at PF 2.58). The flag is off by default and the parent keeps running
-unchanged. The
+variant, `v8-printcap10`, was **activated 2026-12-16**: on the 602-trade parent
+sample the rejected `≥ 10 SOL` first-print cohort lost −2.03 SOL at PF 0.21
+while the kept `< 10 SOL` cohort made +5.08 SOL at PF 2.58. The
 narrative below is the research trail from 2026-12-06 and is kept as evidence.
 
 Historical status (2026-12-06): **v4 and v5 passed their pre-registered paper checkpoints and are

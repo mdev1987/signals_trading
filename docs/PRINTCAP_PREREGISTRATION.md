@@ -1,7 +1,9 @@
 # v8-printcap — abandon a mint whose first buy is a large sniper print
 
-Status: **pre-registered 2026-12-16. Not active: the parent lane keeps running
-unchanged.** Paper only; `LIVE_TRADING_ENABLED=0`. This is a new variant in a
+Status: **pre-registered and activated 2026-12-16.** The managed lane runs in
+`output/paper/stream_migrate_v8_printcap10_20261216` with
+`LANE_MAX_FIRST_PRINT_SOL=10`; the parent lane is frozen. Paper only;
+`LIVE_TRADING_ENABLED=0`. This is a new variant in a
 new run directory, never a retune of `stream_migrate_v8_directentry_20261213`
 and never pooled with it or with any earlier sample.
 
@@ -119,7 +121,10 @@ to the parent lane's running command or `.env`.
 
 Activation is a separate, explicit operator action: point `oxfile.toml` at the
 new run directory, set `LANE_MAX_FIRST_PRINT_SOL=10` in `.env`, and restart
-`stream-migrate`. Until then the flag stays `0` and the parent keeps running.
+`stream-migrate`. **Activated 2026-12-16**: the VPS `.env` carries
+`LANE_MAX_FIRST_PRINT_SOL=10`, `oxfile.toml` points at the new run directory,
+and the parent sample is frozen at its last trade. The flag stays `10` for this
+run; changing it starts a different experiment.
 
 `--preset canary-v8` pins `max_first_print_sol: 0.0`; a live variant would need
 its own pre-registration and amendment before any fill.

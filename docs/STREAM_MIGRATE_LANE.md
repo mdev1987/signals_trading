@@ -974,3 +974,21 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   the parent stays unchanged until activation. 125 of the 128 recorded retries
   live in this cohort, so the cap subsumes the firstquote filter. Full
   pre-registration: [`PRINTCAP_PREREGISTRATION.md`](PRINTCAP_PREREGISTRATION.md).
+* **2026-12-16 — `v8-printcap10` activated.** The operator pointed the managed
+  `stream-migrate` app at
+  `output/paper/stream_migrate_v8_printcap10_20261216` and set
+  `LANE_MAX_FIRST_PRINT_SOL=10` in the VPS `.env`. The parent
+  `stream_migrate_v8_directentry_20261213` is frozen at its last trade and is
+  never extended or pooled. Everything else is inherited: 0.2 SOL stake, 0.5
+  SOL first-print floor, 150 ms deadline, 30 s horizon, `max_open 10`, quote
+  guards/fallback and retries 8. Paper only; `LIVE_TRADING_ENABLED=0`.
+* **2026-12-16 — live failure normalization (no strategy change).** The live
+  executor and lane now convert metadata, quote, HTTP/JSON, RPC, journal,
+  configuration and task failures into stable `live_*` reasons or fail-closed
+  skips; a pre-broadcast journal failure never broadcasts, an unexpected
+  post-broadcast error is reconciled as ambiguous, and confirmed fills survive
+  fee/journal lookup failures. Live tasks, tick-loop state writes and shutdown
+  no longer leak exceptions; startup errors exit with a clean `SystemExit`.
+  Verified with mocked execution only (**1,168 tests passed, 111 subtests**).
+  No key was read and no transaction was signed or broadcast. See
+  [`LIVE_READINESS.md`](LIVE_READINESS.md) §7.

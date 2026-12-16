@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SRC_DIR = Path(__file__).resolve().parents[1]
 if str(SRC_DIR) not in sys.path:
@@ -1145,7 +1146,7 @@ class _FakeLiveExecutor:
         exit_order: PreparedOrder | LiveExecutionError | None = None,
         balance: float = 1.0,
         reconcile_state: str = "unknown",
-        execute_error: LiveExecutionError | None = None,
+        execute_error: Exception | None = None,
         entry_fill: LiveFill | None = None,
         exit_fill: LiveFill | None = None,
         fee_sol: float | None = None,
@@ -2509,6 +2510,540 @@ class BackgroundTaskTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
+
+    def test_background_task_exception_is_consumed_and_logged(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+
+            async def boom() -> None:
+                raise RuntimeError("rpc crashed")
+
+            task = lane._spawn_rpc(boom())
+            await asyncio.sleep(0.02)
+            self.assertTrue(task.done())
+            self.assertIsInstance(task.exception(), RuntimeError)
+            self.assertFalse(lane._rpc_tasks)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+
+class LiveHardeningTests(unittest.TestCase):
+    """Live errors are normalized and never leak out of lane tasks."""
+
+    @staticmethod
+    def _position() -> Position:
+        return Position(
+            mint="MINT",
+            trigger_ts=1,
+            entry_ts=1,
+            entry_px=1e-6,
+            notional_sol=0.02,
+            liquidity_sol=40.0,
+            pool="pump-amm",
+            mcap_sol=200.0,
+            delay_ms=0,
+            last_px=1e-6,
+            last_ts=1,
+            quote_mint=WSOL_MINT,
+            entry_out_amount=1_000_000_000,
+            entry_signature="sig-entry",
+            entry_value_sol=0.02,
+            live=True,
+        )
+
+    def test_balance_helpers_catch_unexpected_errors(self) -> None:
+        class _BrokenBalance(_FakeLiveExecutor):
+            async def sol_balance(self) -> float:
+                raise RuntimeError("rpc socket exploded")
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.live = _BrokenBalance()  # type: ignore[assignment]
+            self.assertFalse(await lane._live_balance_ok(0.02))
+            await lane._refresh_live_balance()
+            await lane._reconcile_wallet()
+            self.assertIsNone(lane._live_balance)
+            self.assertFalse(lane.wallet_mismatch)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_prepare_unexpected_error_is_a_skip_not_a_crash(self) -> None:
+        class _BrokenPrepare(_FakeLiveExecutor):
+            async def prepare_buy(
+                self, mint: str, notional_sol: float, **_kwargs: object
+            ):
+                raise RuntimeError("prepare crashed")
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.live = _BrokenPrepare()  # type: ignore[assignment]
+            pending = LiveRaceTests._pending()
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open_live(pending, 1_000_100, 1e-6)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(lane.skips["entry_quote_unavailable"], 1)
+            self.assertEqual(lane.positions, {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_entry_execution_backstop_blocks_and_drops_pending(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+
+            async def explode(*_args: object, **_kwargs: object):
+                raise RuntimeError("execution exploded")
+
+            lane._execute_live_prepared = explode  # type: ignore[method-assign]
+            pending = LiveRaceTests._pending()
+            pending.accepted_ts = 1
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open_live(pending, 1_000_100, 1e-6)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(
+                lane.live_blocked_reason, "unresolved_live_execute_error"
+            )
+            self.assertEqual(lane.skips["live_execute_error"], 1)
+            self.assertEqual(fake.executed, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_entry_record_failure_blocks_entries_and_keeps_fill_out_of_book(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+
+            def explode(*_args: object, **_kwargs: object) -> None:
+                raise RuntimeError("state write failed")
+
+            lane._open_live = explode  # type: ignore[method-assign]
+            pending = LiveRaceTests._pending()
+            pending.accepted_ts = 1
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open_live(pending, 1_000_100, 1e-6)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(
+                lane.live_blocked_reason, "live_entry_record_failed"
+            )
+            self.assertEqual(lane.skips["live_entry_record_failed"], 1)
+            self.assertEqual(fake.executed, ["entry"])
+            self.assertEqual(_intents(tmp)[-1]["event"], "confirmed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_unwritable_prepared_intent_prevents_broadcast(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+
+            def fail(_row: dict) -> None:
+                raise OSError("disk full")
+
+            lane._append_intent = fail  # type: ignore[method-assign]
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            self.assertIsNone(fill)
+            self.assertEqual(fake.executed, [])
+            self.assertEqual(lane.live_blocked_reason, "live_journal_failed")
+            self.assertEqual(_intents(tmp), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_journal_callback_failure_is_not_ambiguous(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+            original_append = lane._append_intent
+
+            def fail_broadcast(row: dict) -> None:
+                if row.get("event") == "broadcast":
+                    raise OSError("disk full")
+                original_append(row)
+
+            lane._append_intent = fail_broadcast  # type: ignore[method-assign]
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            self.assertIsNone(fill)
+            self.assertEqual(fake.reconciled, [])
+            self.assertEqual(lane.live_blocked_reason, "live_journal_failed")
+            events = [row["event"] for row in _intents(tmp)]
+            self.assertNotIn("broadcast", events)
+            self.assertEqual(events, ["prepared", "failed"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_unexpected_execute_error_after_broadcast_is_reconciled(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                execute_error=RuntimeError("transport exploded"),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            self.assertIsNone(fill)
+            self.assertEqual(fake.executed, ["entry"])
+            self.assertEqual(fake.reconciled, ["sig-entry"])
+            self.assertEqual(
+                lane.live_blocked_reason,
+                "unresolved_live_execute_unexpected",
+            )
+            last = _intents(tmp)[-1]
+            self.assertEqual(last["event"], "unknown")
+            self.assertEqual(last["reason"], "live_execute_unexpected")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_fee_lookup_failure_after_confirmed_fill_keeps_fill(self) -> None:
+        class _BrokenFeeExecutor(_FakeLiveExecutor):
+            async def transaction_deltas(self, signature, mint):
+                raise RuntimeError("rpc failed")
+
+            async def transaction_fee(self, signature):
+                raise RuntimeError("rpc failed")
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _BrokenFeeExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            self.assertIsNotNone(fill)
+            assert fill is not None
+            self.assertFalse(fill.fee_known)
+            self.assertIsNone(lane.live_blocked_reason)
+            self.assertEqual(_intents(tmp)[-1]["event"], "confirmed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_confirmed_fill_journal_failure_still_returns_fill_and_blocks(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+            original_append = lane._append_intent
+
+            def fail_confirmed(row: dict) -> None:
+                if row.get("event") == "confirmed":
+                    raise OSError("disk full")
+                original_append(row)
+
+            lane._append_intent = fail_confirmed  # type: ignore[method-assign]
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            self.assertIsNotNone(fill)
+            self.assertEqual(lane.live_blocked_reason, "live_journal_failed")
+            events = [row["event"] for row in _intents(tmp)]
+            self.assertEqual(events, ["prepared", "broadcast"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_live_exit_unexpected_prepare_or_execute_keeps_position(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            position = self._position()
+            lane.positions[position.mint] = position
+            fake = _FakeLiveExecutor(
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                )
+            )
+            lane.live = fake  # type: ignore[assignment]
+
+            async def broken_prepare(*_args: object, **_kwargs: object):
+                raise RuntimeError("prepare exploded")
+
+            fake.prepare_sell_raw = broken_prepare  # type: ignore[method-assign]
+            await lane._close_live(position)
+            self.assertIs(lane.positions.get(position.mint), position)
+            self.assertEqual(lane.skips["live_exit_prepare_failed"], 1)
+            self.assertEqual(fake.executed, [])
+
+            async def broken_execute(*_args: object, **_kwargs: object):
+                raise RuntimeError("execute exploded")
+
+            fake.prepare_sell_raw = (  # type: ignore[method-assign]
+                _FakeLiveExecutor.prepare_sell_raw.__get__(fake)
+            )
+            lane._execute_live_prepared = (  # type: ignore[method-assign]
+                broken_execute
+            )
+            position.exit_last_attempt_ms = 0
+            await lane._close_live(position)
+            self.assertIs(lane.positions.get(position.mint), position)
+            self.assertEqual(lane.skips["live_exit_execute_failed"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_live_exit_persist_failure_still_sells_and_records(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            position = self._position()
+            lane.positions[position.mint] = position
+            fake = _FakeLiveExecutor(
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                )
+            )
+            lane.live = fake  # type: ignore[assignment]
+            original_persist = lane.persist_state
+            calls = {"n": 0}
+
+            def flaky_persist() -> None:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError("disk full")
+                original_persist()
+
+            lane.persist_state = flaky_persist  # type: ignore[method-assign]
+            await lane._close_live(position)
+            self.assertEqual(fake.executed, ["exit"])
+            self.assertNotIn(position.mint, lane.positions)
+            self.assertEqual(len(lane.trades), 1)
+            self.assertEqual(lane.trades[0]["exit_signature"], "sig-exit")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_exit_record_failure_blocks_retry_and_prevents_double_sell(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            position = self._position()
+            lane.positions[position.mint] = position
+            fake = _FakeLiveExecutor(
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                )
+            )
+            lane.live = fake  # type: ignore[assignment]
+
+            def broken_record(*_args: object, **_kwargs: object) -> None:
+                raise RuntimeError("state write failed")
+
+            lane._close_live_position = broken_record  # type: ignore[method-assign]
+            await lane._close_live(position)
+            self.assertIs(lane.positions.get(position.mint), position)
+            self.assertEqual(
+                lane.live_blocked_reason, "unresolved_live_exit_record"
+            )
+            self.assertEqual(fake.executed, ["exit"])
+            # The unresolved prefix blocks a scheduled retry.
+            lane._schedule_live_close(position)
+            self.assertEqual(lane._live_close_tasks, set())
+            self.assertEqual(fake.executed, ["exit"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_reclaim_journal_failure_does_not_crash_task(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(
+                tmp, live_reclaim_ata_rent=True
+            )
+            result = CloseResult(
+                mint=AtaReclaimTests.MINT,
+                state="closed",
+                signature="SIG",
+                slot=42,
+                fee_sol=NETWORK_FEE_SOL,
+                refund_sol=ATA_RENT_SOL,
+                net_sol=ATA_RENT_SOL - NETWORK_FEE_SOL,
+            )
+
+            async def fake_close(mint: str, *, timeout_s: float = 30.0):
+                return result
+
+            lane.live.close_account_and_confirm = fake_close  # type: ignore[method-assign]
+
+            def fail(_row: dict) -> None:
+                raise OSError("disk full")
+
+            lane._append_intent = fail  # type: ignore[method-assign]
+            lane._schedule_live_reclaim(AtaReclaimTests.MINT, 1.0)
+            await asyncio.gather(*list(lane._reclaim_handles))
+            self.assertEqual(lane._reclaim_tasks, set())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_run_converts_startup_failures_to_clean_system_exit(self) -> None:
+        class _BrokenBalance(_FakeLiveExecutor):
+            async def sol_balance(self) -> float:
+                raise RuntimeError("rpc down")
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.live = _BrokenBalance()  # type: ignore[assignment]
+            with self.assertRaises(SystemExit) as raised:
+                await lane.run()
+            self.assertIn("live startup balance check failed", str(raised.exception))
+            self.assertIn("RuntimeError: rpc down", str(raised.exception))
+            self.assertIsNone(lane._lock_handle)
+
+            lane2 = _live_lane(tmp)
+            lane2.live = _FakeLiveExecutor(balance=1.0)  # type: ignore[assignment]
+
+            def broken_recover() -> None:
+                raise RuntimeError("intents unreadable")
+
+            lane2.recover_live_intents = broken_recover  # type: ignore[method-assign]
+            with self.assertRaises(SystemExit) as raised:
+                await lane2.run()
+            self.assertIn("live intent recovery failed", str(raised.exception))
+            self.assertIn("RuntimeError: intents unreadable", str(raised.exception))
+            self.assertIsNone(lane2._lock_handle)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_shutdown_survives_state_write_failure(self) -> None:
+        class _ClosableLive(_FakeLiveExecutor):
+            def __init__(self) -> None:
+                super().__init__()
+                self.closed = False
+
+            async def close(self) -> None:
+                self.closed = True
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _ClosableLive()
+            lane.live = fake  # type: ignore[assignment]
+
+            def broken(*_args: object, **_kwargs: object) -> None:
+                raise OSError("disk full")
+
+            lane.persist_state = broken  # type: ignore[method-assign]
+            lane.write_summary = broken  # type: ignore[method-assign]
+            await lane.shutdown()
+            self.assertTrue(fake.closed)
+            self.assertIsNone(lane._lock_handle)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_tick_loop_survives_summary_io_failure(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.config.tick_ms = 5
+            calls = {"n": 0}
+
+            def broken(*_args: object, **_kwargs: object) -> None:
+                calls["n"] += 1
+                if calls["n"] >= 3:
+                    lane._stop.set()
+                raise OSError("disk full")
+
+            lane.write_summary = broken  # type: ignore[method-assign]
+            await asyncio.wait_for(lane.tick_loop(), timeout=2)
+            self.assertGreaterEqual(calls["n"], 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_run_converts_startup_persist_failure_to_clean_system_exit(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.live = _FakeLiveExecutor(balance=1.0)  # type: ignore[assignment]
+
+            def broken(*_args: object, **_kwargs: object) -> None:
+                raise OSError("disk full")
+
+            lane.persist_state = broken  # type: ignore[method-assign]
+            with self.assertRaises(SystemExit) as raised:
+                await lane.run()
+            self.assertIn("startup failed", str(raised.exception))
+            self.assertIn("disk full", str(raised.exception))
+            self.assertIsNone(lane._lock_handle)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_main_clean_exit_for_malformed_env_and_constructor_crash(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "LIVE_TRADING_ENABLED=1\nSOLANA_PRIVATE_KEY=x\n"
+                "LIVE_HTTP_TIMEOUT_S=nan\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--mode",
+                        "live",
+                        "--execute",
+                        "--notional-sol",
+                        "0.02",
+                        "--run-dir",
+                        tmp,
+                        "--env-file",
+                        str(env_file),
+                    ]
+                )
+            self.assertIn("invalid live configuration", str(raised.exception))
+            self.assertIn("LIVE_HTTP_TIMEOUT_S", str(raised.exception))
+
+            env_file.write_text("", encoding="utf-8")
+            with mock.patch(
+                "stream_migrate_lane.StreamMigrateLane",
+                side_effect=RuntimeError("constructor exploded"),
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    main(
+                        [
+                            "--run-dir",
+                            tmp,
+                            "--env-file",
+                            str(env_file),
+                            "--no-notify",
+                            "--status-every-s",
+                            "0",
+                        ]
+                    )
+            self.assertIn("startup failed", str(raised.exception))
+            self.assertIn("constructor exploded", str(raised.exception))
 
 
 class CliValidationTests(unittest.TestCase):

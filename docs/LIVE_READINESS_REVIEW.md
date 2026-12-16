@@ -199,6 +199,29 @@ pinned by the existing tests (994 passing). Live is not enabled anywhere:
 The canary in section 6 remains a **proposal**. No live mode was enabled, no key
 was read by the lane during tests, and no transaction was signed or broadcast.
 
+## 7.2 Failure normalization pass (2026-12-16)
+
+The adapter's semantics were unchanged; the error surface was closed. The
+executor now converts metadata `QuoteError`s, malformed HTTP/JSON/RPC payloads
+and unexpected transport exceptions into stable `live_*` reasons, rejects
+non-finite or malformed numeric configuration at startup, and treats a
+pre-broadcast journal failure as a definite no-broadcast. A confirmed fill is
+never lost because its fee or confirmed-journal lookup failed. An unexpected
+exception after the broadcast starts is ambiguous and reconciled, never retried
+blindly.
+
+The lane's live tasks (`_quoted_open_live`, `_execute_live_prepared`,
+`_close_live`, `_reclaim_live`, `_reconcile_wallet`, `_refresh_live_balance`,
+`_attach_fee`, `_open_live` and tracked task callbacks) now catch and log
+unexpected errors, fail closed, and preserve the existing blocks:
+`unresolved_*` for an ambiguous broadcast, `live_entry_record_failed` for an
+unbookable confirmed entry, and `unresolved_live_exit_record` for an unbookable
+confirmed exit. Tick-loop and shutdown state-write failures are logged rather
+than fatal; startup and `main` configuration failures exit with a clean
+`SystemExit`. The full suite is **1,168 passed, 111 subtests passed**, with
+mocked execution only. G3 and G5 remain partial; this pass does not authorise
+live trading.
+
 ## 8. Decision
 
 The adapter was built (section 5) and G1/G2/G4/G6–G10 are closed (§7.1). Live is

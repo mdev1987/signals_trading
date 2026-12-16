@@ -2550,6 +2550,67 @@ class LiveGuardTests(unittest.TestCase):
             executor._sign(payload)
         self.assertEqual(caught.exception.reason, "live_v1_unsupported")
 
+    def test_live_config_rejects_malformed_environment_numbers(self) -> None:
+        bad_values = (
+            ("LIVE_HTTP_TIMEOUT_S", "abc"),
+            ("LIVE_HTTP_TIMEOUT_S", "nan"),
+            ("LIVE_HTTP_TIMEOUT_S", "inf"),
+            ("LIVE_HTTP_TIMEOUT_S", "0"),
+            ("LIVE_HTTP_RETRIES", "abc"),
+            ("LIVE_HTTP_RETRIES", "0"),
+            ("LIVE_HTTP_RETRIES", "1.5"),
+            ("LIVE_MAX_SLIPPAGE_BPS", "oops"),
+            ("LIVE_PRIORITY_FEE_LAMPORTS", "1.5"),
+            ("LIVE_JITO_TIP_LAMPORTS", "-1"),
+        )
+        for name, raw in bad_values:
+            with self.subTest(name=name, raw=raw):
+                with self.assertRaises(ValueError):
+                    live_config_from_env(
+                        {name: raw},
+                        enabled=False,
+                        slippage_bps=50,
+                        max_notional_sol=0.1,
+                    )
+
+    def test_live_config_accepts_valid_numeric_environment(self) -> None:
+        config = live_config_from_env(
+            {
+                "LIVE_HTTP_TIMEOUT_S": "12.5",
+                "LIVE_HTTP_RETRIES": "3",
+                "LIVE_MAX_SLIPPAGE_BPS": "300",
+            },
+            enabled=False,
+            slippage_bps=50,
+            max_notional_sol=0.1,
+        )
+        self.assertEqual(config.timeout_s, 12.5)
+        self.assertEqual(config.retries, 3)
+        self.assertEqual(config.max_slippage_bps, 300)
+
+    def test_config_rejects_non_finite_or_zero_limits(self) -> None:
+        bad_overrides = (
+            {"timeout_s": 0.0},
+            {"timeout_s": float("nan")},
+            {"timeout_s": float("inf")},
+            {"retries": 0},
+            {"max_notional_sol": float("nan")},
+            {"max_notional_sol": float("inf")},
+        )
+        for overrides in bad_overrides:
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValueError):
+                    LiveExecutionConfig(
+                        enabled=True,
+                        private_key="unused-for-guard",
+                        **overrides,
+                    )
+
+    def test_live_execution_error_is_a_quote_error(self) -> None:
+        self.assertIsInstance(
+            LiveExecutionError("live_test_failed", "detail"), QuoteError
+        )
+
 
 class JupiterErrorReasonTests(unittest.TestCase):
     def test_error_code_1_is_insufficient_funds(self) -> None:
@@ -2799,6 +2860,38 @@ class LiveOrderTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(order["_slippage_bps"], 100)
 
+    async def test_non_object_order_json_is_a_stable_error(self) -> None:
+        client = _FakeHttpClient(
+            [_FakeResponse(200, ["not", "an", "object"])]  # type: ignore[arg-type]
+        )
+        executor = self.executor(client, retries=1)
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor._order({}, action="entry")
+        self.assertEqual(caught.exception.reason, "live_order_json")
+
+    async def test_unexpected_order_transport_error_is_normalized(self) -> None:
+        class _ExplodingClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def get(self, *args: object, **kwargs: object) -> object:
+                self.calls += 1
+                raise RuntimeError("socket exploded")
+
+        client = _ExplodingClient()
+        executor = LiveSolanaExecutor(
+            LiveExecutionConfig(
+                enabled=True,
+                private_key=TEST_PRIVATE_KEY,
+                retries=2,
+            ),
+            client=client,  # type: ignore[arg-type]
+        )
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor._order({}, action="entry")
+        self.assertEqual(caught.exception.reason, "live_order_network")
+        self.assertEqual(client.calls, 2)
+
 
 class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
     """The prepare/execute split is what keeps a rejected route from spending."""
@@ -2926,6 +3019,193 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
             await executor.buy("MINT", 0.02)
         self.assertEqual(raised.exception.reason, "live_missing_executed_amounts")
         self.assertEqual([call["method"] for call in client.calls], ["get", "post"])
+
+    async def test_metadata_quote_error_is_normalized_for_buy_and_sell(
+        self,
+    ) -> None:
+        class _BrokenMetadata:
+            def __init__(self, exc: Exception) -> None:
+                self.exc = exc
+
+            async def decimals(
+                self, mint: str, fallback: int | None = None
+            ) -> int:
+                raise self.exc
+
+        cases = (
+            ("buy", QuoteError("unknown_decimals", "MINT")),
+            ("buy", RuntimeError("metadata crashed")),
+            ("sell_raw", QuoteError("token_metadata_http", "HTTP 500")),
+        )
+        for side, error in cases:
+            with self.subTest(side=side, error=type(error).__name__):
+                if side == "buy":
+                    client = _FakeHttpClient([self.order_response()])
+                else:
+                    client = _FakeHttpClient(
+                        [
+                            self.order_response(
+                                inputMint="MINT",
+                                outputMint=WSOL_MINT,
+                                inAmount="900000000",
+                                outAmount="20000000",
+                            )
+                        ]
+                    )
+                executor = self.executor(
+                    client,
+                    metadata=_BrokenMetadata(error),  # type: ignore[arg-type]
+                )
+                with self.assertRaises(LiveExecutionError) as caught:
+                    if side == "buy":
+                        await executor.prepare_buy("MINT", 0.02)
+                    else:
+                        await executor.prepare_sell_raw("MINT", 900_000_000)
+                self.assertEqual(
+                    caught.exception.reason, "live_metadata_failed"
+                )
+                self.assertEqual(
+                    [call["method"] for call in client.calls], ["get"]
+                )
+
+    async def test_journal_failure_blocks_the_broadcast(self) -> None:
+        client = _FakeHttpClient(
+            [
+                self.order_response(),
+                _FakeResponse(
+                    200,
+                    {
+                        "signature": "sig-exec",
+                        "inputAmountResult": "19000000",
+                        "outputAmountResult": "1000000000",
+                    },
+                ),
+            ]
+        )
+        executor = self.executor(client)
+        prepared = await executor.prepare_buy("MINT", 0.02)
+
+        async def broken_journal(*_args: object) -> None:
+            raise RuntimeError("disk full")
+
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor.execute_prepared(
+                prepared, before_broadcast=broken_journal
+            )
+        self.assertEqual(caught.exception.reason, "live_journal_failed")
+        # Only the /order GET happened; the signed swap was never POSTed.
+        self.assertEqual([call["method"] for call in client.calls], ["get"])
+
+    async def test_unexpected_execute_transport_error_is_ambiguous(self) -> None:
+        class _ExplodingPostClient:
+            async def post(self, *args: object, **kwargs: object) -> object:
+                raise RuntimeError("connection dropped")
+
+        executor = self.executor(
+            _ExplodingPostClient(),  # type: ignore[arg-type]
+        )
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor._post_execute("signed", "rid", action="entry")
+        self.assertEqual(caught.exception.reason, "live_execute_network")
+
+    async def test_non_object_execute_json_is_a_stable_error(self) -> None:
+        client = _FakeHttpClient(
+            [_FakeResponse(200, ["not", "an", "object"])]  # type: ignore[arg-type]
+        )
+        executor = self.executor(client)
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor._post_execute("signed", "rid", action="entry")
+        self.assertEqual(caught.exception.reason, "live_execute_json")
+
+    async def test_malformed_execute_result_is_normalized(self) -> None:
+        from dataclasses import replace
+
+        client = _FakeHttpClient([self.order_response()])
+        executor = self.executor(client)
+        prepared = await executor.prepare_buy("MINT", 0.02)
+        broken = replace(prepared, token_decimals=None)  # type: ignore[arg-type]
+        execute_client = _FakeHttpClient(
+            [
+                _FakeResponse(
+                    200,
+                    {
+                        "signature": "sig-exec",
+                        "inputAmountResult": "19000000",
+                        "outputAmountResult": "1000000000",
+                    },
+                )
+            ]
+        )
+        execute_executor = self.executor(execute_client)
+        with self.assertRaises(LiveExecutionError) as caught:
+            await execute_executor.execute_prepared(broken)
+        self.assertEqual(caught.exception.reason, "live_execute_result_failed")
+        self.assertEqual(
+            [call["method"] for call in execute_client.calls], ["post"]
+        )
+
+    async def test_rpc_malformed_payloads_are_normalized(self) -> None:
+        client = _FakeHttpClient(
+            [_FakeResponse(200, ["not", "a", "dict"])]  # type: ignore[arg-type]
+        )
+        executor = self.executor(client, rpc_url="https://rpc.invalid")
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor._rpc("getBalance", [])
+        self.assertEqual(caught.exception.reason, "live_rpc_json")
+
+        bad_balance = self.executor(
+            _FakeHttpClient(
+                [_FakeResponse(200, {"jsonrpc": "2.0", "id": 1, "result": "bad"})]
+            ),
+            rpc_url="https://rpc.invalid",
+        )
+        with self.assertRaises(LiveExecutionError) as caught:
+            await bad_balance.sol_balance()
+        self.assertEqual(caught.exception.reason, "live_rpc_balance")
+
+        non_finite_balance = self.executor(
+            _FakeHttpClient(
+                [_FakeResponse(200, {"jsonrpc": "2.0", "id": 1, "result": {"value": True}})]
+            ),
+            rpc_url="https://rpc.invalid",
+        )
+        with self.assertRaises(LiveExecutionError) as caught:
+            await non_finite_balance.sol_balance()
+        self.assertEqual(caught.exception.reason, "live_rpc_balance")
+
+        class _ExplodingRpc:
+            async def post(self, *args: object, **kwargs: object) -> object:
+                raise RuntimeError("rpc socket exploded")
+
+        exploding = self.executor(
+            _ExplodingRpc(), rpc_url="https://rpc.invalid"  # type: ignore[arg-type]
+        )
+        with self.assertRaises(LiveExecutionError) as caught:
+            await exploding._rpc("getBalance", [])
+        self.assertEqual(caught.exception.reason, "live_rpc_network")
+
+    async def test_malformed_signature_status_is_unknown(self) -> None:
+        payloads = (
+            {"jsonrpc": "2.0", "id": 1},
+            {"jsonrpc": "2.0", "id": 1, "result": ["not-an-object"]},
+            {"jsonrpc": "2.0", "id": 1, "result": {"value": "not-a-list"}},
+            {"jsonrpc": "2.0", "id": 1, "result": {"value": [42]}},
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                reconcile_executor = self.executor(
+                    _FakeHttpClient([_FakeResponse(200, payload)]),
+                    rpc_url="https://rpc.invalid",
+                )
+                self.assertEqual(await reconcile_executor.reconcile("sig"), "unknown")
+                status_executor = self.executor(
+                    _FakeHttpClient([_FakeResponse(200, payload)]),
+                    rpc_url="https://rpc.invalid",
+                )
+                self.assertEqual(
+                    await status_executor.signature_status("sig"),
+                    {"state": "unknown"},
+                )
 
     async def test_reconcile_classifies_the_broadcast(self) -> None:
         def client_for(value: dict) -> _FakeHttpClient:
@@ -3439,6 +3719,33 @@ class LiveQuoteProviderTests(unittest.IsolatedAsyncioTestCase):
         params, action = executor.orders[0]
         self.assertEqual(action, "preflight")
         self.assertEqual(params["amount"], "1000000000")
+
+    async def test_preflight_metadata_failures_are_live_errors(self) -> None:
+        class _BrokenExecutor(_FakeExecutor):
+            def __init__(self, exc: Exception) -> None:
+                super().__init__()
+                self.exc = exc
+
+            async def decimals(
+                self, mint: str, event_decimals: int | None = None
+            ) -> int:
+                raise self.exc
+
+        for error in (
+            QuoteError("unknown_decimals", "MINT"),
+            RuntimeError("metadata crashed"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                provider = LiveQuoteProvider(
+                    _BrokenExecutor(error)  # type: ignore[arg-type]
+                )
+                with self.assertRaises(LiveExecutionError) as caught:
+                    await provider.exit_quote(
+                        MINT, 1_000.0, 0.01, decimals=6, action="preflight"
+                    )
+                self.assertEqual(
+                    caught.exception.reason, "live_metadata_failed"
+                )
 
 
 class StoreEvidenceTests(unittest.TestCase):

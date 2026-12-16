@@ -30,6 +30,7 @@ import asyncio
 import base64
 import inspect
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -164,8 +165,12 @@ class LiveExecutionConfig:
             raise ValueError("max_slippage_bps must be >= slippage_bps")
         if self.max_slippage_bps > 10_000:
             raise ValueError("max_slippage_bps must be <= 10000")
-        if self.max_notional_sol <= 0:
-            raise ValueError("max_notional_sol must be positive")
+        if not math.isfinite(self.max_notional_sol) or self.max_notional_sol <= 0:
+            raise ValueError("max_notional_sol must be positive and finite")
+        if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
+            raise ValueError("timeout_s must be a positive finite number")
+        if self.retries < 1:
+            raise ValueError("retries must be >= 1")
         if self.enabled and not self.private_key:
             raise ValueError(
                 "live mode requires SOLANA_PRIVATE_KEY (base58 secret key)"
@@ -305,19 +310,39 @@ def live_config_from_env(
     def get(name: str, default: str = "") -> str:
         return (env.get(name) or os.environ.get(name) or default).strip()
 
+    def parse_int(name: str, default: int) -> int:
+        raw = get(name, str(default)) or str(default)
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"{name} must be an integer, got {raw!r}"
+            ) from exc
+
+    def parse_float(name: str, default: float) -> float:
+        raw = get(name, str(default)) or str(default)
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"{name} must be a number, got {raw!r}"
+            ) from exc
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be finite, got {raw!r}")
+        return value
+
     def fee(cli_value: int | None, name: str) -> int:
         if cli_value is not None:
             return cli_value
-        return int(get(name, "0") or 0)
+        return parse_int(name, 0)
 
     allow_raw = get("LIVE_MINT_ALLOWLIST")
     allowlist = frozenset(
         part.strip() for part in allow_raw.replace(",", " ").split() if part.strip()
     )
     if max_slippage_bps is None:
-        max_slippage_bps = int(
-            get("LIVE_MAX_SLIPPAGE_BPS", str(DEFAULT_MAX_SLIPPAGE_BPS))
-            or DEFAULT_MAX_SLIPPAGE_BPS
+        max_slippage_bps = parse_int(
+            "LIVE_MAX_SLIPPAGE_BPS", DEFAULT_MAX_SLIPPAGE_BPS
         )
     live_enabled = enabled and _enabled(get("LIVE_TRADING_ENABLED"))
     private_key = get("SOLANA_PRIVATE_KEY")
@@ -343,8 +368,8 @@ def live_config_from_env(
         max_slippage_bps=max_slippage_bps,
         max_notional_sol=max_notional_sol,
         allowlist=allowlist,
-        timeout_s=float(get("LIVE_HTTP_TIMEOUT_S", "30") or 30),
-        retries=int(get("LIVE_HTTP_RETRIES", "2") or 2),
+        timeout_s=parse_float("LIVE_HTTP_TIMEOUT_S", 30.0),
+        retries=parse_int("LIVE_HTTP_RETRIES", 2),
         priority_fee_lamports=fee(
             priority_fee_lamports, "LIVE_PRIORITY_FEE_LAMPORTS"
         ),
@@ -456,6 +481,11 @@ class LiveSolanaExecutor:
                     exc.reason,
                 )
                 continue
+            except Exception as exc:  # noqa: BLE001 - normalize unexpected
+                raise LiveExecutionError(
+                    "live_order_failed",
+                    f"{type(exc).__name__}: {exc}",
+                ) from exc
             payload["_slippage_bps"] = bps
             if bps != self.config.slippage_bps:
                 LOGGER.warning(
@@ -500,6 +530,10 @@ class LiveSolanaExecutor:
                 last_error = LiveExecutionError("live_order_timeout", str(exc))
             except httpx.HTTPError as exc:
                 last_error = LiveExecutionError("live_order_network", str(exc))
+            except Exception as exc:  # noqa: BLE001 - normalize transport errors
+                last_error = LiveExecutionError(
+                    "live_order_network", f"{type(exc).__name__}: {exc}"
+                )
             else:
                 if response.status_code == 200:
                     try:
@@ -507,7 +541,12 @@ class LiveSolanaExecutor:
                     except ValueError as exc:
                         last_error = LiveExecutionError("live_order_json", str(exc))
                     else:
-                        if not payload.get("transaction"):
+                        if not isinstance(payload, dict):
+                            last_error = LiveExecutionError(
+                                "live_order_json",
+                                "Jupiter /order response is not a JSON object",
+                            )
+                        elif not payload.get("transaction"):
                             error_code = payload.get("errorCode")
                             error_msg = str(
                                 payload.get("error")
@@ -671,6 +710,27 @@ class LiveSolanaExecutor:
             raw=raw,
         )
 
+    async def _decimals(self, mint: str, decimals: int | None) -> int:
+        """Resolve token decimals, normalizing every failure to a live error.
+
+        ``TokenMetadataResolver`` raises plain ``QuoteError`` (for example
+        ``unknown_decimals`` or ``token_metadata_http``) for non-pump mints.
+        The live lane only catches ``LiveExecutionError`` at its execution
+        boundaries, so convert metadata/transport failures here instead of
+        letting a quote exception escape a live order path.
+        """
+        try:
+            return await self.metadata.decimals(mint, decimals)
+        except LiveExecutionError:
+            raise
+        except QuoteError as exc:
+            detail = f"{exc.reason}: {exc.detail}" if exc.detail else exc.reason
+            raise LiveExecutionError("live_metadata_failed", detail) from exc
+        except Exception as exc:  # noqa: BLE001 - never leak metadata errors
+            raise LiveExecutionError(
+                "live_metadata_failed", f"{type(exc).__name__}: {exc}"
+            ) from exc
+
     async def prepare_buy(
         self,
         mint: str,
@@ -679,27 +739,34 @@ class LiveSolanaExecutor:
         decimals: int | None = None,
     ) -> PreparedOrder:
         """Build and quote a buy without signing or broadcasting it."""
-        self._guard(mint, notional_sol)
-        amount = max(1, round(notional_sol * LAMPORTS_PER_SOL))
-        order = await self._order(
-            {
-                "inputMint": WSOL_MINT,
-                "outputMint": mint,
-                "amount": str(amount),
-                "swapMode": "ExactIn",
-            },
-            action="entry",
-        )
-        token_decimals = await self.metadata.decimals(mint, decimals)
-        return self._prepared_from_order(
-            order,
-            action="entry",
-            side="buy",
-            mint=mint,
-            token_decimals=token_decimals,
-            in_mint=WSOL_MINT,
-            out_mint=mint,
-        )
+        try:
+            self._guard(mint, notional_sol)
+            amount = max(1, round(notional_sol * LAMPORTS_PER_SOL))
+            order = await self._order(
+                {
+                    "inputMint": WSOL_MINT,
+                    "outputMint": mint,
+                    "amount": str(amount),
+                    "swapMode": "ExactIn",
+                },
+                action="entry",
+            )
+            token_decimals = await self._decimals(mint, decimals)
+            return self._prepared_from_order(
+                order,
+                action="entry",
+                side="buy",
+                mint=mint,
+                token_decimals=token_decimals,
+                in_mint=WSOL_MINT,
+                out_mint=mint,
+            )
+        except LiveExecutionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - normalize prepare failures
+            raise LiveExecutionError(
+                "live_prepare_failed", f"{type(exc).__name__}: {exc}"
+            ) from exc
 
     async def prepare_sell_raw(
         self,
@@ -709,28 +776,35 @@ class LiveSolanaExecutor:
         decimals: int | None = None,
     ) -> PreparedOrder:
         """Quote a sell of the exact raw token amount the buy returned."""
-        self._guard(mint, None)
-        if raw_amount <= 0:
-            raise LiveExecutionError("live_zero_amount", str(raw_amount))
-        order = await self._order(
-            {
-                "inputMint": mint,
-                "outputMint": WSOL_MINT,
-                "amount": str(int(raw_amount)),
-                "swapMode": "ExactIn",
-            },
-            action="exit",
-        )
-        token_decimals = await self.metadata.decimals(mint, decimals)
-        return self._prepared_from_order(
-            order,
-            action="exit",
-            side="sell",
-            mint=mint,
-            token_decimals=token_decimals,
-            in_mint=mint,
-            out_mint=WSOL_MINT,
-        )
+        try:
+            self._guard(mint, None)
+            if raw_amount <= 0:
+                raise LiveExecutionError("live_zero_amount", str(raw_amount))
+            order = await self._order(
+                {
+                    "inputMint": mint,
+                    "outputMint": WSOL_MINT,
+                    "amount": str(int(raw_amount)),
+                    "swapMode": "ExactIn",
+                },
+                action="exit",
+            )
+            token_decimals = await self._decimals(mint, decimals)
+            return self._prepared_from_order(
+                order,
+                action="exit",
+                side="sell",
+                mint=mint,
+                token_decimals=token_decimals,
+                in_mint=mint,
+                out_mint=WSOL_MINT,
+            )
+        except LiveExecutionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - normalize prepare failures
+            raise LiveExecutionError(
+                "live_prepare_failed", f"{type(exc).__name__}: {exc}"
+            ) from exc
 
     async def prepare_sell(
         self,
@@ -739,11 +813,18 @@ class LiveSolanaExecutor:
         *,
         decimals: int | None = None,
     ) -> PreparedOrder:
-        token_decimals = await self.metadata.decimals(mint, decimals)
-        amount = round(size_tokens * (10**token_decimals))
-        return await self.prepare_sell_raw(
-            mint, amount, decimals=token_decimals
-        )
+        try:
+            token_decimals = await self._decimals(mint, decimals)
+            amount = round(size_tokens * (10**token_decimals))
+            return await self.prepare_sell_raw(
+                mint, amount, decimals=token_decimals
+            )
+        except LiveExecutionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - normalize prepare failures
+            raise LiveExecutionError(
+                "live_prepare_failed", f"{type(exc).__name__}: {exc}"
+            ) from exc
 
     async def execute_prepared(
         self,
@@ -762,83 +843,116 @@ class LiveSolanaExecutor:
         sign_ms = int((time.perf_counter() - started) * 1000)
         signature = self._signature(signed)
         if before_broadcast is not None:
-            result = before_broadcast(prepared, signed, signature)
-            if inspect.isawaitable(result):
-                await result
+            try:
+                result = before_broadcast(prepared, signed, signature)
+                if inspect.isawaitable(result):
+                    await result
+            except LiveExecutionError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - journal/pre-broadcast
+                raise LiveExecutionError(
+                    "live_journal_failed",
+                    f"{type(exc).__name__}: {exc}",
+                ) from exc
         broadcast_started = time.perf_counter()
-        result = await self._post_execute(
-            signed, prepared.request_id, action=prepared.action
-        )
-        broadcast_ms = int((time.perf_counter() - broadcast_started) * 1000)
-        in_raw = self._amount(result, "inputAmountResult")
-        out_raw = self._amount(result, "outputAmountResult")
-        if in_raw is None or out_raw is None:
-            # The response did not report both executed amounts. Falling back
-            # to the prepared quote would report a fill that was never
-            # verified, so treat the outcome as ambiguous; the caller rebuilds
-            # it from the confirmed transaction's balance deltas.
+        try:
+            result = await self._post_execute(
+                signed, prepared.request_id, action=prepared.action
+            )
+        except LiveExecutionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - broadcast is ambiguous
             raise LiveExecutionError(
-                "live_missing_executed_amounts",
-                "execution response omitted inputAmountResult or "
-                "outputAmountResult",
+                "live_execute_network", f"{type(exc).__name__}: {exc}"
+            ) from exc
+        broadcast_ms = int((time.perf_counter() - broadcast_started) * 1000)
+        try:
+            in_raw = self._amount(result, "inputAmountResult")
+            out_raw = self._amount(result, "outputAmountResult")
+            if in_raw is None or out_raw is None:
+                # The response did not report both executed amounts. Falling
+                # back to the prepared quote would report a fill that was never
+                # verified, so treat the outcome as ambiguous; the caller
+                # rebuilds it from the confirmed transaction's balance deltas.
+                raise LiveExecutionError(
+                    "live_missing_executed_amounts",
+                    "execution response omitted inputAmountResult or "
+                    "outputAmountResult",
+                )
+            if prepared.side == "buy":
+                size = out_raw / (10**prepared.token_decimals)
+                value_sol = in_raw / LAMPORTS_PER_SOL
+                fill_ratio = (
+                    out_raw / prepared.out_amount
+                    if prepared.out_amount
+                    else None
+                )
+            else:
+                size = in_raw / (10**prepared.token_decimals)
+                value_sol = out_raw / LAMPORTS_PER_SOL
+                fill_ratio = (
+                    in_raw / prepared.in_amount
+                    if prepared.in_amount
+                    else None
+                )
+            if size <= 0 or value_sol <= 0:
+                raise LiveExecutionError(
+                    "live_zero_fill", "executed amounts are zero"
+                )
+            quote = FillQuote(
+                price_sol=value_sol / size,
+                source=LIVE_QUOTE_SOURCE,
+                in_amount=in_raw,
+                out_amount=out_raw,
+                price_impact_pct=prepared.price_impact_pct,
+                router=prepared.router or "jupiter",
+                request_id=prepared.request_id,
+                latency_ms=prepared.latency_ms,
+                quoted_at_ms=prepared.quoted_at_ms,
+                slippage_bps=prepared.slippage_bps,
+                raw={"prepared": prepared.raw, "execute": result},
             )
-        if prepared.side == "buy":
-            size = out_raw / (10**prepared.token_decimals)
-            value_sol = in_raw / LAMPORTS_PER_SOL
-            fill_ratio = (
-                out_raw / prepared.out_amount if prepared.out_amount else None
+            return LiveFill(
+                price_sol=quote.price_sol,
+                size=size,
+                value_sol=value_sol,
+                signature=str(
+                    result.get("signature")
+                    or result.get("txid")
+                    or signature
+                    or ""
+                ),
+                quote=quote,
+                latency_ms=prepared.latency_ms,
+                confirmed_at_ms=int(time.time() * 1000),
+                sign_ms=sign_ms,
+                broadcast_ms=broadcast_ms,
+                fill_ratio=fill_ratio,
             )
-        else:
-            size = in_raw / (10**prepared.token_decimals)
-            value_sol = out_raw / LAMPORTS_PER_SOL
-            fill_ratio = (
-                in_raw / prepared.in_amount if prepared.in_amount else None
-            )
-        if size <= 0 or value_sol <= 0:
-            raise LiveExecutionError("live_zero_fill", "executed amounts are zero")
-        quote = FillQuote(
-            price_sol=value_sol / size,
-            source=LIVE_QUOTE_SOURCE,
-            in_amount=in_raw,
-            out_amount=out_raw,
-            price_impact_pct=prepared.price_impact_pct,
-            router=prepared.router or "jupiter",
-            request_id=prepared.request_id,
-            latency_ms=prepared.latency_ms,
-            quoted_at_ms=prepared.quoted_at_ms,
-            slippage_bps=prepared.slippage_bps,
-            raw={"prepared": prepared.raw, "execute": result},
-        )
-        return LiveFill(
-            price_sol=quote.price_sol,
-            size=size,
-            value_sol=value_sol,
-            signature=str(
-                result.get("signature")
-                or result.get("txid")
-                or signature
-                or ""
-            ),
-            quote=quote,
-            latency_ms=prepared.latency_ms,
-            confirmed_at_ms=int(time.time() * 1000),
-            sign_ms=sign_ms,
-            broadcast_ms=broadcast_ms,
-            fill_ratio=fill_ratio,
-        )
+        except LiveExecutionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - normalize malformed result
+            raise LiveExecutionError(
+                "live_execute_result_failed",
+                f"{type(exc).__name__}: {exc}",
+            ) from exc
 
     async def _rpc(self, method: str, params: list[Any]) -> Any:
         """Call the configured Solana RPC; never log the URL or key."""
         if not self.config.rpc_url:
             raise LiveExecutionError("live_missing_rpc", "SOLANA_RPC_URL is empty")
-        client = self._client_or_create()
         body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         try:
+            client = self._client_or_create()
             response = await client.post(self.config.rpc_url, json=body)
         except httpx.TimeoutException as exc:
             raise LiveExecutionError("live_rpc_timeout", str(exc)) from exc
         except httpx.HTTPError as exc:
             raise LiveExecutionError("live_rpc_network", str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - normalize RPC transport errors
+            raise LiveExecutionError(
+                "live_rpc_network", f"{type(exc).__name__}: {exc}"
+            ) from exc
         if response.status_code >= 400:
             raise LiveExecutionError(
                 "live_rpc_http", f"HTTP {response.status_code}"
@@ -847,6 +961,10 @@ class LiveSolanaExecutor:
             payload = response.json()
         except ValueError as exc:
             raise LiveExecutionError("live_rpc_json", str(exc)) from exc
+        if not isinstance(payload, dict):
+            raise LiveExecutionError(
+                "live_rpc_json", "RPC response is not a JSON object"
+            )
         if payload.get("error"):
             raise LiveExecutionError(
                 "live_rpc_error", str(payload["error"])[:240]
@@ -854,31 +972,59 @@ class LiveSolanaExecutor:
         return payload.get("result")
 
     async def sol_balance(self) -> float:
-        _, pubkey = self._key()
-        result = await self._rpc("getBalance", [pubkey])
-        value = result.get("value") if isinstance(result, dict) else None
-        if value is None:
-            raise LiveExecutionError("live_rpc_balance", "getBalance returned no value")
-        return float(value) / LAMPORTS_PER_SOL
+        try:
+            _, pubkey = self._key()
+            result = await self._rpc("getBalance", [pubkey])
+            value = result.get("value") if isinstance(result, dict) else None
+            if value is None or isinstance(value, bool):
+                raise LiveExecutionError(
+                    "live_rpc_balance", "getBalance returned no value"
+                )
+            lamports = float(value)
+            if not math.isfinite(lamports) or lamports < 0:
+                raise LiveExecutionError(
+                    "live_rpc_balance", f"getBalance returned {value!r}"
+                )
+            return lamports / LAMPORTS_PER_SOL
+        except LiveExecutionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - normalize malformed balance
+            raise LiveExecutionError(
+                "live_rpc_balance", f"{type(exc).__name__}: {exc}"
+            ) from exc
 
     async def token_balance_raw(self, mint: str) -> int:
-        _, pubkey = self._key()
-        result = await self._rpc(
-            "getTokenAccountsByOwner",
-            [pubkey, {"mint": mint}, {"encoding": "jsonParsed"}],
-        )
-        accounts = result.get("value") if isinstance(result, dict) else []
-        total = 0
-        for account in accounts or []:
-            try:
-                total += int(
-                    account["account"]["data"]["parsed"]["info"]["tokenAmount"][
-                        "amount"
-                    ]
+        try:
+            _, pubkey = self._key()
+            result = await self._rpc(
+                "getTokenAccountsByOwner",
+                [pubkey, {"mint": mint}, {"encoding": "jsonParsed"}],
+            )
+            if not isinstance(result, dict) or not isinstance(
+                result.get("value"), list
+            ):
+                raise LiveExecutionError(
+                    "live_rpc_token_balance",
+                    "getTokenAccountsByOwner returned no account list",
                 )
-            except (KeyError, TypeError, ValueError):
-                continue
-        return total
+            accounts = result.get("value") or []
+            total = 0
+            for account in accounts:
+                try:
+                    total += int(
+                        account["account"]["data"]["parsed"]["info"][
+                            "tokenAmount"
+                        ]["amount"]
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
+            return total
+        except LiveExecutionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - normalize malformed accounts
+            raise LiveExecutionError(
+                "live_rpc_token_balance", f"{type(exc).__name__}: {exc}"
+            ) from exc
 
     async def close_token_account(self, mint: str) -> str:
         """Close the owner's empty ATA for ``mint`` and reclaim its rent.
@@ -889,41 +1035,54 @@ class LiveSolanaExecutor:
         transaction is built locally and sent through ``sendTransaction``
         rather than Jupiter.
         """
-        from solders.hash import Hash
-        from solders.pubkey import Pubkey
+        try:
+            from solders.hash import Hash
+            from solders.pubkey import Pubkey
 
-        from rent_reclaim import build_close_transaction
-
-        keypair, _ = self._key()
-        result = await self._rpc(
-            "getLatestBlockhash", [{"commitment": "confirmed"}]
-        )
-        value = result.get("value") if isinstance(result, dict) else None
-        blockhash = value.get("blockhash") if isinstance(value, dict) else None
-        if not blockhash:
+            from rent_reclaim import build_close_transaction
+        except ImportError as exc:  # pragma: no cover - packaging failure
             raise LiveExecutionError(
-                "live_rpc_blockhash", "getLatestBlockhash returned no blockhash"
+                "live_missing_solders",
+                "solders is required for ATA reclaim",
+            ) from exc
+        try:
+            keypair, _ = self._key()
+            result = await self._rpc(
+                "getLatestBlockhash", [{"commitment": "confirmed"}]
             )
-        transaction = build_close_transaction(
-            keypair, Pubkey.from_string(mint), Hash.from_string(blockhash)
-        )
-        signed = base64.b64encode(bytes(transaction)).decode()
-        signature = await self._rpc(
-            "sendTransaction",
-            [
-                signed,
-                {
-                    "encoding": "base64",
-                    "skipPreflight": False,
-                    "preflightCommitment": "confirmed",
-                },
-            ],
-        )
-        if not isinstance(signature, str) or not signature:
+            value = result.get("value") if isinstance(result, dict) else None
+            blockhash = value.get("blockhash") if isinstance(value, dict) else None
+            if not blockhash:
+                raise LiveExecutionError(
+                    "live_rpc_blockhash",
+                    "getLatestBlockhash returned no blockhash",
+                )
+            transaction = build_close_transaction(
+                keypair, Pubkey.from_string(mint), Hash.from_string(blockhash)
+            )
+            signed = base64.b64encode(bytes(transaction)).decode()
+            signature = await self._rpc(
+                "sendTransaction",
+                [
+                    signed,
+                    {
+                        "encoding": "base64",
+                        "skipPreflight": False,
+                        "preflightCommitment": "confirmed",
+                    },
+                ],
+            )
+            if not isinstance(signature, str) or not signature:
+                raise LiveExecutionError(
+                    "live_rpc_send", "sendTransaction returned no signature"
+                )
+            return signature
+        except LiveExecutionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - normalize close failures
             raise LiveExecutionError(
-                "live_rpc_send", "sendTransaction returned no signature"
-            )
-        return signature
+                "live_close_failed", f"{type(exc).__name__}: {exc}"
+            ) from exc
 
     async def close_account_and_confirm(
         self, mint: str, *, timeout_s: float = 30.0, poll_s: float = 1.0
@@ -940,28 +1099,33 @@ class LiveSolanaExecutor:
 
         try:
             raw = await self.token_balance_raw(mint)
-        except LiveExecutionError as exc:
-            return CloseResult(mint=mint, state="failed", detail=exc.reason)
+        except Exception as exc:  # noqa: BLE001 - maintenance must not crash
+            reason = str(getattr(exc, "reason", "") or type(exc).__name__)
+            return CloseResult(mint=mint, state="failed", detail=reason)
         if raw > 0:
             return CloseResult(
                 mint=mint, state="not_empty", detail=f"{raw} raw units"
             )
         try:
             signature = await self.close_token_account(mint)
-        except LiveExecutionError as exc:
+        except Exception as exc:  # noqa: BLE001 - maintenance must not crash
+            reason = str(getattr(exc, "reason", "") or type(exc).__name__)
             if is_absent_account_error(str(exc)):
                 return CloseResult(
-                    mint=mint, state="already_closed", detail=exc.reason
+                    mint=mint, state="already_closed", detail=reason
                 )
-            return CloseResult(mint=mint, state="failed", detail=exc.reason)
+            return CloseResult(mint=mint, state="failed", detail=reason)
 
         deadline = time.monotonic() + max(1.0, timeout_s)
         status: dict[str, Any] = {"state": "not_found"}
         while True:
             try:
                 status = await self.signature_status(signature)
-            except LiveExecutionError as exc:
-                status = {"state": "unknown", "err": exc.reason}
+            except Exception as exc:  # noqa: BLE001 - maintenance must not crash
+                status = {
+                    "state": "unknown",
+                    "err": str(getattr(exc, "reason", "") or type(exc).__name__),
+                }
             if status.get("state") in ("confirmed", "failed"):
                 break
             if time.monotonic() >= deadline:
@@ -996,6 +1160,14 @@ class LiveSolanaExecutor:
     async def _close_economics(
         self, signature: str
     ) -> tuple[float | None, float | None, float | None]:
+        try:
+            return await self._close_economics_inner(signature)
+        except Exception:  # noqa: BLE001 - economics is best effort
+            return None, None, None
+
+    async def _close_economics_inner(
+        self, signature: str
+    ) -> tuple[float | None, float | None, float | None]:
         """Fee, gross rent refund and net wallet delta for a close transaction.
 
         A ``CloseAccount`` transaction only moves rent and pays the fee, so the
@@ -1023,7 +1195,12 @@ class LiveSolanaExecutor:
         if not isinstance(meta, dict) or meta.get("err"):
             return None, None, None
         _, pubkey = self._key()
-        message = (result.get("transaction") or {}).get("message") or {}
+        transaction = result.get("transaction")
+        if not isinstance(transaction, dict):
+            return None, None, None
+        message = transaction.get("message")
+        if not isinstance(message, dict):
+            return None, None, None
         account_keys = message.get("accountKeys") or []
         index = None
         for position, entry in enumerate(account_keys):
@@ -1056,10 +1233,16 @@ class LiveSolanaExecutor:
             "getSignatureStatuses",
             [[signature], {"searchTransactionHistory": True}],
         )
-        values = result.get("value") if isinstance(result, dict) else None
+        if not isinstance(result, dict) or "value" not in result:
+            return {"state": "unknown"}
+        values = result.get("value")
+        if values is not None and not isinstance(values, list):
+            return {"state": "unknown"}
         status = values[0] if values else None
         if status is None:
             return {"state": "not_found"}
+        if not isinstance(status, dict):
+            return {"state": "unknown"}
         if status.get("err"):
             return {"state": "failed", "err": status.get("err")}
         confirmation = str(status.get("confirmationStatus") or "processed")
@@ -1091,7 +1274,7 @@ class LiveSolanaExecutor:
                     },
                 ],
             )
-        except LiveExecutionError:
+        except Exception:  # noqa: BLE001 - fee lookup is best effort
             return None
         if not isinstance(result, dict):
             return None
@@ -1104,6 +1287,14 @@ class LiveSolanaExecutor:
         return max(0.0, lamports / LAMPORTS_PER_SOL)
 
     async def transaction_deltas(
+        self, signature: str | None, mint: str
+    ) -> dict[str, float | int] | None:
+        try:
+            return await self._transaction_deltas_inner(signature, mint)
+        except Exception:  # noqa: BLE001 - callers treat None as unresolved
+            return None
+
+    async def _transaction_deltas_inner(
         self, signature: str | None, mint: str
     ) -> dict[str, float | int] | None:
         """Actual SOL and token movement for ``mint`` in a confirmed tx.
@@ -1142,7 +1333,7 @@ class LiveSolanaExecutor:
                     },
                 ],
             )
-        except LiveExecutionError:
+        except Exception:  # noqa: BLE001 - best effort read
             return None
         if not isinstance(result, dict):
             return None
@@ -1150,7 +1341,12 @@ class LiveSolanaExecutor:
         if not isinstance(meta, dict) or meta.get("err"):
             return None
         _, pubkey = self._key()
-        message = (result.get("transaction") or {}).get("message") or {}
+        transaction = result.get("transaction")
+        if not isinstance(transaction, dict):
+            return None
+        message = transaction.get("message")
+        if not isinstance(message, dict):
+            return None
         account_keys = message.get("accountKeys") or []
         index = None
         for position, entry in enumerate(account_keys):
@@ -1251,7 +1447,9 @@ class LiveSolanaExecutor:
             return "unknown"
         try:
             status = await self.signature_status(signature)
-        except LiveExecutionError:
+        except Exception:  # noqa: BLE001 - unknown must block, never crash
+            return "unknown"
+        if not isinstance(status, dict):
             return "unknown"
         return str(status.get("state") or "unknown")
 
@@ -1266,13 +1464,13 @@ class LiveSolanaExecutor:
     async def _post_execute(
         self, signed: str, request_id: str | None, *, action: str
     ) -> dict[str, Any]:
-        client = self._client_or_create()
         headers = {"x-api-key": self.config.api_key} if self.config.api_key else {}
         body = {
             "signedTransaction": signed,
             "requestId": request_id or "",
         }
         try:
+            client = self._client_or_create()
             response = await client.post(
                 f"{self.config.base_url}/execute", json=body, headers=headers
             )
@@ -1283,6 +1481,10 @@ class LiveSolanaExecutor:
             ) from exc
         except httpx.HTTPError as exc:
             raise LiveExecutionError("live_execute_network", str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - broadcast outcome is ambiguous
+            raise LiveExecutionError(
+                "live_execute_network", f"{type(exc).__name__}: {exc}"
+            ) from exc
         if response.status_code in (401, 403):
             raise LiveExecutionError(
                 "live_execute_auth", f"HTTP {response.status_code}"
@@ -1305,6 +1507,11 @@ class LiveSolanaExecutor:
             payload = response.json()
         except ValueError as exc:
             raise LiveExecutionError("live_execute_json", str(exc)) from exc
+        if not isinstance(payload, dict):
+            raise LiveExecutionError(
+                "live_execute_json",
+                "execute response is not a JSON object",
+            )
         status = str(payload.get("status") or "").strip().lower()
         if status and status != "success":
             raise LiveExecutionError(
@@ -1407,8 +1614,25 @@ class LiveQuoteProvider:
             # A route check must never sell. Jupiter builds (but does not
             # broadcast) the transaction for a taker, which is enough to prove
             # the position is sellable.
-            token_decimals = await self.executor.metadata.decimals(mint, decimals)
-            amount = round(size_tokens * (10**token_decimals))
+            try:
+                token_decimals = await self.executor.metadata.decimals(
+                    mint, decimals
+                )
+                amount = round(size_tokens * (10**token_decimals))
+            except LiveExecutionError:
+                raise
+            except QuoteError as exc:
+                detail = (
+                    f"{exc.reason}: {exc.detail}" if exc.detail else exc.reason
+                )
+                raise LiveExecutionError(
+                    "live_metadata_failed", detail
+                ) from exc
+            except Exception as exc:  # noqa: BLE001 - preflight must not crash
+                raise LiveExecutionError(
+                    "live_metadata_failed",
+                    f"{type(exc).__name__}: {exc}",
+                ) from exc
             await self.executor._order(
                 {
                     "inputMint": mint,
