@@ -21,7 +21,7 @@ contract in [`V8_LIVE_CANARY_PREREGISTRATION.md`](V8_LIVE_CANARY_PREREGISTRATION
 | live size vs cap | **broken before this pass** — `notional 0.2` vs default cap `0.02` would reject every entry |
 | impact guard on live | **wrong input** — Jupiter `priceImpact` is provably not an impact on fresh pump-amm mints |
 | stuck live exit | silent before this pass; now one operator alert |
-| key at rest | `.env` was `644` and held the plaintext key; encrypted envelope exists but is unused |
+| key at rest | **migrated 2026-12-16** — encrypted envelope active, plaintext removed from `.env` (`600`), password held off-host |
 
 Live is **ready at the mechanical level** after this pass. Two things still
 gate a real launch: the pre-registration decision on the impact guard (§4) and
@@ -122,12 +122,15 @@ sample, `LIVE_TRADING_ENABLED`.
 
 ## 6. Before a real live launch
 
-- [ ] **Key custody.** `.env` was `-rw-r--r--` with `SOLANA_PRIVATE_KEY` in
-      plaintext. Use `SOLANA_PRIVATE_KEY_ENC` (`src/key_crypto.py encrypt`),
-      `chmod 600`, dedicated non-login user, no sudo. See
-      [`KEY_CUSTODY.md`](KEY_CUSTODY.md).
-- [ ] **Host.** SSH key-only, firewall default-deny, unattended upgrades,
-      `uv sync --frozen`.
+- [x] **Key at rest (2026-12-16).** `.env` is `600`; `SOLANA_PRIVATE_KEY` is
+      blank and `SOLANA_PRIVATE_KEY_ENC` holds the PBKDF2 + Fernet envelope for
+      wallet `Ev4xcDiihHtLYwn72EncrKVAfwubHTsJqEFGcS53pZBY`. The decryption
+      password is **not** stored on the host (held by the operator); a scan
+      found no other plaintext copy. See [`KEY_CUSTODY.md`](KEY_CUSTODY.md).
+- [ ] **Host and operator.** Dedicated non-login user with no sudo, SSH
+      key-only, firewall default-deny, unattended upgrades, `uv sync --frozen`.
+      For a supervised live boot without a TTY, deliver `SOLANA_KEY_PASSWORD`
+      from a secret store/launcher, never from the same `.env` as the envelope.
 - [ ] **Wallet.** Small hot wallet; sweep profit; `live_min_sol_reserve` sized
       for gas + ATA rent (0.2 SOL/position locks ~0.002).
 - [ ] **Pre-register** the live variant you intend (size 0.2, `max_open`,

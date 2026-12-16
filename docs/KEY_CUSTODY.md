@@ -27,6 +27,24 @@ things that do, in order:
 the interactive prompt; a service that cannot prompt should get the password
 from a secret store, not from a world-readable file.
 
+## Status
+
+- **2026-12-16: encrypted envelope active.** The VPS `.env` (`600`,
+  `mdev:mdev`) now has `SOLANA_PRIVATE_KEY=` blank and
+  `SOLANA_PRIVATE_KEY_ENC=v1:…` for wallet
+  `Ev4xcDiihHtLYwn72EncrKVAfwubHTsJqEFGcS53pZBY`. Round-trip decryption and
+  pubkey equality were verified in memory; a scan of the home and repo (outside
+  `.venv`, `.git`, `output`) found no other plaintext copy.
+- `SOLANA_KEY_PASSWORD` is **empty on the host** and the envelope password is
+  held only by the operator. Do not place it in the same `.env` as the
+  envelope. For live (still disabled, `LIVE_TRADING_ENABLED=0`), inject it
+  from an interactive prompt or a supervisor secret store at boot.
+- Remaining before live: dedicated non-login user/no sudo, host hardening
+  (SSH key-only, default-deny firewall, unattended upgrades), and eventually a
+  separate signer/MPC so the key does not have to exist on the VPS at all.
+  Paper mode does not read or decrypt the key, so the running lane is
+  unaffected by the password staying off-host.
+
 ## The host
 
 - SSH: key-only, password auth off, fail2ban.
