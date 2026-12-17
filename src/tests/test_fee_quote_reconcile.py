@@ -121,14 +121,16 @@ class FeeQuoteReconcileTests(unittest.TestCase):
         both = result["accounting"]["both_quotes_shadow"]
         self.assertEqual(both["n"], 2)
         self.assertAlmostEqual(both["pnl_sol"], 0.05 + (-0.10))
-        # Hybrid uses exit quote price over feed entry with the 1.25 % overlay.
-        hybrid_expected_1 = 0.2 * ((2.0) * 0.9875 / 1.0125 - 1.0)
-        hybrid_expected_2 = 0.2 * ((1.0) * 0.9875 / 1.0125 - 1.0)
+        # Hybrid uses exit quote price over feed entry; the exit quote already
+        # nets exit fees/impact, so only the entry side gets the paper overlay.
+        hybrid_expected_1 = 0.2 * (2.0 * 0.9875 - 1.0)
+        hybrid_expected_2 = 0.2 * (1.0 * 0.9875 - 1.0)
         hybrid = result["accounting"]["hybrid_feed_entry_jupiter_exit"]
         self.assertEqual(hybrid["n"], 2)
         self.assertAlmostEqual(
             hybrid["pnl_sol"], hybrid_expected_1 + hybrid_expected_2
         )
+        self.assertTrue(hybrid["exit_cost_already_in_quote"])
 
     def test_fee_tiers_and_foreign_pool_classification(self) -> None:
         trades = [
@@ -193,6 +195,64 @@ class FeeQuoteReconcileTests(unittest.TestCase):
         self.assertEqual(component["n"], 4)
         self.assertIn("not a wallet debit", component["label"])
 
+    def test_unknown_venues_are_not_given_noncanonical_fee(self) -> None:
+        trades = [
+            _trade("M1", 100.0, 0.0, fee=0.003),
+            _trade("M2", 100.0, 0.0, fee=0.003),
+            _trade("M3", 100.0, 0.0, fee=0.003),
+        ]
+        trades[0]["pool"] = "meteora-damm-v2"
+        trades[1].pop("pool")
+        trades[2]["pool_type"] = "non_canonical"
+        result = reconcile(trades, [])
+        tiers = result["fees"]["tier_counts"]
+        self.assertEqual(tiers["unknown_venue"], 1)
+        self.assertEqual(tiers["pool_unknown"], 1)
+        self.assertEqual(tiers["non_canonical"], 1)
+        # Unknown venues have no published PumpSwap expected fee tier.
+        self.assertEqual(result["fees"]["label_vs_tier"]["unknown"], 2)
+        self.assertEqual(result["fees"]["label_vs_tier"]["match"], 1)
+
+    def test_multihop_routes_report_every_hop(self) -> None:
+        trades = [_trade("M1", 100.0, 0.0), _trade("M2", 100.0, 0.0)]
+        quotes = [
+            {
+                **_quote("exit", "M1", out_amount=200_000_000, price_sol=1.0),
+                "route_plan": [
+                    {"label": "Pump.fun AMM", "amm": "FOREIGN"},
+                    {"label": "Pump.fun AMM", "amm": "POOL-A"},
+                ],
+            },
+            {
+                **_quote("exit", "M2", out_amount=200_000_000, price_sol=1.0),
+                "route_plan": [
+                    {"label": "Jupiter", "amm": "OTHER-1"},
+                    {"label": "OKX DEX Router", "amm": "OTHER-2"},
+                ],
+            },
+        ]
+        result = reconcile(trades, quotes)
+        prov = result["route_provenance"]
+        self.assertEqual(prov["multi_hop_trades"], 2)
+        self.assertEqual(prov["route_hop_counts"], {"2": 2})
+        self.assertEqual(
+            prov["route_hop_labels"],
+            {
+                "hop0:Jupiter": 1,
+                "hop0:Pump.fun AMM": 1,
+                "hop1:OKX DEX Router": 1,
+                "hop1:Pump.fun AMM": 1,
+            },
+        )
+        self.assertEqual(prov["route_plan_amms"]["FOREIGN"], 1)
+        self.assertEqual(prov["route_plan_amms"]["POOL-A"], 1)
+        self.assertEqual(prov["route_plan_amms"]["OTHER-1"], 1)
+        self.assertEqual(prov["route_plan_amms"]["OTHER-2"], 1)
+        checks = prov["pool_checks"]
+        self.assertEqual(checks["route_includes_selected_with_others"], 1)
+        self.assertEqual(checks["route_foreign"], 1)
+        self.assertNotIn("route_matches_selected", checks)
+
     def test_missing_quote_is_counted_not_guessed(self) -> None:
         result = reconcile(
             [_trade("M1", 200.0, 0.01, fee=None)],
@@ -222,7 +282,19 @@ class FeeQuoteReconcileTests(unittest.TestCase):
         self.assertEqual(
             _table_label("pump-amm", 1469.9), "canonical_420_1470"
         )
-        self.assertEqual(_table_label("meteora-damm-v2", 10.0), "non_canonical")
+        self.assertEqual(
+            _table_label("meteora-damm-v2", 10.0), "unknown_venue"
+        )
+        self.assertEqual(_table_label(None, 10.0), "pool_unknown")
+        self.assertEqual(_table_label("", 10.0), "pool_unknown")
+        self.assertEqual(
+            _table_label("pump-amm", 100.0, pool_type="non_canonical"),
+            "non_canonical",
+        )
+        self.assertEqual(
+            _table_label("pump-amm", 100.0, pool_type="weird"),
+            "unknown_venue",
+        )
         self.assertEqual(_table_label("pump-amm", None), "canonical_mcap_unknown")
 
     def test_cli_prints_accounting(self) -> None:

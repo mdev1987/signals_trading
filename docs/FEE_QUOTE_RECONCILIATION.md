@@ -18,7 +18,7 @@ removes.
 |---|---|---:|---:|---:|
 | `trades.jsonl pnl_sol` | feed entry print → feed exit print | flat **1.25 %/side overlay** on top of prints; no measured pool fee, impact, priority or rent | **+3.0554 SOL** (PF 1.53) | **+1.9688 SOL** (PF 1.66) |
 | `quotes.jsonl quote_pnl_sol` | entry quote tokens → exit quote `out_amount` | AMM pool fee and both price impacts **already inside** the quote amounts; **no second fee** is subtracted | **+26.1257 SOL** (PF 5.99) | **+13.0712 SOL** (PF 5.86) |
-| hybrid feed-entry / Jupiter-exit | feed entry print → exit quote `price_sol`, paper overlay applied | paper 1.25 %/side plus exit quote price; entry is still the feed print | **+1.3005 SOL** (PF 1.20) | **+1.1062 SOL** (PF 1.34) |
+| hybrid feed-entry / Jupiter-exit | feed entry print → exit quote `price_sol` | exit quote already nets sell fees/impact; **only the entry side** gets the 1.25 % paper overlay | **+2.8317 SOL** (PF 1.49) | **+1.8701 SOL** (PF 1.63) |
 | direct reserve component | direct snapshot constant-product buy + sell at 0.2 SOL | pool fee + price impact only; **no** platform fee, route, priority, slippage, or wallet debit | 605 rows, mean return −2.46 % | — |
 
 Read each label literally:
@@ -28,21 +28,28 @@ Read each label literally:
   entry well below the feed print on a different moment and often a different
   route. `src/fee_quote_reconcile.py` reproduces the exact checkpoint value
   (+13.0712, rounded to +13.1).
-* The **+1.1062 SOL** first-300 read keeps the paper entry at the feed print and
-  marks the exit at the Jupiter exit quote with the paper overlay. It is a
-  hybrid read, not an executable PnL result. The exact checkpoint value is
-  reproduced (+1.106245).
+* The **+1.8701 SOL** first-300 read keeps the paper entry at the feed print and
+  marks the exit at the Jupiter exit quote. Because the exit quote output
+  already nets the sell fee and price impact, only the **entry side** receives
+  the paper overlay: `N × ((exit_quote_px / entry_px) × (1 − f_entry) − 1)`.
+  It is still a hybrid read, not an executable PnL result. The earlier
+  `+1.3005 / +1.1062 SOL` hybrid figures applied the paper overlay to both
+  sides of a sell quote that was already net, double-counting exit cost; they
+  are superseded by `+2.8317 / +1.8701 SOL` and must not be used.
 * The **+1.9688 / +3.0554 SOL** fee-mark ledger is the paper PnL: feed marks with
   a flat 1.25 %/side overlay. It is not a quote-marked result.
-* The exit quote already embeds the pool fee and impact, so subtracting 1.25 %
-  again from `quote_pnl_sol` would double-count. The flat overlay is only for
-  feed-print marks.
+* Both quote-based estimators already include route fees and impact in their
+  output amounts/prices. Subtracting 1.25 % again from `quote_pnl_sol` or from
+  the exit-price side of the hybrid would double-count exit cost. The flat
+  fee overlay belongs only to feed-print marks (and to the feed-entry side of
+  the hybrid).
 
 The joint decimal coefficients confirm the definitions: `pnl_sol` matches
 `0.2 × ((1 + return_pct) × 0.9875 / 1.0125 − 1)` on every trade;
 `quote_pnl_sol` matches `out_amount / 1e9 − notional` on every recorded row and
 is reconstructed from `out_amount` for the 215 older rows that predate the
-field.
+field. The hybrid matches `0.2 × ((exit_quote_px / entry_px) × 0.9875 − 1)` per
+row.
 
 ## 2. Why the fee documents disagree
 
@@ -111,9 +118,10 @@ The parent `directentry` run predates pool-locked capture. Its `direct` block
 stores `fee_rate` = `solRouteFeeRate` and a snapshot keyed only by mint, so a
 snapshot can be overwritten by a different pool for the same mint. The observed
 `fee_rate` distribution on its 606 round trips is therefore contaminated:
-0.012 (396), 0.003 (63), 0.0125 (46), 0.0115 (42), and a long tail, with only
-138/606 matching the published mcap tier within 0.05 pp. That mismatch is a
-**provenance failure**, not evidence that those pools charged the odd rates.
+0.012 (381), 0.003 (64), 0.0125 (61), 0.0115 (38), 1 missing, and a long tail;
+only 138/606 match the published mcap tier within 0.05 pp (467 mismatch, 1
+unknown). That mismatch is a **provenance failure**, not evidence that those
+pools charged the odd rates.
 
 The new lane code fixes the provenance path:
 
@@ -126,13 +134,18 @@ The new lane code fixes the provenance path:
   only accept prints/snapshots matching the selected pool ID, and persist
   foreign/unknown print counts.
 
-`src/fee_quote_reconcile.py` classifies each trade by selected pool, mcap tier,
-observed tier label, route-plan hop (`route_plan[].amm` vs selected pool) and
-direct-snapshot pool (`direct.pool_id` vs selected pool), and reports any
-foreign/unknown counts. Route-plan labels on the parent include `Pump.fun AMM`
-(562), `DFlow JIT Router` (34), `OKX DEX Router` (8) and `Pump.fun` (2); a route
-can therefore be a different venue than the selected pool and cannot be assumed
-to charge the selected pool's fee tier.
+`src/fee_quote_reconcile.py` classifies each trade by selected pool, pool type,
+mcap tier, observed tier label, every route-plan hop (`route_plan[].amm` vs
+selected pool) and direct-snapshot pool (`direct.pool_id` vs selected pool), and
+reports any foreign/unknown counts. A missing or non-`pump-amm` venue is
+classified `unknown_venue` / `pool_unknown`, never automatically assigned
+PumpSwap's 0.30 % non-canonical tier; only an explicit `non_canonical` pool type
+gets that tier. Multi-hop routes report every hop's label and AMM, and a route
+that touches the selected pool among other venues is separated from a
+selected-pool-only route. Route-plan labels on the parent include `Pump.fun AMM`
+(562), `DFlow JIT Router` (34), `OKX DEX Router` (8) and `Pump.fun` (2), all
+single-hop on this cohort; a route can therefore be a different venue than the
+selected pool and cannot be assumed to charge the selected pool's fee tier.
 
 ## 5. Required cost classification before any cost is called final
 
@@ -167,5 +180,7 @@ env PYTHONPATH=src .venv/bin/python src/fee_quote_reconcile.py \
 ```
 
 On the local export of that run, `--first 300` prints feed mark +1.9688 SOL,
-both-quotes shadow +13.0712 SOL and hybrid +1.1062 SOL, matching
-`V8_DIRECTENTRY_CHECKPOINT_300.md` to the displayed precision.
+both-quotes shadow +13.0712 SOL and corrected hybrid +1.8701 SOL; all 606 closes
+give feed +3.0554 SOL, both-quotes +26.1257 SOL and corrected hybrid +2.8317
+SOL. The old +1.1062 SOL hybrid figure in `V8_DIRECTENTRY_CHECKPOINT_300.md`
+used the double-counting symmetric formula and is superseded.

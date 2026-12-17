@@ -19,13 +19,17 @@ on the parent rows. Every row and summary therefore carries:
 }
 ```
 
-Rules implemented:
+**Mark provenance is an explicit input** (`mark_provenance`: `unfiltered`,
+`pool_locked`, or `both`; the CLI default is `both`). Every row is tagged with
+`mark_provenance`, and summaries live in separate `views.unfiltered` and
+`views.pool_locked` blocks that are never merged:
 
-| rule | data needed | evaluation |
+| provenance / rule | data needed | evaluation |
 |---|---|---|
-| `horizon_parent_baseline` | parent `trades.jsonl` | exact copy of the parent row, marked `evaluated_copy_of_parent` |
-| `hard_stop` | `marks.jsonl` (`min_px` / `min_ret`) or ordered mark points | if ordered points exist, first mark crossing the stop; otherwise threshold bound from `min_ret`/`min_px`, explicitly labelled `threshold_bound_from_min_ret` |
-| `ratchet` | ordered mark points (`marks`/`points`/`path`) | after `activation_ret`, first mark at or below `peak × (1 − giveback)`; unavailable without ordered marks, labelled `unavailable_needs_ordered_mark_path` |
+| `unfiltered` baseline `horizon_parent_baseline` | parent `trades.jsonl` | exact copy of the parent row, marked `evaluated_copy_of_parent` |
+| `pool_locked` baseline `horizon_pool_locked_baseline` | trade `migration_pool_id`, `entry_pool_locked`, `shadow_locked_status` / `shadow_locked_exit_px` | selected-pool entry/exit marks; unavailable when entry or locked status is missing/foreign |
+| `hard_stop` (both views) | ordered points or `marks.jsonl` min range | unfiltered uses `min_px`/`min_ret` and parent exit; pool-locked uses only `shadow_locked_min_px`/ordered locked points and the selected-pool exit, failing closed without locked provenance |
+| `ratchet` (both views) | ordered mark points (`marks`/`points`/`path` for unfiltered; locked ordered keys for pool-locked) | after `activation_ret`, first mark at or below `peak × (1 − giveback)`; unavailable without ordered marks |
 
 Rows are written to a caller-supplied `--out` path, never into the run directory
 by default. Example:
@@ -43,6 +47,11 @@ high. The summary carries the warning in machine-readable form, and rows record
 the parent trade key and parent PnL so every shadow result remains linked to the
 parent sample.
 
+**Scope limit:** this is a post-close counterfactual ledger over closed parent
+trades. It is not yet a full prospective shadow engine for rejected entry
+candidates or live pool-health events; those capabilities require a separate
+prospective design and run-dir contract.
+
 ## 2. Sequential / power report (`src/power_gate.py`)
 
 The minimum meaningful effect (MME) must be passed explicitly and comes from a
@@ -52,17 +61,36 @@ pre-registered criterion:
 env PYTHONPATH=src .venv/bin/python src/power_gate.py \
     --run-dir output/paper/stream_migrate_v8_nocap_20261216 \
     --mme-sol 0.005 --planned-n 300 --block-key day --json
+
+# sample-size planner (no trades file needed)
+env PYTHONPATH=src .venv/bin/python src/power_gate.py \
+    --mme-sol 0.005 --plan-sigma-sol 0.05 --plan-power 0.80 \
+    --plan-design-effect 1.5 --json
 ```
 
 Behavior:
 
 * missing/non-finite `--mme-sol` fails closed (exit code 2); the MME is never
   derived from the sample mean;
+* the pre-registration **sample-size planner** is a separate function
+  `plan_sample_size()` / `--plan-sigma-sol` mode:
+  `planned_n = ceil(design_effect * ((z_alpha + z_power) * sigma / delta)^2)`
+  with explicit sigma, MME, `--plan-power`, one/two-sided alpha and a
+  `--plan-design-effect >= 1` for trade dependence (e.g. clustered blocks
+  `1 + (m - 1) * ICC`); it also reports the simple `(2 sigma / delta)^2`
+  reference without using the observed sample mean;
 * uncertainty resamples **whole day blocks** (or `regime` / `day_regime`
   blocks) with a fixed seed, reporting block-bootstrap SE, 90 % and 95 % mean
   CIs and each block's contribution;
 * fewer than two blocks marks `blocked_uncertainty_valid: false` and withholds
   the sequential statistic instead of pretending trades are independent;
+* two blocks through 9 blocks are explicitly **preliminary**
+  (`blocked_inference_quality: preliminary_low_block_count`,
+  `blocked_uncertainty_preliminary: true`,
+  `blocked_uncertainty_reliable_for_consequential_decisions: false`) with
+  `minimum_reliable_blocks = 10`; two blocks technically identify a
+  between-block variance but are not stable cluster-bootstrap inference for a
+  consequential decision;
 * the sequential statistic is
   `z_vs_mme = (mean_pnl − mme) / blocked_se` with an O'Brien-Fleming-shaped
   monitoring boundary `z_alpha / sqrt(min(n / planned_n, 1))`; status reports

@@ -60,6 +60,7 @@ class ShadowRuleTests(unittest.TestCase):
             trades,
             marks,
             parent_stream_id="parent-1",
+            mark_provenance="unfiltered",
             stops=(0.25,),
             ratchets=((0.25, 0.20),),
         )
@@ -76,7 +77,7 @@ class ShadowRuleTests(unittest.TestCase):
         for row in rows:
             by_rule.setdefault(row["rule"], []).append(row)
         self.assertEqual(len(by_rule["horizon_parent_baseline"]), 3)
-        baseline_summary = summary["rules"]["horizon_parent_baseline"]
+        baseline_summary = summary["views"]["unfiltered"]["rules"]["horizon_parent_baseline"]
         self.assertEqual(baseline_summary["n_evaluated"], 3)
         self.assertAlmostEqual(
             baseline_summary["shadow_pnl_sol"],
@@ -122,7 +123,7 @@ class ShadowRuleTests(unittest.TestCase):
             "unavailable_needs_ordered_mark_path",
         )
 
-        stop_summary = summary["rules"]["hard_stop:stop_pct=0.25"]
+        stop_summary = summary["views"]["unfiltered"]["rules"]["hard_stop:stop_pct=0.25"]
         self.assertEqual(stop_summary["n_rows"], 3)
         self.assertEqual(stop_summary["n_evaluated"], 2)
         self.assertEqual(
@@ -145,16 +146,173 @@ class ShadowRuleTests(unittest.TestCase):
             trades,
             marks,
             parent_stream_id="p",
+            mark_provenance="unfiltered",
             stops=(0.25,),
             ratchets=(),
         )
         stop = next(r for r in rows if r["rule"] == "hard_stop")
         self.assertEqual(stop["exit_reason"], "stop")
         self.assertLess(stop["delta_vs_parent_sol"], 0.0)
-        block = summary["rules"]["hard_stop:stop_pct=0.25"]
+        block = summary["views"]["unfiltered"]["rules"]["hard_stop:stop_pct=0.25"]
         self.assertAlmostEqual(
             block["delta_vs_parent_sol"], stop["delta_vs_parent_sol"]
         )
+
+    def test_pool_locked_view_is_separate_and_fails_closed(self) -> None:
+        trades = [_trade("M1", 1.0, 2.0), _trade("M2", 1.0, 1.0)]
+        # M1's unfiltered mark dipped to 0.5 on a foreign print; the selected
+        # pool only dipped to 0.9. M2's entry was not pool-locked.
+        trades[0].update(
+            {
+                "migration_pool_id": "POOL-A",
+                "entry_pool_locked": True,
+                "shadow_locked_status": "ok",
+                "shadow_locked_exit_px": 1.8,
+            }
+        )
+        trades[1].update(
+            {
+                "migration_pool_id": "POOL-A",
+                "entry_pool_locked": False,
+                "shadow_locked_status": "foreign_entry_print",
+                "shadow_locked_exit_px": None,
+            }
+        )
+        marks = [
+            {
+                "mint": "M1",
+                "entry_ts": 1000,
+                "min_px": 0.5,
+                "min_ret": -0.5,
+                "max_px": 2.0,
+                "shadow_locked_min_px": 0.9,
+                "shadow_locked_max_px": 1.9,
+                "shadow_locked_marks_n": 2,
+            },
+            {
+                "mint": "M2",
+                "entry_ts": 1000,
+                "min_px": 0.2,
+                "min_ret": -0.8,
+                "max_px": 1.0,
+                "shadow_locked_min_px": None,
+                "shadow_locked_max_px": None,
+                "shadow_locked_marks_n": 0,
+            },
+        ]
+        rows, summary = record_shadows(
+            trades,
+            marks,
+            parent_stream_id="parent-locked",
+            mark_provenance="both",
+            stops=(0.25,),
+            ratchets=(),
+        )
+        self.assertEqual(
+            set(summary["views"]), {"unfiltered", "pool_locked"}
+        )
+        self.assertNotIn("rules", summary)
+        self.assertTrue(all(r["mark_provenance"] in summary["views"] for r in rows))
+        self.assertEqual(
+            {r["mark_provenance"] for r in rows},
+            {"unfiltered", "pool_locked"},
+        )
+        # Unfiltered sees the foreign wick and triggers the stop.
+        unfiltered_stops = {
+            r["parent_trade_key"]: r
+            for r in rows
+            if r["mark_provenance"] == "unfiltered"
+            and r["rule"] == "hard_stop"
+        }
+        self.assertEqual(unfiltered_stops["M1|1000"]["exit_reason"], "stop")
+        self.assertEqual(unfiltered_stops["M1|1000"]["exit_px"], 0.75)
+        # Pool-locked M1 does not stop (0.9 > 0.75 threshold) and keeps its
+        # selected-pool exit, not the unfiltered recorded exit.
+        locked_stops = {
+            r["parent_trade_key"]: r
+            for r in rows
+            if r["mark_provenance"] == "pool_locked"
+            and r["rule"] == "hard_stop"
+        }
+        m1 = locked_stops["M1|1000"]
+        self.assertEqual(m1["status"], "evaluated")
+        self.assertEqual(m1["exit_reason"], "horizon")
+        self.assertEqual(m1["exit_px"], 1.8)
+        _, expected = trade_return(
+            1.0, 1.8, fee=0.0125, notional_sol=0.2
+        )
+        self.assertAlmostEqual(m1["shadow_pnl_sol"], expected)
+        # Unlocked M2 is rejected in the locked view rather than borrowing the
+        # unfiltered mark or exit.
+        m2 = locked_stops["M2|1000"]
+        self.assertEqual(
+            m2["status"], "unavailable_not_pool_locked_entry"
+        )
+        self.assertIsNone(m2["shadow_pnl_sol"])
+        # Separate summaries retain their own evaluated counts and baseline.
+        unfiltered_rules = summary["views"]["unfiltered"]["rules"]
+        locked_rules = summary["views"]["pool_locked"]["rules"]
+        self.assertEqual(
+            locked_rules["hard_stop:stop_pct=0.25"]["n_evaluated"], 1
+        )
+        self.assertEqual(
+            locked_rules["hard_stop:stop_pct=0.25"]["status_counts"],
+            {
+                "evaluated": 1,
+                "unavailable_not_pool_locked_entry": 1,
+            },
+        )
+        self.assertIn(
+            "horizon_parent_baseline", unfiltered_rules
+        )
+        self.assertNotIn(
+            "horizon_pool_locked_baseline", unfiltered_rules
+        )
+        self.assertIn(
+            "horizon_pool_locked_baseline", locked_rules
+        )
+        self.assertNotIn(
+            "horizon_parent_baseline", locked_rules
+        )
+        self.assertEqual(
+            set(unfiltered_stops), {"M1|1000", "M2|1000"}
+        )
+
+    def test_pool_locked_hard_stop_uses_only_locked_min_mark(self) -> None:
+        trades = [_trade("M1", 1.0, 1.0)]
+        trades[0].update(
+            {
+                "migration_pool_id": "POOL-A",
+                "entry_pool_locked": True,
+                "shadow_locked_status": "ok",
+                "shadow_locked_exit_px": 1.2,
+            }
+        )
+        marks = [
+            {
+                "mint": "M1",
+                "entry_ts": 1000,
+                "min_px": 0.99,
+                "shadow_locked_min_px": 0.6,
+                "shadow_locked_max_px": 1.1,
+            }
+        ]
+        rows, _ = record_shadows(
+            trades,
+            marks,
+            parent_stream_id="parent-locked",
+            mark_provenance="pool_locked",
+            stops=(0.25,),
+            ratchets=(),
+        )
+        stop = next(r for r in rows if r["rule"] == "hard_stop")
+        self.assertEqual(stop["exit_reason"], "stop")
+        self.assertEqual(stop["exit_px"], 0.75)
+        self.assertEqual(
+            stop["detail"]["exit_price_source"],
+            "pool_locked_threshold_bound_from_shadow_locked_min_px",
+        )
+        self.assertTrue(stop["detail"]["approximation"])
 
 
 if __name__ == "__main__":

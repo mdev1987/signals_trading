@@ -14,8 +14,12 @@ Two rules are provided, matching the pre-registered screen questions:
 * ``ratchet`` — after reaching ``activation_ret``, exit on a ``giveback``
   fraction from the peak mark.
 
-The lane's ``marks.jsonl`` records only the min/max mark range. A hard stop can
-be bounded from ``min_px`` / ``min_ret`` (recorded with an explicit
+The lane's ``marks.jsonl`` records only the min/max mark range. Mark provenance
+is an explicit input: ``unfiltered`` uses the primary ``min_px``/``min_ret`` and
+parent exit fields, while ``pool_locked`` uses only the selected-pool
+``shadow_locked_*`` fields and fails closed when entry or mark provenance is
+missing. The two views are reported separately and must not be merged. A hard
+stop can be bounded from the min mark (recorded with an explicit
 ``threshold_bound`` source). A ratchet needs the order of marks and is marked
 unavailable unless ordered mark points are supplied. Nothing here writes into a
 run directory unless the caller explicitly asks for an output path.
@@ -123,6 +127,7 @@ def _shadow_row(
     trade: dict[str, Any],
     *,
     parent_stream_id: str,
+    mark_provenance: str,
     rule: str,
     parameter: dict[str, Any],
     pnl_sol: float | None,
@@ -139,6 +144,7 @@ def _shadow_row(
         "parent_trade_key": (
             f"{key[0]}|{key[1]}" if key is not None else None
         ),
+        "mark_provenance": mark_provenance,
         "rule": rule,
         "parameter": parameter,
         "same_parent_stream": True,
@@ -162,59 +168,220 @@ def _shadow_row(
     return row
 
 
-def record_shadows(
-    trades: Sequence[dict[str, Any]],
-    marks: Sequence[dict[str, Any]],
+def _locked_entry_reason(trade: dict[str, Any]) -> str | None:
+    if not str(trade.get("migration_pool_id") or "").strip():
+        return "unavailable_missing_migration_pool_id"
+    if trade.get("entry_pool_locked") is not True:
+        if trade.get("entry_pool_locked") is False:
+            return "unavailable_not_pool_locked_entry"
+        return "unavailable_unknown_entry_pool_lock"
+    return None
+
+
+def _locked_exit(trade: dict[str, Any]) -> tuple[str, float | None]:
+    """Return ``(status, exit_px)`` from the trade's pool-locked shadow.
+
+    ``write_off`` is a valid selected-pool outcome with no usable mark (the
+    price is written to zero). Anything else is unavailable and must not fall
+    back to the unfiltered recorded exit.
+    """
+    status = str(trade.get("shadow_locked_status") or "")
+    if status == "write_off":
+        return "write_off", None
+    if status == "ok":
+        px = _float(trade.get("shadow_locked_exit_px"))
+        if px is not None and px > 0:
+            return "ok", px
+        return "unavailable_missing_pool_locked_exit_px", None
+    if status:
+        return f"unavailable_{status}", None
+    return "unavailable_missing_pool_locked_status", None
+
+
+def _locked_ordered_points(
+    mark: dict[str, Any] | None,
+) -> list[tuple[int, float]] | None:
+    if mark is None:
+        return None
+    for key in (
+        "shadow_locked_marks",
+        "pool_locked_marks",
+        "locked_marks",
+        "shadow_locked_points",
+        "locked_points",
+        "shadow_locked_path",
+        "locked_path",
+    ):
+        raw = mark.get(key)
+        if not isinstance(raw, list):
+            continue
+        points: list[tuple[int, float]] = []
+        for item in raw:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                ts = _int(item[0])
+                px = _float(item[1])
+            elif isinstance(item, dict):
+                ts = _int(item.get("ts", item.get("timestamp")))
+                px = _float(item.get("px", item.get("price_sol")))
+            else:
+                continue
+            if ts is not None and px is not None and px > 0:
+                points.append((ts, px))
+        if points:
+            points.sort(key=lambda point: point[0])
+            return points
+    return None
+
+
+def _unavailable(
+    trade: dict[str, Any],
     *,
     parent_stream_id: str,
-    stops: Sequence[float] = (0.15, 0.25, 0.35),
-    ratchets: Sequence[tuple[float, float]] = ((0.25, 0.20),),
-    fee: float = DEFAULT_FEE,
-    notional_sol: float = DEFAULT_NOTIONAL_SOL,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    mark_index = _mark_index(marks)
-    rows: list[dict[str, Any]] = []
+    mark_provenance: str,
+    rule: str,
+    parameter: dict[str, Any],
+    status: str,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return _shadow_row(
+        trade,
+        parent_stream_id=parent_stream_id,
+        mark_provenance=mark_provenance,
+        rule=rule,
+        parameter=parameter,
+        pnl_sol=None,
+        exit_reason="unavailable",
+        exit_px=None,
+        status=status,
+        detail=detail,
+    )
 
-    # Baseline: parent itself, explicitly not a new sample.
+
+def _baseline_rows(
+    trades: Sequence[dict[str, Any]],
+    *,
+    parent_stream_id: str,
+    mark_provenance: str,
+    fee: float,
+    notional_sol: float,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
     for trade in trades:
-        parent_pnl = _float(trade.get("pnl_sol"))
+        if mark_provenance == "unfiltered":
+            parent_pnl = _float(trade.get("pnl_sol"))
+            rows.append(
+                _shadow_row(
+                    trade,
+                    parent_stream_id=parent_stream_id,
+                    mark_provenance="unfiltered",
+                    rule="horizon_parent_baseline",
+                    parameter={},
+                    pnl_sol=parent_pnl,
+                    exit_reason=str(trade.get("exit_reason") or "horizon"),
+                    exit_px=_float(trade.get("exit_px")),
+                    status="evaluated_copy_of_parent",
+                    detail={"copy_of_parent": True},
+                )
+            )
+            continue
+        reason = _locked_entry_reason(trade)
+        entry_px = _float(trade.get("entry_px")) or 0.0
+        if reason is not None or entry_px <= 0:
+            rows.append(
+                _unavailable(
+                    trade,
+                    parent_stream_id=parent_stream_id,
+                    mark_provenance="pool_locked",
+                    rule="horizon_pool_locked_baseline",
+                    parameter={},
+                    status=reason or "unavailable_invalid_entry_px",
+                )
+            )
+            continue
+        exit_status, locked_exit_px = _locked_exit(trade)
+        if exit_status not in ("ok", "write_off"):
+            rows.append(
+                _unavailable(
+                    trade,
+                    parent_stream_id=parent_stream_id,
+                    mark_provenance="pool_locked",
+                    rule="horizon_pool_locked_baseline",
+                    parameter={},
+                    status=exit_status,
+                )
+            )
+            continue
+        _, pnl = trade_return(
+            entry_px, locked_exit_px, fee=fee, notional_sol=notional_sol
+        )
         rows.append(
             _shadow_row(
                 trade,
                 parent_stream_id=parent_stream_id,
-                rule="horizon_parent_baseline",
+                mark_provenance="pool_locked",
+                rule="horizon_pool_locked_baseline",
                 parameter={},
-                pnl_sol=parent_pnl,
+                pnl_sol=pnl,
                 exit_reason=str(trade.get("exit_reason") or "horizon"),
-                exit_px=_float(trade.get("exit_px")),
-                status="evaluated_copy_of_parent",
-                detail={"copy_of_parent": True},
+                exit_px=locked_exit_px,
+                status="evaluated_pool_locked_baseline",
+                detail={"locked_exit_status": exit_status},
             )
         )
+    return rows
 
+
+def _hard_stop_rows(
+    trades: Sequence[dict[str, Any]],
+    mark_index: dict[tuple[str, int], dict[str, Any]],
+    *,
+    parent_stream_id: str,
+    mark_provenance: str,
+    stops: Sequence[float],
+    fee: float,
+    notional_sol: float,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    locked = mark_provenance == "pool_locked"
     for stop_pct in stops:
         parameter = {"stop_pct": float(stop_pct)}
         for trade in trades:
             key = _key(trade)
             mark = mark_index.get(key) if key is not None else None
             entry_px = _float(trade.get("entry_px")) or 0.0
+            if locked:
+                reason = _locked_entry_reason(trade)
+                if reason is not None:
+                    rows.append(
+                        _unavailable(
+                            trade,
+                            parent_stream_id=parent_stream_id,
+                            mark_provenance=mark_provenance,
+                            rule="hard_stop",
+                            parameter=parameter,
+                            status=reason,
+                        )
+                    )
+                    continue
             if mark is None or entry_px <= 0:
                 rows.append(
-                    _shadow_row(
+                    _unavailable(
                         trade,
                         parent_stream_id=parent_stream_id,
+                        mark_provenance=mark_provenance,
                         rule="hard_stop",
                         parameter=parameter,
-                        pnl_sol=None,
-                        exit_reason="unavailable",
-                        exit_px=None,
                         status="unavailable_missing_mark",
                     )
                 )
                 continue
             entry_ts = _int(trade.get("entry_ts"))
             exit_ts = _int(trade.get("exit_ts"))
-            points = _ordered_points(mark)
+            points = (
+                _locked_ordered_points(mark)
+                if locked
+                else _ordered_points(mark)
+            )
             stopped_px: float | None = None
             exit_reason = "parent_exit"
             source = "parent_exit"
@@ -227,8 +394,31 @@ def record_shadows(
                     if px / entry_px - 1.0 <= -stop_pct:
                         stopped_px = px
                         exit_reason = "stop"
-                        source = "ordered_mark_first_cross"
+                        source = (
+                            "ordered_pool_locked_mark_first_cross"
+                            if locked
+                            else "ordered_mark_first_cross"
+                        )
                         break
+            elif locked:
+                min_px = _float(mark.get("shadow_locked_min_px"))
+                if min_px is None:
+                    rows.append(
+                        _unavailable(
+                            trade,
+                            parent_stream_id=parent_stream_id,
+                            mark_provenance=mark_provenance,
+                            rule="hard_stop",
+                            parameter=parameter,
+                            status="unavailable_missing_pool_locked_mark",
+                        )
+                    )
+                    continue
+                min_ret = min_px / entry_px - 1.0
+                if min_ret <= -stop_pct:
+                    stopped_px = entry_px * (1.0 - stop_pct)
+                    exit_reason = "stop"
+                    source = "pool_locked_threshold_bound_from_shadow_locked_min_px"
             else:
                 min_px = _float(mark.get("min_px"))
                 min_ret = _float(mark.get("min_ret"))
@@ -251,6 +441,7 @@ def record_shadows(
                     _shadow_row(
                         trade,
                         parent_stream_id=parent_stream_id,
+                        mark_provenance=mark_provenance,
                         rule="hard_stop",
                         parameter=parameter,
                         pnl_sol=pnl,
@@ -261,33 +452,78 @@ def record_shadows(
                             "exit_price_source": source,
                             "return_pct": ret,
                             "approximation": (
-                                source != "ordered_mark_first_cross"
+                                source
+                                != (
+                                    "ordered_pool_locked_mark_first_cross"
+                                    if locked
+                                    else "ordered_mark_first_cross"
+                                )
                             ),
                         },
                     )
                 )
-            else:
-                exit_px = _float(trade.get("exit_px"))
-                ret, pnl = trade_return(
-                    entry_px, exit_px, fee=fee, notional_sol=notional_sol
-                )
-                rows.append(
-                    _shadow_row(
-                        trade,
-                        parent_stream_id=parent_stream_id,
-                        rule="hard_stop",
-                        parameter=parameter,
-                        pnl_sol=pnl,
-                        exit_reason=str(trade.get("exit_reason") or "horizon"),
-                        exit_px=exit_px,
-                        status="evaluated",
-                        detail={
-                            "exit_price_source": "parent_exit_not_stopped",
-                            "return_pct": ret,
-                        },
+                continue
+            if locked:
+                exit_status, exit_px = _locked_exit(trade)
+                if exit_status not in ("ok", "write_off"):
+                    rows.append(
+                        _unavailable(
+                            trade,
+                            parent_stream_id=parent_stream_id,
+                            mark_provenance=mark_provenance,
+                            rule="hard_stop",
+                            parameter=parameter,
+                            status=exit_status,
+                        )
                     )
+                    continue
+            else:
+                exit_status = "ok"
+                exit_px = _float(trade.get("exit_px"))
+            ret, pnl = trade_return(
+                entry_px, exit_px, fee=fee, notional_sol=notional_sol
+            )
+            rows.append(
+                _shadow_row(
+                    trade,
+                    parent_stream_id=parent_stream_id,
+                    mark_provenance=mark_provenance,
+                    rule="hard_stop",
+                    parameter=parameter,
+                    pnl_sol=pnl,
+                    exit_reason=str(trade.get("exit_reason") or "horizon"),
+                    exit_px=exit_px,
+                    status="evaluated",
+                    detail={
+                        "exit_price_source": (
+                            "pool_locked_parent_exit_not_stopped"
+                            if locked
+                            else "parent_exit_not_stopped"
+                        ),
+                        "return_pct": ret,
+                        **(
+                            {"locked_exit_status": exit_status}
+                            if locked
+                            else {}
+                        ),
+                    },
                 )
+            )
+    return rows
 
+
+def _ratchet_rows(
+    trades: Sequence[dict[str, Any]],
+    mark_index: dict[tuple[str, int], dict[str, Any]],
+    *,
+    parent_stream_id: str,
+    mark_provenance: str,
+    ratchets: Sequence[tuple[float, float]],
+    fee: float,
+    notional_sol: float,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    locked = mark_provenance == "pool_locked"
     for activation_ret, giveback in ratchets:
         parameter = {
             "activation_ret": float(activation_ret),
@@ -297,17 +533,33 @@ def record_shadows(
             key = _key(trade)
             mark = mark_index.get(key) if key is not None else None
             entry_px = _float(trade.get("entry_px")) or 0.0
-            points = _ordered_points(mark) if mark is not None else None
+            if locked:
+                reason = _locked_entry_reason(trade)
+                if reason is not None:
+                    rows.append(
+                        _unavailable(
+                            trade,
+                            parent_stream_id=parent_stream_id,
+                            mark_provenance=mark_provenance,
+                            rule="ratchet",
+                            parameter=parameter,
+                            status=reason,
+                        )
+                    )
+                    continue
+            points = (
+                _locked_ordered_points(mark)
+                if locked
+                else (_ordered_points(mark) if mark is not None else None)
+            )
             if mark is None or entry_px <= 0 or not points:
                 rows.append(
-                    _shadow_row(
+                    _unavailable(
                         trade,
                         parent_stream_id=parent_stream_id,
+                        mark_provenance=mark_provenance,
                         rule="ratchet",
                         parameter=parameter,
-                        pnl_sol=None,
-                        exit_reason="unavailable",
-                        exit_px=None,
                         status="unavailable_needs_ordered_mark_path",
                     )
                 )
@@ -316,7 +568,8 @@ def record_shadows(
             exit_ts = _int(trade.get("exit_ts"))
             peak_px = entry_px
             activated = False
-            exit_px = _float(trade.get("exit_px"))
+            triggered_px: float | None = None
+            exit_px: float | None = None
             exit_reason = str(trade.get("exit_reason") or "horizon")
             source = "parent_exit_not_triggered"
             for ts, px in points:
@@ -329,10 +582,35 @@ def record_shadows(
                 if peak_px / entry_px - 1.0 >= activation_ret:
                     activated = True
                 if activated and px <= peak_px * (1.0 - giveback):
-                    exit_px = px
+                    triggered_px = px
                     exit_reason = "ratchet"
-                    source = "ordered_mark_first_ratchet"
+                    source = (
+                        "ordered_pool_locked_mark_first_ratchet"
+                        if locked
+                        else "ordered_mark_first_ratchet"
+                    )
                     break
+            if triggered_px is not None:
+                exit_px = triggered_px
+                exit_status = "ok"
+            elif locked:
+                exit_status, exit_px = _locked_exit(trade)
+                if exit_status not in ("ok", "write_off"):
+                    rows.append(
+                        _unavailable(
+                            trade,
+                            parent_stream_id=parent_stream_id,
+                            mark_provenance=mark_provenance,
+                            rule="ratchet",
+                            parameter=parameter,
+                            status=exit_status,
+                        )
+                    )
+                    continue
+                source = "pool_locked_parent_exit_not_triggered"
+            else:
+                exit_status = "ok"
+                exit_px = _float(trade.get("exit_px"))
             ret, pnl = trade_return(
                 entry_px, exit_px, fee=fee, notional_sol=notional_sol
             )
@@ -340,6 +618,7 @@ def record_shadows(
                 _shadow_row(
                     trade,
                     parent_stream_id=parent_stream_id,
+                    mark_provenance=mark_provenance,
                     rule="ratchet",
                     parameter=parameter,
                     pnl_sol=pnl,
@@ -350,12 +629,15 @@ def record_shadows(
                         "exit_price_source": source,
                         "activated": activated,
                         "return_pct": ret,
+                        **(
+                            {"locked_exit_status": exit_status}
+                            if locked
+                            else {}
+                        ),
                     },
                 )
             )
-
-    summary = summarize_shadows(rows, parent_stream_id=parent_stream_id)
-    return rows, summary
+    return rows
 
 
 def _pf(pnls: list[float]) -> float | None:
@@ -364,8 +646,11 @@ def _pf(pnls: list[float]) -> float | None:
     return (gains / losses) if losses > 0 else None
 
 
-def summarize_shadows(
-    rows: Sequence[dict[str, Any]], *, parent_stream_id: str
+def _summarize_view(
+    rows: Sequence[dict[str, Any]],
+    *,
+    parent_stream_id: str,
+    mark_provenance: str,
 ) -> dict[str, Any]:
     by_rule: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
@@ -405,8 +690,90 @@ def summarize_shadows(
             ),
         }
     return {
+        "mark_provenance": mark_provenance,
+        "parent_stream_id": parent_stream_id,
+        "same_parent_stream": True,
+        "independent_sample": False,
+        "dependent_samples": True,
+        "in_sample_shadow": True,
+        "promotion_eligible": False,
+        "rules": rules,
+    }
+
+
+def record_shadows(
+    trades: Sequence[dict[str, Any]],
+    marks: Sequence[dict[str, Any]],
+    *,
+    parent_stream_id: str,
+    mark_provenance: str,
+    stops: Sequence[float] = (0.15, 0.25, 0.35),
+    ratchets: Sequence[tuple[float, float]] = ((0.25, 0.20),),
+    fee: float = DEFAULT_FEE,
+    notional_sol: float = DEFAULT_NOTIONAL_SOL,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build shadow rows for explicitly selected mark provenance.
+
+    ``mark_provenance`` is ``"unfiltered"``, ``"pool_locked"`` or ``"both"``.
+    The two views are never combined into one summary block: pool-locked rows
+    consume only selected-pool marks and fail closed when the entry or mark
+    provenance is missing.
+    """
+    if mark_provenance not in ("unfiltered", "pool_locked", "both"):
+        raise ValueError(
+            "mark_provenance must be unfiltered, pool_locked or both"
+        )
+    mark_index = _mark_index(marks)
+    views_requested = (
+        ("unfiltered", "pool_locked")
+        if mark_provenance == "both"
+        else (mark_provenance,)
+    )
+    rows: list[dict[str, Any]] = []
+    views: dict[str, Any] = {}
+    for view in views_requested:
+        view_rows: list[dict[str, Any]] = []
+        view_rows.extend(
+            _baseline_rows(
+                trades,
+                parent_stream_id=parent_stream_id,
+                mark_provenance=view,
+                fee=fee,
+                notional_sol=notional_sol,
+            )
+        )
+        view_rows.extend(
+            _hard_stop_rows(
+                trades,
+                mark_index,
+                parent_stream_id=parent_stream_id,
+                mark_provenance=view,
+                stops=stops,
+                fee=fee,
+                notional_sol=notional_sol,
+            )
+        )
+        view_rows.extend(
+            _ratchet_rows(
+                trades,
+                mark_index,
+                parent_stream_id=parent_stream_id,
+                mark_provenance=view,
+                ratchets=ratchets,
+                fee=fee,
+                notional_sol=notional_sol,
+            )
+        )
+        rows.extend(view_rows)
+        views[view] = _summarize_view(
+            view_rows,
+            parent_stream_id=parent_stream_id,
+            mark_provenance=view,
+        )
+    summary = {
         "record_kind": "counterfactual_shadow_summary",
         "parent_stream_id": parent_stream_id,
+        "requested_mark_provenance": mark_provenance,
         "same_parent_stream": True,
         "independent_sample": False,
         "dependent_samples": True,
@@ -414,10 +781,12 @@ def summarize_shadows(
         "promotion_eligible": False,
         "warning": (
             "shadow rules are recorded on the same parent stream, not an "
-            "independent sample; never promote from a high in-sample shadow PF"
+            "independent sample; never promote from a high in-sample shadow PF; "
+            "unfiltered and pool-locked views are separate and must not be merged"
         ),
-        "rules": rules,
+        "views": views,
     }
+    return rows, summary
 
 
 def _parse_ratchets(values: Sequence[str]) -> list[tuple[float, float]]:
@@ -442,6 +811,15 @@ def main(argv: list[str] | None = None) -> int:
         nargs="*",
         default=["0.25:0.20"],
         help="activation_ret:giveback fraction pairs",
+    )
+    parser.add_argument(
+        "--mark-provenance",
+        choices=("unfiltered", "pool_locked", "both"),
+        default="both",
+        help=(
+            "which mark provenance view to evaluate; unfiltered and "
+            "pool_locked are always kept in separate summary blocks"
+        ),
     )
     parser.add_argument("--fee", type=float, default=DEFAULT_FEE)
     parser.add_argument("--notional-sol", type=float, default=DEFAULT_NOTIONAL_SOL)
@@ -470,6 +848,7 @@ def main(argv: list[str] | None = None) -> int:
         trades,
         marks,
         parent_stream_id=parent_id,
+        mark_provenance=args.mark_provenance,
         stops=stops,
         ratchets=ratchets,
         fee=args.fee,
@@ -485,13 +864,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"parent stream {parent_id} trades={len(trades)} marks={len(marks)}")
         print("same_parent_stream=true independent_sample=false promotion_eligible=false")
-        for label, block in summary["rules"].items():
-            print(
-                f"{label:48s} eval={block['n_evaluated']}/{block['n_rows']} "
-                f"shadow_pnl={block['shadow_pnl_sol']:+.4f} "
-                f"PF={block['shadow_profit_factor']} "
-                f"delta={block['delta_vs_parent_sol']}"
-            )
+        for provenance, view in summary["views"].items():
+            print(f"[{provenance}]")
+            for label, block in view["rules"].items():
+                print(
+                    f"{label:48s} eval={block['n_evaluated']}/{block['n_rows']} "
+                    f"shadow_pnl={block['shadow_pnl_sol']:+.4f} "
+                    f"PF={block['shadow_profit_factor']} "
+                    f"delta={block['delta_vs_parent_sol']}"
+                )
     return 0
 
 

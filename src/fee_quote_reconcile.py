@@ -12,8 +12,9 @@ were measured on different cohorts:
 * ``quotes.jsonl quote_pnl_sol`` -- the entry-quote -> exit-quote round trip,
   where both AMM fees and price impacts are already inside the quote amounts
   (no second fee is subtracted);
-* the hybrid read in ``V8_DIRECTENTRY_CHECKPOINT_300.md`` -- feed entry print
-  marked at the recorded Jupiter exit quote, with the paper overlay;
+* the hybrid read -- feed entry print marked at the recorded Jupiter exit
+  quote, with only an explicit entry-side paper overlay because the exit quote
+  already includes exit fees and impact;
 * the both-quotes shadow -- entry quote tokens marked at the exit quote.
 
 This tool labels and sums each of those separately, classifies the selected
@@ -86,26 +87,38 @@ def _int(value: Any) -> int | None:
         return None
 
 
-def _table_label(pool: str | None, mcap_sol: float | None) -> str:
+def _table_label(
+    pool: str | None,
+    mcap_sol: float | None,
+    *,
+    pool_type: str | None = None,
+) -> str:
     """Classify a selected pool against pump.fun's published fee tiers.
 
-    Canonical SOL-quoted pools use 1.25 %/side below 420 SOL market cap and
-    1.20 %/side from 420 to below 1,470 SOL. Non-canonical pools use 0.30 %.
-    Market caps above 1,470 SOL have no tier stated here and are deliberately
-    labelled unknown rather than guessed.
+    Canonical SOL-quoted ``pump-amm`` pools use 1.25 %/side below 420 SOL market
+    cap and 1.20 %/side from 420 to below 1,470 SOL. A pool explicitly labelled
+    ``non_canonical`` uses 0.30 %. Any other venue or missing pool label is
+    deliberately ``unknown_venue`` / ``pool_unknown`` rather than inheriting
+    PumpSwap's non-canonical tier. Market caps above 1,470 SOL also stay
+    unknown instead of being guessed.
     """
-    normalised = (pool or "").strip().lower()
-    if normalised and normalised != "pump-amm":
+    normalised_type = (pool_type or "").strip().lower()
+    if normalised_type == "non_canonical":
         return "non_canonical"
-    if normalised == "pump-amm":
-        if mcap_sol is None:
-            return "canonical_mcap_unknown"
-        if mcap_sol < 420.0:
-            return "canonical_lt_420"
-        if mcap_sol < 1470.0:
-            return "canonical_420_1470"
-        return "canonical_above_1470_unknown"
-    return "pool_unknown"
+    if normalised_type not in ("", "canonical", "canonical_amm"):
+        return "unknown_venue"
+    normalised = (pool or "").strip().lower()
+    if not normalised:
+        return "pool_unknown"
+    if normalised != "pump-amm":
+        return "unknown_venue"
+    if mcap_sol is None:
+        return "canonical_mcap_unknown"
+    if mcap_sol < 420.0:
+        return "canonical_lt_420"
+    if mcap_sol < 1470.0:
+        return "canonical_420_1470"
+    return "canonical_above_1470_unknown"
 
 
 def expected_fee_for_label(label: str) -> float | None:
@@ -150,13 +163,11 @@ def _observed_fee(quote_row: dict[str, Any], trade: dict[str, Any]) -> float | N
     return None
 
 
-def _route_hop(quote_row: dict[str, Any]) -> dict[str, Any] | None:
+def _route_hops(quote_row: dict[str, Any]) -> list[dict[str, Any]]:
     route_plan = quote_row.get("route_plan")
-    if isinstance(route_plan, list) and route_plan:
-        hop = route_plan[0]
-        if isinstance(hop, dict):
-            return hop
-    return None
+    if isinstance(route_plan, list):
+        return [hop for hop in route_plan if isinstance(hop, dict)]
+    return []
 
 
 def _resolve_notional(
@@ -190,13 +201,20 @@ def _hybrid_pnl(
     entry_px: float,
     exit_quote_px: float | None,
     *,
-    fee: float,
+    entry_overlay: float,
     notional_sol: float,
 ) -> float | None:
+    """Feed entry print -> net Jupiter exit quote price.
+
+    The exit quote output already reflects the route's sell fee and price
+    impact, so only the entry side gets the explicit paper overlay:
+    ``N * ((exit_px / entry_px) * (1 - entry_overlay) - 1)``. Subtracting an
+    exit-side overlay again would double-count exit costs.
+    """
     if entry_px <= 0 or exit_quote_px is None or exit_quote_px <= 0:
         return None
-    ret = min(exit_quote_px / entry_px - 1.0, 9.99)
-    return notional_sol * ((1.0 + ret) * (1.0 - fee) / (1.0 + fee) - 1.0)
+    ratio = min(exit_quote_px / entry_px, 10.99)
+    return notional_sol * (ratio * (1.0 - entry_overlay) - 1.0)
 
 
 def _both_quotes_pnl(
@@ -271,7 +289,11 @@ def reconcile(
     fee_mismatch_detail: Counter[str] = Counter()
     route_counts: Counter[str] = Counter()
     route_labels: Counter[str] = Counter()
+    route_hop_labels: Counter[str] = Counter()
+    route_amms: Counter[str] = Counter()
+    route_hop_counts: Counter[str] = Counter()
     selected_pool_match: Counter[str] = Counter()
+    multi_hop_trades = 0
     foreign_direct_pools = 0
     tier_observed: dict[str, Counter[str]] = defaultdict(Counter)
 
@@ -301,7 +323,7 @@ def reconcile(
         hybrid = _hybrid_pnl(
             entry_px or 0.0,
             exit_px_quote,
-            fee=overlay,
+            entry_overlay=overlay,
             notional_sol=notional,
         )
         if hybrid is not None:
@@ -309,10 +331,11 @@ def reconcile(
         else:
             status["hybrid_missing"] += 1
 
-        # Pool / fee-tier classification.
-        pool = str(trade.get("pool") or "pump-amm")
+        # Pool / fee-tier classification. A missing or foreign venue is not
+        # silently treated as a canonical pump-amm pool.
+        pool = trade.get("pool")
         mcap = _float(trade.get("mcap_sol"))
-        label = _table_label(pool, mcap)
+        label = _table_label(pool, mcap, pool_type=trade.get("pool_type"))
         tier_counts[label] += 1
         observed = _observed_fee(exit_row or roundtrip_row or entry_row, trade)
         if observed is None:
@@ -329,23 +352,40 @@ def reconcile(
             fee_match["mismatch"] += 1
             fee_mismatch_detail[f"{label}:observed={observed:.6g}"] += 1
 
-        # Selected pool vs route plan vs direct snapshot.
+        # Selected pool vs route plan vs direct snapshot. Every route hop is
+        # reported: a multi-hop route that touches the selected pool also
+        # touches other venues and must not be called a selected-pool route.
         selected = str(trade.get("migration_pool_id") or "").strip()
-        hop = _route_hop(roundtrip_row) or _route_hop(exit_row) or _route_hop(entry_row)
-        if hop is None:
+        hops: list[dict[str, Any]] = []
+        for candidate in (roundtrip_row, exit_row, entry_row):
+            hops = _route_hops(candidate)
+            if hops:
+                break
+        if not hops:
             route_counts["no_route_plan"] += 1
         else:
             route_counts["route_plan"] += 1
-            route_labels[str(hop.get("label") or "unknown")] += 1
-            route_amm = str(hop.get("amm") or "").strip()
+            route_hop_counts[str(len(hops))] += 1
+            if len(hops) > 1:
+                multi_hop_trades += 1
+            amms: list[str] = []
+            for index, hop in enumerate(hops):
+                route_label = str(hop.get("label") or "unknown")
+                route_labels[route_label] += 1
+                route_hop_labels[f"hop{index}:{route_label}"] += 1
+                route_amm = str(hop.get("amm") or "").strip()
+                amms.append(route_amm)
+                route_amms[route_amm or "missing"] += 1
             if not selected:
                 selected_pool_match["selected_pool_unknown"] += 1
-            elif not route_amm:
-                selected_pool_match["route_amm_missing"] += 1
-            elif route_amm == selected:
+            elif all(amms) and all(amm == selected for amm in amms):
                 selected_pool_match["route_matches_selected"] += 1
-            else:
+            elif selected in amms:
+                selected_pool_match["route_includes_selected_with_others"] += 1
+            elif all(amms):
                 selected_pool_match["route_foreign"] += 1
+            else:
+                selected_pool_match["route_amm_missing"] += 1
             direct = exit_row.get("direct") if exit_row else None
             if isinstance(direct, dict) and direct.get("pool_id"):
                 if not selected:
@@ -387,9 +427,12 @@ def reconcile(
             },
             "hybrid_feed_entry_jupiter_exit": {
                 **_pnl_summary(hybrid_pnls),
+                "entry_overlay_per_side": overlay,
+                "exit_cost_already_in_quote": True,
                 "label": (
-                    "feed entry print -> Jupiter exit quote price with paper "
-                    "overlay; not an executable result"
+                    "feed entry print -> Jupiter exit quote price; exit quote "
+                    "already nets exit fees and impact, so only the entry side "
+                    "gets the paper overlay; not an executable result"
                 ),
             },
             "quote_pnl_sol": {
@@ -416,6 +459,10 @@ def reconcile(
         "route_provenance": {
             "route_counts": dict(sorted(route_counts.items())),
             "route_plan_labels": dict(sorted(route_labels.items())),
+            "route_hop_labels": dict(sorted(route_hop_labels.items())),
+            "route_plan_amms": dict(sorted(route_amms.items())),
+            "route_hop_counts": dict(sorted(route_hop_counts.items())),
+            "multi_hop_trades": multi_hop_trades,
             "pool_checks": dict(sorted(selected_pool_match.items())),
             "foreign_direct_pools": foreign_direct_pools,
         },
@@ -436,9 +483,15 @@ def reconcile(
         },
         "warnings": [
             "quote and reserve figures are not executable fills or arbitrage",
+            "hybrid applies only an entry-side overlay because the exit quote "
+            "already includes exit fees and impact",
             "reserve-delta marks the pool component only, not full wallet debit",
             "a historical direct snapshot keyed by mint can be a foreign pool; "
             "use migration_pool_id when present",
+            "foreign or unknown venues are classified as unknown_venue, not "
+            "assigned PumpSwap's non-canonical fee tier",
+            "multi-hop route plans are reported hop by hop; touching the "
+            "selected pool among other venues is not a selected-pool-only route",
             "fee labels must be classified by selected pool and mcap tier before "
             "any cost is treated as final",
         ],

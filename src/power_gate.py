@@ -171,6 +171,87 @@ def block_bootstrap(
     }
 
 
+MIN_RELIABLE_BLOCKS = 10
+
+
+def plan_sample_size(
+    *,
+    sigma_sol: float,
+    mme_sol: float,
+    alpha: float = 0.05,
+    power: float = 0.80,
+    sides: int = 1,
+    design_effect: float = 1.0,
+) -> dict[str, Any]:
+    """Planned sample size for a pre-registered mean-effect test.
+
+    Uses the normal-approximation planning formula
+    ``n0 = ((z_crit + z_power) * sigma / delta) ** 2`` for independent
+    trades. ``design_effect >= 1`` inflates ``n0`` for dependence between
+    trades (variance inflation relative to independent trades); for clustered
+    blocks that is ``1 + (m - 1) * ICC`` for average block size ``m``.
+    The simple approximation ``(2 * sigma / delta) ** 2`` is reported beside
+    it for reference but is not used as the plan.
+
+    All inputs are pre-registered assumptions. Nothing is estimated from the
+    observed sample mean.
+    """
+    for name, value in (
+        ("sigma_sol", sigma_sol),
+        ("mme_sol", mme_sol),
+        ("design_effect", design_effect),
+    ):
+        if value is None or not math.isfinite(float(value)):
+            raise ValueError(f"{name} must be a finite number")
+    sigma = float(sigma_sol)
+    delta = abs(float(mme_sol))
+    if sigma <= 0.0:
+        raise ValueError("sigma_sol must be positive")
+    if delta <= 0.0:
+        raise ValueError("mme_sol must be non-zero")
+    if not 0.0 < alpha < 0.5:
+        raise ValueError("alpha must be in (0, 0.5)")
+    if not 0.0 < power < 1.0:
+        raise ValueError("power must be in (0, 1)")
+    if sides not in (1, 2):
+        raise ValueError("sides must be 1 or 2")
+    if float(design_effect) < 1.0:
+        raise ValueError("design_effect must be >= 1")
+    normal = statistics.NormalDist()
+    z_alpha = normal.inv_cdf(1.0 - (alpha / sides))
+    z_power = normal.inv_cdf(power)
+    base = ((z_alpha + z_power) * sigma / delta) ** 2
+    base_n = max(2, int(math.ceil(base)))
+    planned_n = max(2, int(math.ceil(base * float(design_effect))))
+    simple = (2.0 * sigma / delta) ** 2
+    return {
+        "record_kind": "pre_registration_sample_size_plan",
+        "sigma_sol": sigma,
+        "minimum_meaningful_effect_sol": delta,
+        "alpha": alpha,
+        "power": power,
+        "sides": sides,
+        "z_alpha": z_alpha,
+        "z_power": z_power,
+        "design_effect": float(design_effect),
+        "independent_n": base_n,
+        "planned_n": planned_n,
+        "simple_approx_n": simple,
+        "formula": "planned_n = ceil(design_effect * ((z_alpha + z_power) * sigma / delta)^2)",
+        "dependence_adjustment": (
+            "design_effect inflates independent n for trade dependence; "
+            "for equal-size blocks use 1 + (block_size - 1) * ICC"
+        ),
+        "uses_observed_sample_mean": False,
+        "pre_registered_inputs_required": True,
+        "caveat": (
+            "Planning approximation only: sigma, MME and design effect must "
+            "be specified before observing the variant. It does not replace "
+            "blocked sequential monitoring or prove executable profitability."
+        ),
+    }
+
+
 def evaluate_sequential(
     trades: Sequence[dict[str, Any]],
     *,
@@ -265,6 +346,22 @@ def evaluate_sequential(
         }
         for key, values in sorted(by_block.items())
     ]
+    block_count = len(by_block)
+    preliminary = 2 <= block_count < MIN_RELIABLE_BLOCKS
+    if block_count < 2:
+        inferential_quality = "insufficient_blocks"
+    elif preliminary:
+        inferential_quality = "preliminary_low_block_count"
+    else:
+        inferential_quality = "adequate_block_count"
+    bootstrap = {
+        **bootstrap,
+        "minimum_reliable_blocks": MIN_RELIABLE_BLOCKS,
+        "preliminary": preliminary,
+        "reliable_for_consequential_decisions": (
+            valid and block_count >= MIN_RELIABLE_BLOCKS
+        ),
+    }
     return {
         "record_kind": "sequential_power_report",
         "minimum_meaningful_effect_sol": float(mme_sol),
@@ -276,7 +373,13 @@ def evaluate_sequential(
         "alpha_one_sided": alpha,
         "block_mode": block_mode,
         "blocks": blocks,
-        "block_count": len(by_block),
+        "block_count": block_count,
+        "minimum_reliable_blocks": MIN_RELIABLE_BLOCKS,
+        "blocked_inference_quality": inferential_quality,
+        "blocked_uncertainty_preliminary": preliminary,
+        "blocked_uncertainty_reliable_for_consequential_decisions": (
+            valid and block_count >= MIN_RELIABLE_BLOCKS
+        ),
         "sample": {
             "pnl_sol": sum(pnls),
             "mean_sol": mean,
@@ -297,6 +400,11 @@ def evaluate_sequential(
             "boundary_at_information_fraction": boundary,
             "information_fraction": info_fraction,
             "exact_type_i_error_control": False,
+            "preliminary": preliminary,
+            "consequential_decision_eligible": (
+                valid and block_count >= MIN_RELIABLE_BLOCKS
+            ),
+            "minimum_reliable_blocks": MIN_RELIABLE_BLOCKS,
             "boundary_caveat": (
                 "The boundary z_alpha / sqrt(min(n/planned_n, 1)) is an "
                 "OBF-shaped monitoring threshold, not an exact group-sequential "
@@ -310,9 +418,13 @@ def evaluate_sequential(
             "monitoring evidence only. The MME is pre-registered, not selected "
             "from the sample mean. The sequential boundary is OBF-shaped and "
             "does not claim exact family-wise error control under block "
-            "bootstrap/dependent looks. A 300-close checkpoint is keep/stop, "
-            "not an edge declaration; shadow/dependent variants are not "
-            "independent samples and are never promoted from in-sample PF."
+            "bootstrap/dependent looks. Fewer than "
+            f"{MIN_RELIABLE_BLOCKS} blocks is preliminary and not reliable for "
+            "consequential decisions; two blocks only identify a between-block "
+            "variance, not stable cluster-bootstrap inference. A 300-close "
+            "checkpoint is keep/stop, not an edge declaration; "
+            "shadow/dependent variants are not independent samples and are "
+            "never promoted from in-sample PF."
         ),
     }
 
@@ -336,8 +448,46 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--resamples", type=int, default=10_000)
     parser.add_argument("--seed", type=int, default=20_261_217)
+    parser.add_argument(
+        "--plan-sigma-sol",
+        type=float,
+        default=None,
+        help=(
+            "run the pre-registration sample-size planner with this "
+            "pre-registered trade-level standard deviation"
+        ),
+    )
+    parser.add_argument("--plan-power", type=float, default=0.80)
+    parser.add_argument("--plan-sides", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--plan-design-effect", type=float, default=1.0)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.plan_sigma_sol is not None:
+        try:
+            plan = plan_sample_size(
+                sigma_sol=args.plan_sigma_sol,
+                mme_sol=args.mme_sol,
+                alpha=args.alpha,
+                power=args.plan_power,
+                sides=args.plan_sides,
+                design_effect=args.plan_design_effect,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(plan, indent=2, sort_keys=True))
+        else:
+            print(
+                f"planned_n={plan['planned_n']} "
+                f"(independent={plan['independent_n']}, "
+                f"design_effect={plan['design_effect']}, "
+                f"power={plan['power']}, sides={plan['sides']})"
+            )
+            print("formula:", plan["formula"])
+            print("caveat:", plan["caveat"])
+        return 0
 
     trades_path = args.trades
     if trades_path is None:
@@ -373,6 +523,11 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"blocks={result['block_count']} ({result['block_mode']}) "
         f"valid={result['blocked_uncertainty_valid']}"
+    )
+    print(
+        f"blocked_quality={result['blocked_inference_quality']} "
+        f"preliminary={result['blocked_uncertainty_preliminary']} "
+        f"min_reliable_blocks={result['minimum_reliable_blocks']}"
     )
     if result["blocked_uncertainty_valid"]:
         print(

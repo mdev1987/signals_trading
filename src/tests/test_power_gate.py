@@ -13,10 +13,12 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from power_gate import (  # noqa: E402
+    MIN_RELIABLE_BLOCKS,
     block_bootstrap,
     block_id,
     evaluate_sequential,
     main,
+    plan_sample_size,
 )
 
 DAY1_MS = 1_797_170_000_000  # 2026-12-13-ish
@@ -179,6 +181,142 @@ class PowerGateTests(unittest.TestCase):
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["n"], 2)
         self.assertEqual(payload["minimum_meaningful_effect_sol"], 0.005)
+
+    def test_two_blocks_are_marked_preliminary(self) -> None:
+        trades = [
+            _trade(DAY1_MS, 0.01),
+            _trade(DAY1_MS + 1000, 0.02),
+            _trade(DAY2_MS, 0.03),
+            _trade(DAY2_MS + 1000, -0.01),
+        ]
+        result = evaluate_sequential(
+            trades,
+            mme_sol=0.005,
+            planned_n=8,
+            resamples=100,
+        )
+        self.assertTrue(result["blocked_uncertainty_valid"])
+        self.assertTrue(result["blocked_uncertainty_preliminary"])
+        self.assertEqual(
+            result["blocked_inference_quality"], "preliminary_low_block_count"
+        )
+        self.assertFalse(
+            result["blocked_uncertainty_reliable_for_consequential_decisions"]
+        )
+        self.assertTrue(result["blocked_uncertainty"]["preliminary"])
+        self.assertFalse(
+            result["blocked_uncertainty"][
+                "reliable_for_consequential_decisions"
+            ]
+        )
+        self.assertEqual(
+            result["blocked_uncertainty"]["minimum_reliable_blocks"],
+            MIN_RELIABLE_BLOCKS,
+        )
+        self.assertTrue(result["sequential"]["preliminary"])
+        self.assertFalse(result["sequential"]["consequential_decision_eligible"])
+        self.assertIn("preliminary", result["interpretation"])
+
+    def test_enough_day_blocks_clear_preliminary_flag(self) -> None:
+        trades = [
+            _trade(DAY1_MS + i * 86_400_000, 0.01 + 0.001 * i)
+            for i in range(MIN_RELIABLE_BLOCKS)
+        ]
+        result = evaluate_sequential(
+            trades,
+            mme_sol=0.005,
+            planned_n=30,
+            resamples=100,
+        )
+        self.assertEqual(result["block_count"], MIN_RELIABLE_BLOCKS)
+        self.assertEqual(
+            result["blocked_inference_quality"], "adequate_block_count"
+        )
+        self.assertFalse(result["blocked_uncertainty_preliminary"])
+        self.assertTrue(
+            result["blocked_uncertainty_reliable_for_consequential_decisions"]
+        )
+        self.assertFalse(result["sequential"]["preliminary"])
+        self.assertTrue(result["sequential"]["consequential_decision_eligible"])
+
+    def test_sample_size_planner_uses_power_alpha_and_dependence(self) -> None:
+        plan = plan_sample_size(
+            sigma_sol=0.05,
+            mme_sol=0.01,
+            alpha=0.05,
+            power=0.80,
+            sides=1,
+            design_effect=1.0,
+        )
+        z_alpha = 1.6448536269514722
+        z_power = 0.8416212335729143
+        expected = ((z_alpha + z_power) * 0.05 / 0.01) ** 2
+        self.assertEqual(plan["independent_n"], int(expected) + 1)
+        self.assertEqual(plan["planned_n"], plan["independent_n"])
+        self.assertFalse(plan["uses_observed_sample_mean"])
+        self.assertAlmostEqual(
+            plan["simple_approx_n"], (2.0 * 0.05 / 0.01) ** 2
+        )
+        dependent = plan_sample_size(
+            sigma_sol=0.05,
+            mme_sol=0.01,
+            alpha=0.05,
+            power=0.80,
+            sides=1,
+            design_effect=2.5,
+        )
+        self.assertEqual(
+            dependent["planned_n"],
+            int(expected * 2.5) + 1,
+        )
+        two_sided = plan_sample_size(
+            sigma_sol=0.05,
+            mme_sol=0.01,
+            alpha=0.05,
+            power=0.80,
+            sides=2,
+            design_effect=1.0,
+        )
+        self.assertGreater(two_sided["planned_n"], plan["planned_n"])
+        higher_power = plan_sample_size(
+            sigma_sol=0.05,
+            mme_sol=0.01,
+            power=0.95,
+        )
+        self.assertGreater(higher_power["planned_n"], plan["planned_n"])
+        for kwargs in (
+            {"sigma_sol": 0.0, "mme_sol": 0.01},
+            {"sigma_sol": 0.05, "mme_sol": 0.0},
+            {"sigma_sol": 0.05, "mme_sol": 0.01, "alpha": 0.6},
+            {"sigma_sol": 0.05, "mme_sol": 0.01, "power": 1.0},
+            {"sigma_sol": 0.05, "mme_sol": 0.01, "sides": 3},
+            {"sigma_sol": 0.05, "mme_sol": 0.01, "design_effect": 0.8},
+        ):
+            with self.assertRaises(ValueError):
+                plan_sample_size(**kwargs)  # type: ignore[arg-type]
+
+    def test_planner_cli_runs_without_trades(self) -> None:
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(
+                [
+                    "--mme-sol",
+                    "0.01",
+                    "--plan-sigma-sol",
+                    "0.05",
+                    "--plan-design-effect",
+                    "1.5",
+                    "--json",
+                ]
+            )
+        self.assertEqual(code, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["record_kind"], "pre_registration_sample_size_plan")
+        self.assertEqual(payload["design_effect"], 1.5)
+        self.assertGreater(payload["planned_n"], payload["independent_n"])
 
     def test_bootstrap_without_blocks_is_invalid(self) -> None:
         out = block_bootstrap({"only": [0.1, 0.2]})

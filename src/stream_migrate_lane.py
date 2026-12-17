@@ -550,6 +550,12 @@ class Position:
     locked_mark_min_ts: int | None = None
     locked_mark_max_ts: int | None = None
     locked_marks_n: int = 0
+    # Last pool-locked mark, persisted so a resumed position can restore the
+    # tail of ``locked_prints`` after a process restart. The full deque is not
+    # serialized; ``pick_exit_price`` only needs the latest mark within the
+    # freshness window, and min/max above preserve the intrabar range.
+    locked_last_ts: int | None = None
+    locked_last_px: float | None = None
     # Intrabar mark range while the position is open (mark_log only). The
     # entry print initialises it, so a position with no further prints still
     # reports a valid zero-width range.
@@ -1530,6 +1536,44 @@ class StreamMigrateLane:
             self.prints[position.mint].append(
                 (position.last_ts, position.last_px)
             )
+            locked_ts = position.locked_last_ts
+            locked_px = position.locked_last_px
+            if locked_ts is None or locked_px is None:
+                # States written before ``locked_last_*`` existed still have
+                # the pool-locked min/max marks. Recover the most recent one by
+                # timestamp rather than leaving a resumed position with an
+                # empty locked deque.
+                candidates = []
+                if (
+                    position.locked_mark_min_ts is not None
+                    and position.locked_mark_min_px is not None
+                ):
+                    candidates.append(
+                        (
+                            position.locked_mark_min_ts,
+                            position.locked_mark_min_px,
+                        )
+                    )
+                if (
+                    position.locked_mark_max_ts is not None
+                    and position.locked_mark_max_px is not None
+                ):
+                    candidates.append(
+                        (
+                            position.locked_mark_max_ts,
+                            position.locked_mark_max_px,
+                        )
+                    )
+                if candidates:
+                    locked_ts, locked_px = max(candidates)
+            if locked_ts is not None and locked_px is not None:
+                self.locked_prints[position.mint].append(
+                    (int(locked_ts), float(locked_px))
+                )
+                if position.locked_last_ts is None:
+                    position.locked_last_ts = int(locked_ts)
+                if position.locked_last_px is None:
+                    position.locked_last_px = float(locked_px)
             if position.entry_ts + self.config.horizon_ms <= now:
                 if self.config.mode == "live":
                     # Never write off a live position: the tokens are on chain.
@@ -1802,6 +1846,8 @@ class StreamMigrateLane:
         elif pool_id == position.pool_id:
             self.locked_prints[position.mint].append((ts, px))
             position.locked_marks_n += 1
+            position.locked_last_ts = ts
+            position.locked_last_px = px
             if (
                 position.locked_mark_min_px is None
                 or px < position.locked_mark_min_px
@@ -1826,6 +1872,8 @@ class StreamMigrateLane:
         position.locked_mark_min_ts = ts
         position.locked_mark_max_ts = ts
         position.locked_marks_n = 1
+        position.locked_last_ts = ts
+        position.locked_last_px = px
 
     def _observe_mark(self, position: Position, ts: int, px: float) -> None:
         """Track the intrabar mark range while a position is open.

@@ -285,6 +285,93 @@ class LaneTests(unittest.TestCase):
         self.assertEqual(trade["shadow_locked_min_px"], 1e-6)
         self.assertEqual(trade["shadow_locked_max_px"], 2e-6)
 
+    def test_locked_marks_survive_state_restore(self) -> None:
+        """A resumed open position keeps its selected-pool shadow mark."""
+        self.feed(migrate(poolId="POOL-A", tokensInPool=1_000_000.0))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.feed(buy(1_030_000, 2e-6, pool_id="POOL-A"))
+        self.feed(buy(1_040_000, 9e-6, pool_id="POOL-B"))
+        position = self.lane.positions["MINT"]
+        self.assertEqual(position.locked_last_ts, 1_030_000)
+        self.assertEqual(position.locked_last_px, 2e-6)
+        self.lane.persist_state()
+
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_040_100)
+        self.assertIn("MINT", restored.positions)
+        restored_pos = restored.positions["MINT"]
+        self.assertEqual(restored_pos.locked_last_ts, 1_030_000)
+        self.assertEqual(restored_pos.locked_last_px, 2e-6)
+        self.assertEqual(restored_pos.foreign_prints, 1)
+        self.assertEqual(
+            list(restored.locked_prints["MINT"]), [(1_030_000, 2e-6)]
+        )
+        restored.handle_raw(
+            json.dumps(
+                {
+                    "action": "sell",
+                    "mint": "MINT",
+                    "timestamp": 1_045_000,
+                    "priceSol": 8e-6,
+                    "quoteAmount": 0.05,
+                    "quoteMint": WSOL_MINT,
+                }
+            )
+        )
+        restored.close_due(1_060_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_min_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_max_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_marks_n"], 2)
+        self.assertAlmostEqual(
+            trade["shadow_locked_pnl_sol"],
+            0.1 * (2.0 * 0.9875 / 1.0125 - 1.0),
+        )
+
+    def test_restored_locked_mark_that_is_stale_writes_off(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=1_000,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate(poolId="POOL-A")))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, pool_id="POOL-A")))
+        lane.persist_state()
+        restored = StreamMigrateLane(config, {})
+        restored.load_state(now_ms=1_000_200)
+        restored.close_due(1_060_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "write_off")
+        self.assertIsNone(trade["shadow_locked_exit_px"])
+        self.assertAlmostEqual(trade["shadow_locked_pnl_sol"], -0.1)
+
+    def test_legacy_state_without_locked_last_recovers_newest_mark(self) -> None:
+        self.feed(migrate(poolId="POOL-A"))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.feed(buy(1_030_000, 2e-6, pool_id="POOL-A"))
+        self.lane.persist_state()
+        state_path = Path(self.tmp.name) / "state.json"
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        for row in payload["positions"]:
+            row.pop("locked_last_ts", None)
+            row.pop("locked_last_px", None)
+        state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_040_100)
+        self.assertEqual(
+            list(restored.locked_prints["MINT"]), [(1_030_000, 2e-6)]
+        )
+        restored.close_due(1_060_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_exit_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+
     def test_foreign_entry_print_is_not_pool_locked(self) -> None:
         self.feed(migrate(poolId="POOL-A"))
         self.feed(buy(1_000_100, 2e-6, pool_id="POOL-B"))
