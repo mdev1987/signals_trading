@@ -27,7 +27,14 @@ from v9_ratchet_study import (  # noqa: E402
 from v9_stop_study import StudyConfig, replay  # noqa: E402
 
 
-def migrate(ts=1_000_000, *, mint="MINT", liquidity=40.0, quote=WSOL_MINT):
+def migrate(
+    ts=1_000_000,
+    *,
+    mint="MINT",
+    liquidity=40.0,
+    quote=WSOL_MINT,
+    pool_id="POOL",
+):
     return {
         "action": "migrate",
         "mint": mint,
@@ -36,10 +43,11 @@ def migrate(ts=1_000_000, *, mint="MINT", liquidity=40.0, quote=WSOL_MINT):
         "quoteMint": quote,
         "pool": "pump-amm",
         "marketCapSol": 400.0,
+        "poolId": pool_id,
     }
 
 
-def buy(ts, px, *, mint="MINT", notional=1.0):
+def buy(ts, px, *, mint="MINT", notional=1.0, pool_id="POOL"):
     return {
         "action": "buy",
         "mint": mint,
@@ -48,6 +56,7 @@ def buy(ts, px, *, mint="MINT", notional=1.0):
         "quoteAmount": notional,
         "quoteMint": WSOL_MINT,
         "tokenAmount": 1_000_000,
+        "poolId": pool_id,
     }
 
 

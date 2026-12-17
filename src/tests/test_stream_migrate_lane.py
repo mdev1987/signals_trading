@@ -76,8 +76,8 @@ def migrate(**overrides):
     return event
 
 
-def buy(ts, px, *, notional=0.05, mint="MINT"):
-    return {
+def buy(ts, px, *, notional=0.05, mint="MINT", pool_id=None):
+    event = {
         "action": "buy",
         "mint": mint,
         "timestamp": ts,
@@ -85,6 +85,9 @@ def buy(ts, px, *, notional=0.05, mint="MINT"):
         "quoteAmount": notional,
         "quoteMint": WSOL_MINT,
     }
+    if pool_id is not None:
+        event["poolId"] = pool_id
+    return event
 
 
 class PrimitiveTests(unittest.TestCase):
@@ -243,6 +246,83 @@ class LaneTests(unittest.TestCase):
         self.assertAlmostEqual(
             trade["pnl_sol"], 0.1 * (2.0 * 0.9875 / 1.0125 - 1.0)
         )
+
+    def test_pool_locked_shadow_ignores_foreign_and_unknown_prints(self) -> None:
+        """Primary PnL is unchanged; the locked shadow marks the selected pool."""
+        self.feed(migrate(poolId="POOL-A", tokensInPool=1_000_000.0))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.feed(buy(1_030_000, 2e-6, pool_id="POOL-A"))
+        self.feed(buy(1_040_000, 9e-6, pool_id="POOL-B"))
+        self.feed(
+            {
+                "action": "sell",
+                "mint": "MINT",
+                "timestamp": 1_045_000,
+                "priceSol": 8e-6,
+                "quoteAmount": 0.05,
+                "quoteMint": WSOL_MINT,
+            }
+        )
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertEqual(trade["migration_pool_id"], "POOL-A")
+        self.assertTrue(trade["entry_pool_locked"])
+        self.assertEqual(trade["foreign_prints"], 1)
+        self.assertEqual(trade["unknown_pool_prints"], 1)
+        # Primary mark is still the unfiltered last print (9e-6? no, 8e-6).
+        self.assertEqual(trade["exit_px"], 8e-6)
+        # Locked shadow uses only POOL-A's 2e-6 print.
+        self.assertEqual(trade["shadow_locked_exit_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertAlmostEqual(
+            trade["shadow_locked_return_pct"], 1.0
+        )
+        self.assertAlmostEqual(
+            trade["shadow_locked_pnl_sol"],
+            0.1 * (2.0 * 0.9875 / 1.0125 - 1.0),
+        )
+        self.assertEqual(trade["shadow_locked_marks_n"], 2)
+        self.assertEqual(trade["shadow_locked_min_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_max_px"], 2e-6)
+
+    def test_foreign_entry_print_is_not_pool_locked(self) -> None:
+        self.feed(migrate(poolId="POOL-A"))
+        self.feed(buy(1_000_100, 2e-6, pool_id="POOL-B"))
+        self.feed(buy(1_030_000, 3e-6, pool_id="POOL-A"))
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertEqual(trade["migration_pool_id"], "POOL-A")
+        self.assertFalse(trade["entry_pool_locked"])
+        self.assertEqual(trade["shadow_locked_status"], "foreign_entry_print")
+        self.assertIsNone(trade["shadow_locked_exit_px"])
+        self.assertIsNone(trade["shadow_locked_pnl_sol"])
+
+    def test_unknown_entry_print_fails_closed_in_shadow(self) -> None:
+        self.feed(migrate(poolId="POOL-A"))
+        self.feed(buy(1_000_100, 2e-6, pool_id=None))
+        self.feed(buy(1_030_000, 3e-6, pool_id="POOL-A"))
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertEqual(trade["migration_pool_id"], "POOL-A")
+        self.assertIsNone(trade["entry_pool_id"])
+        self.assertFalse(trade["entry_pool_locked"])
+        self.assertEqual(trade["shadow_locked_status"], "unknown_entry_print")
+        self.assertIsNone(trade["shadow_locked_pnl_sol"])
+        # Entry is not locked; subsequent matching prints must not be used as a
+        # locked entry mark, so no shadow PnL is emitted.
+        self.assertIsNone(trade["shadow_locked_exit_px"])
+
+    def test_missing_migration_pool_id_fails_closed_in_shadow(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertIsNone(trade["migration_pool_id"])
+        self.assertIsNone(trade["entry_pool_locked"])
+        self.assertEqual(
+            trade["shadow_locked_status"], "missing_migration_pool_id"
+        )
+        self.assertIsNone(trade["shadow_locked_pnl_sol"])
 
     def test_trade_records_the_entry_impact_provenance(self) -> None:
         """The pre-registration compares fallback vs guarded cohorts."""
@@ -3648,6 +3728,9 @@ class DirectRouteMeasurementTests(unittest.TestCase):
             self.assertAlmostEqual(
                 entry["route"]["aggregator_price_sol"], 2e-6
             )
+            self.assertTrue(entry["direct_locked"]["ok"])
+            self.assertEqual(entry["direct_locked"]["pool_id"], "POOL")
+            self.assertIn("route_locked", entry)
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
@@ -3704,10 +3787,60 @@ class DirectRouteMeasurementTests(unittest.TestCase):
             self.assertEqual(
                 exit_row["route"]["aggregator_router"], "okx"
             )
+            self.assertTrue(exit_row["direct_locked"]["ok"])
+            self.assertEqual(exit_row["direct_locked"]["pool_id"], "POOL")
+            self.assertIn("route_locked", exit_row)
             self.assertNotIn("MINT", lane._direct_snapshots)
+            self.assertNotIn("MINT", lane._direct_locked_snapshots)
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
+
+    def test_locked_snapshot_survives_foreign_pool_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = self._lane(tmp, quotes=None)
+            lane.handle_raw(
+                json.dumps(
+                    migrate(
+                        poolId="POOL-A",
+                        tokensInPool=1_000_000.0,
+                        quoteInPool=40.0,
+                        virtualQuoteInPool=0.0,
+                        poolFeeRate=0.003,
+                        solRouteFeeRate=0.003,
+                    )
+                )
+            )
+            foreign = buy(1_000_100, 1e-6)
+            foreign.update(
+                {
+                    "poolId": "POOL-B",
+                    "pool": "pump-amm",
+                    "tokensInPool": 2_000_000.0,
+                    "quoteInPool": 80.0,
+                    "virtualQuoteInPool": 0.0,
+                    "poolFeeRate": 0.003,
+                    "solRouteFeeRate": 0.003,
+                }
+            )
+            lane.handle_raw(json.dumps(foreign))
+            self.assertEqual(
+                lane._direct_snapshots["MINT"].pool_id, "POOL-B"
+            )
+            self.assertEqual(
+                lane._direct_locked_snapshots["MINT"].pool_id, "POOL-A"
+            )
+            direct = lane._direct_row(
+                "MINT", notional_sol=0.1, token_in=None
+            )
+            locked = lane._direct_row(
+                "MINT", notional_sol=0.1, token_in=None, locked=True
+            )
+            self.assertEqual(direct["pool_id"], "POOL-B")
+            self.assertEqual(locked["pool_id"], "POOL-A")
+            self.assertNotEqual(
+                direct["price_sol"], locked["price_sol"]
+            )
 
     def test_entry_without_pool_reserves_is_marked_unknown(self) -> None:
         class Routed:

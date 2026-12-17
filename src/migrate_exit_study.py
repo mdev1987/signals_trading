@@ -63,6 +63,7 @@ QUOTE_PRICE_RE = re.compile(rb'"quotePriceSol":([0-9eE.+-]+)')
 TOKEN_RE = re.compile(rb'"tokenAmount":([0-9eE.+-]+)')
 QUOTE_IN_POOL_RE = re.compile(rb'"quoteInPool":([0-9eE.+-]+)')
 POOL_RE = re.compile(rb'"pool":"([^"]+)"')
+POOL_ID_RE = re.compile(rb'"poolId":"([^"]+)"')
 MCAP_RE = re.compile(rb'"marketCapSol":([0-9eE.+-]+)')
 INITIAL_BUY_RE = re.compile(rb'"initialBuy":([0-9eE.+-]+)')
 TOKEN_PROGRAM_RE = re.compile(rb'"tokenProgram":"([^"]+)"')
@@ -177,6 +178,7 @@ def _finalize(
     record = {
         "mint": candidate["mint"],
         "pool": candidate["pool"],
+        "pool_id": candidate.get("pool_id"),
         "liquidity_sol": candidate["liquidity_sol"],
         "mcap_sol": candidate.get("mcap_sol"),
         "initial_buy": candidate.get("initial_buy"),
@@ -232,6 +234,9 @@ def scan_day(
         "low_liquidity": 0,
         "bad_line": 0,
         "no_entry": 0,
+        "missing_pool_id": 0,
+        "foreign_pool_print": 0,
+        "unknown_pool_print": 0,
     }
     last_ts = 0
 
@@ -295,12 +300,17 @@ def scan_day(
                 if liquidity < min_liquidity_sol:
                     rejects["low_liquidity"] += 1
                     continue
+                pool_id_match = POOL_ID_RE.search(line)
+                if pool_id_match is None:
+                    rejects["missing_pool_id"] += 1
+                    continue
                 qualified += 1
                 token_program_match = TOKEN_PROGRAM_RE.search(line)
                 pending[mint] = {
                     "mint": mint,
                     "trigger_ts": ts,
                     "pool": pool_match.group(1).decode(),
+                    "pool_id": pool_id_match.group(1).decode(),
                     "liquidity_sol": liquidity,
                     "trigger_px": _price(line),
                     "first_print": None,
@@ -320,14 +330,22 @@ def scan_day(
 
             if mint not in pending:
                 continue
+            last_ts = max(last_ts, ts)
+            event_pool_match = POOL_ID_RE.search(line)
+            if event_pool_match is None:
+                rejects["unknown_pool_print"] += 1
+                continue
+            if event_pool_match.group(1).decode() != pending[mint]["pool_id"]:
+                rejects["foreign_pool_print"] += 1
+                continue
             px = _price(line)
             if px is None or px <= 0:
                 continue
             trigger_ts = pending[mint]["trigger_ts"]
             if ts < trigger_ts:
                 continue
-            last_ts = max(last_ts, ts)
-            # Every print in the watch window marks the position.
+            # Every print in the watch window from the selected pool marks the
+            # position. Foreign-pool and unknown-pool prints were rejected above.
             if ts <= trigger_ts + horizon_ms + entry_window_ms:
                 all_prints[mint].append((ts, px, 1 if action == b"buy" else 0))
                 if ts <= trigger_ts + entry_window_ms:

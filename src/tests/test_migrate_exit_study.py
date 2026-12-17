@@ -8,7 +8,9 @@ lane.
 
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -17,7 +19,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from migrate_exit_report import _stats, render  # noqa: E402
-from migrate_exit_study import _finalize, _policy_stats  # noqa: E402
+from migrate_exit_study import _finalize, _policy_stats, scan_day  # noqa: E402
 
 CANDIDATE = {
     "mint": "m" * 44,
@@ -239,6 +241,141 @@ class StatsTests(unittest.TestCase):
         text = render(config, [_record()])
         self.assertIn("first buy print", text)
         self.assertIn("| h30 |", text)
+
+
+class ScanPoolLockTests(unittest.TestCase):
+    def test_scan_day_uses_only_the_selected_pool_prints(self) -> None:
+        import zstandard
+
+        mint = "m" * 44
+        base = 1_700_000_000_000
+        events = [
+            {
+                "action": "migrate",
+                "mint": mint,
+                "timestamp": base,
+                "quoteInPool": 40.0,
+                "quoteMint": "So11111111111111111111111111111111111111112",
+                "pool": "pump-amm",
+                "poolId": "POOL-A",
+                "priceSol": 1.0,
+            },
+            {
+                "action": "buy",
+                "mint": mint,
+                "timestamp": base + 10,
+                "priceSol": 1.0,
+                "quoteAmount": 0.5,
+                "quoteMint": "So11111111111111111111111111111111111111112",
+                "poolId": "POOL-A",
+            },
+            {
+                "action": "buy",
+                "mint": mint,
+                "timestamp": base + 20,
+                "priceSol": 9.0,
+                "quoteAmount": 5.0,
+                "quoteMint": "So11111111111111111111111111111111111111112",
+                "poolId": "POOL-B",
+            },
+            {
+                "action": "buy",
+                "mint": mint,
+                "timestamp": base + 30,
+                "priceSol": 2.0,
+                "quoteAmount": 0.5,
+                "quoteMint": "So11111111111111111111111111111111111111112",
+                "poolId": "POOL-A",
+            },
+            {
+                "action": "sell",
+                "mint": mint,
+                "timestamp": base + 40,
+                "priceSol": 3.0,
+                "quoteAmount": 0.5,
+                "quoteMint": "So11111111111111111111111111111111111111112",
+            },
+            {
+                "action": "buy",
+                "mint": mint,
+                "timestamp": base + 8_000,
+                "priceSol": 4.0,
+                "quoteAmount": 0.5,
+                "quoteMint": "So11111111111111111111111111111111111111112",
+                "poolId": "POOL-A",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            day = Path(tmp) / "2026-11-22"
+            day.mkdir()
+            payload = (
+                "\n".join(json.dumps(e, separators=(",", ":")) for e in events)
+                + "\n"
+            ).encode()
+            with (day / "00.jsonl.zst").open("wb") as fh:
+                with zstandard.ZstdCompressor().stream_writer(fh) as writer:
+                    writer.write(payload)
+            records, meta = scan_day(
+                "2026-11-22",
+                min_liquidity_sol=30.0,
+                entry_window_ms=5_000,
+                horizon_ms=1_000,
+                min_notional_sol=0.01,
+                stops=(20.0,),
+                replay_root=Path(tmp),
+            )
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["pool_id"], "POOL-A")
+        self.assertEqual(records[0]["entry_px"], 1.0)
+        self.assertEqual(records[0]["baseline_px"], 2.0)
+        self.assertEqual(meta["rejects"]["foreign_pool_print"], 1)
+        self.assertEqual(meta["rejects"]["unknown_pool_print"], 1)
+
+    def test_scan_day_fails_closed_without_migration_pool_id(self) -> None:
+        import zstandard
+
+        mint = "m" * 44
+        base = 1_700_000_000_000
+        events = [
+            {
+                "action": "migrate",
+                "mint": mint,
+                "timestamp": base,
+                "quoteInPool": 40.0,
+                "quoteMint": "So11111111111111111111111111111111111111112",
+                "pool": "pump-amm",
+                "priceSol": 1.0,
+            },
+            {
+                "action": "buy",
+                "mint": mint,
+                "timestamp": base + 10,
+                "priceSol": 1.0,
+                "quoteAmount": 0.5,
+                "quoteMint": "So11111111111111111111111111111111111111112",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            day = Path(tmp) / "2026-11-22"
+            day.mkdir()
+            payload = (
+                "\n".join(json.dumps(e, separators=(",", ":")) for e in events)
+                + "\n"
+            ).encode()
+            with (day / "00.jsonl.zst").open("wb") as fh:
+                with zstandard.ZstdCompressor().stream_writer(fh) as writer:
+                    writer.write(payload)
+            records, meta = scan_day(
+                "2026-11-22",
+                min_liquidity_sol=30.0,
+                entry_window_ms=5_000,
+                horizon_ms=1_000,
+                min_notional_sol=0.01,
+                stops=(20.0,),
+                replay_root=Path(tmp),
+            )
+        self.assertEqual(records, [])
+        self.assertEqual(meta["rejects"]["missing_pool_id"], 1)
 
 
 if __name__ == "__main__":

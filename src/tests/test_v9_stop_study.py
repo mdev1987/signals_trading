@@ -27,8 +27,15 @@ from v9_stop_study import (  # noqa: E402
 )
 
 
-def migrate(ts=1_000_000, *, mint="MINT", liquidity=40.0, quote=WSOL_MINT):
-    return {
+def migrate(
+    ts=1_000_000,
+    *,
+    mint="MINT",
+    liquidity=40.0,
+    quote=WSOL_MINT,
+    pool_id="POOL",
+):
+    event = {
         "action": "migrate",
         "mint": mint,
         "timestamp": ts,
@@ -37,10 +44,13 @@ def migrate(ts=1_000_000, *, mint="MINT", liquidity=40.0, quote=WSOL_MINT):
         "pool": "pump-amm",
         "marketCapSol": 400.0,
     }
+    if pool_id is not None:
+        event["poolId"] = pool_id
+    return event
 
 
-def buy(ts, px, *, mint="MINT", notional=1.0):
-    return {
+def buy(ts, px, *, mint="MINT", notional=1.0, pool_id="POOL"):
+    event = {
         "action": "buy",
         "mint": mint,
         "timestamp": ts,
@@ -49,6 +59,9 @@ def buy(ts, px, *, mint="MINT", notional=1.0):
         "quoteMint": WSOL_MINT,
         "tokenAmount": 1_000_000,
     }
+    if pool_id is not None:
+        event["poolId"] = pool_id
+    return event
 
 
 BASE = dict(
@@ -198,6 +211,36 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(len(result["entries"]), 1)
         entry = result["entries"][0]
         self.assertEqual([price for _, price in entry.marks], [1.0, 1.5, 0.8])
+
+    def test_foreign_pool_marks_and_entries_are_rejected(self) -> None:
+        events = [
+            migrate(pool_id="POOL-A"),
+            buy(1_000_050, 1.0, pool_id="POOL-B"),
+            buy(1_000_100, 2.0, pool_id="POOL-A"),
+            buy(1_010_000, 3.0, pool_id="POOL-B"),
+            buy(1_020_000, 4.0, pool_id=None),
+            buy(1_030_000, 5.0, pool_id="POOL-A"),
+            buy(1_100_000, 6.0, mint="OTHER"),
+        ]
+        result = self.run_replay(events)
+        self.assertEqual(len(result["entries"]), 1)
+        entry = result["entries"][0]
+        self.assertEqual(entry.pool_id, "POOL-A")
+        self.assertEqual(entry.entry_px, 2.0)
+        self.assertEqual([price for _, price in entry.marks], [2.0, 5.0])
+        self.assertEqual(entry.foreign_prints, 1)
+        self.assertEqual(entry.unknown_pool_prints, 1)
+        self.assertEqual(result["skips"]["entry_foreign_pool_print"], 1)
+
+    def test_migration_without_pool_id_is_skipped(self) -> None:
+        result = self.run_replay(
+            [
+                migrate(pool_id=None),
+                buy(1_000_100, 1.0, pool_id="POOL"),
+            ]
+        )
+        self.assertEqual(result["entries"], [])
+        self.assertEqual(result["skips"]["missing_pool_id"], 1)
 
     def test_replay_records_the_first_print_signer(self) -> None:
         # The first qualifying BUY print's txSigner is the wallet a smart-money

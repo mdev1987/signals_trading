@@ -82,6 +82,7 @@ class Pending:
     pool: str
     mcap_sol: float | None
     quote_mint: str
+    pool_id: str = ""
 
 
 @dataclass(slots=True)
@@ -96,6 +97,9 @@ class Open:
     delay_ms: int
     first_print_sol: float
     marks: list[tuple[int, float]] = field(default_factory=list)
+    pool_id: str = ""
+    foreign_prints: int = 0
+    unknown_pool_prints: int = 0
 
     @property
     def deadline_ts(self) -> int:
@@ -338,7 +342,13 @@ def replay(
             if position is not None:
                 px = to_float(event.get("priceSol"))
                 if px is not None and px > 0:
-                    position.marks.append((ts, px))
+                    event_pool_id = str(event.get("poolId") or "").strip()
+                    if not event_pool_id:
+                        position.unknown_pool_prints += 1
+                    elif event_pool_id != position.pool_id:
+                        position.foreign_prints += 1
+                    else:
+                        position.marks.append((ts, px))
             close_due(ts)
 
         if action == "migrate":
@@ -356,6 +366,10 @@ def replay(
             ):
                 skips["liquidity_or_pool"] += 1
                 continue
+            pool_id = str(event.get("poolId") or "").strip()
+            if not pool_id:
+                skips["missing_pool_id"] += 1
+                continue
             if mint in open_positions or mint in pending:
                 skips["already_open"] += 1
                 continue
@@ -371,6 +385,7 @@ def replay(
                 pool=str(event.get("pool") or ""),
                 mcap_sol=to_float(event.get("marketCapSol")),
                 quote_mint=str(quote_mint),
+                pool_id=pool_id,
             )
             continue
 
@@ -378,6 +393,13 @@ def replay(
             continue
         waiting = pending.get(mint)
         if waiting is None:
+            continue
+        event_pool_id = str(event.get("poolId") or "").strip()
+        if not event_pool_id:
+            skips["entry_unknown_pool_print"] += 1
+            continue
+        if event_pool_id != waiting.pool_id:
+            skips["entry_foreign_pool_print"] += 1
             continue
         deadline = waiting.trigger_ts + config.entry_deadline_ms
         if ts > deadline or ts > waiting.expires_ts:
@@ -410,6 +432,7 @@ def replay(
             first_print_signer=(
                 str(event.get("txSigner")) if event.get("txSigner") else None
             ),
+            pool_id=waiting.pool_id,
         )
 
     close_due(last_ts)
@@ -472,10 +495,13 @@ def build_rows(
                 "entry_px": position.entry_px,
                 "liquidity_sol": position.liquidity_sol,
                 "pool": position.pool,
+                "pool_id": position.pool_id,
                 "mcap_sol": position.mcap_sol,
                 "delay_ms": position.delay_ms,
                 "first_print_sol": position.first_print_sol,
                 "marks_n": len(marks),
+                "foreign_prints": position.foreign_prints,
+                "unknown_pool_prints": position.unknown_pool_prints,
                 "stop_pct": stop,
                 **result,
                 "horizon_pnl_sol": baseline["pnl_sol"],

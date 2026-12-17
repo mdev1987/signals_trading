@@ -490,6 +490,14 @@ class PendingEntry:
     # Canonical SOL notional of the accepted print. Recorded on the trade so the
     # `--min-first-print-sol` gate can be audited after the fact.
     accepted_notional_sol: float | None = None
+    # Pool identity of the migration that re-armed this candidate, and of the
+    # print that was finally accepted. Diagnostic only: the primary entry/exit
+    # mark still uses every print for the mint (the frozen sample's behaviour).
+    # These fields let a pool-locked shadow be computed without changing PnL.
+    pool_id: str = ""
+    pool_fee_rate: float | None = None
+    accepted_pool_id: str = ""
+    accepted_pool_locked: bool | None = None
     # True while the sign/broadcast/reconcile path is awaiting on this entry.
     # The entry window no longer applies once an order is in flight: expiring
     # it would drop a fill that already landed on chain.
@@ -524,6 +532,24 @@ class Position:
     # the first-attempt cohort, so it is recorded on the trade instead of being
     # re-derived from quotes.jsonl. Recording only, never a guard.
     entry_quote_attempts: int = 1
+    # Pool provenance (shadow diagnostics). ``pool_id`` is the migration's pool;
+    # ``entry_pool_locked`` is True when the accepted entry print came from that
+    # pool. Foreign/unknown print counters describe every subsequent print for
+    # this mint while the position was open. Primary PnL still uses the unfiltered
+    # mark, so these fields never move the frozen sample.
+    pool_id: str = ""
+    pool_fee_rate: float | None = None
+    entry_pool_id: str = ""
+    entry_pool_locked: bool | None = None
+    foreign_prints: int = 0
+    unknown_pool_prints: int = 0
+    # Pool-locked intrabar mark range (shadow only). Includes the entry when
+    # it came from the selected migration pool. Never read by primary PnL.
+    locked_mark_min_px: float | None = None
+    locked_mark_max_px: float | None = None
+    locked_mark_min_ts: int | None = None
+    locked_mark_max_ts: int | None = None
+    locked_marks_n: int = 0
     # Intrabar mark range while the position is open (mark_log only). The
     # entry print initialises it, so a position with no further prints still
     # reports a valid zero-width range.
@@ -931,10 +957,19 @@ class StreamMigrateLane:
         self.prints: dict[str, deque[tuple[int, float]]] = defaultdict(
             lambda: deque(maxlen=MAX_PRINT_HISTORY)
         )
+        # Shadow-only, pool-locked marks for open positions. Never read by the
+        # primary PnL/exit path; populated only for prints whose poolId equals
+        # the migration's poolId. Bounded like ``prints``.
+        self.locked_prints: dict[str, deque[tuple[int, float]]] = defaultdict(
+            lambda: deque(maxlen=MAX_PRINT_HISTORY)
+        )
         # Paper-only route measurement: the latest direct pool snapshot for a
         # candidate mint. Kept out of state and bounded to candidates; it is
         # written into the quote row, never used to make a decision.
         self._direct_snapshots: dict[str, Any] = {}
+        # Shadow-only: direct snapshot restricted to the migration pool. The
+        # primary ``_direct_snapshots`` keyed by mint is unchanged.
+        self._direct_locked_snapshots: dict[str, Any] = {}
         self.trades: list[dict[str, Any]] = []
         self.seen_trades: set[tuple[str, int]] = set()
         self.skips: dict[str, int] = defaultdict(int)
@@ -1633,6 +1668,8 @@ class StreamMigrateLane:
             pool=pool,
             mcap_sol=mcap,
             quote_mint=str(quote_mint),
+            pool_id=str(event.get("poolId") or ""),
+            pool_fee_rate=to_float(event.get("poolFeeRate")),
         )
         self.pending[mint] = pending
         self.candidates_seen += 1
@@ -1658,6 +1695,7 @@ class StreamMigrateLane:
             # Only open positions need a print history; keeping one deque per
             # mint in the whole firehose would leak memory.
             self.prints[mint].append((ts, px))
+            self._track_pool_lock(position, event, ts, px)
             if ts >= position.last_ts:
                 position.last_px = px
                 position.last_ts = ts
@@ -1697,6 +1735,7 @@ class StreamMigrateLane:
                 self.skips["first_print_too_small"] += 1
                 self.pending.pop(mint, None)
                 self._direct_snapshots.pop(mint, None)
+                self._direct_locked_snapshots.pop(mint, None)
                 LOGGER.info(
                     "skip      %s  first buy %.3f SOL < %.2f SOL gate",
                     mint,
@@ -1714,6 +1753,7 @@ class StreamMigrateLane:
                 self.skips["first_print_too_large"] += 1
                 self.pending.pop(mint, None)
                 self._direct_snapshots.pop(mint, None)
+                self._direct_locked_snapshots.pop(mint, None)
                 LOGGER.info(
                     "skip      %s  first buy %.3f SOL >= %.2f SOL cap",
                     mint,
@@ -1724,12 +1764,68 @@ class StreamMigrateLane:
             self.first_print_accepted += 1
             pending.accepted_ts = ts
             pending.accepted_notional_sol = notional
+            pending.accepted_pool_id = str(event.get("poolId") or "")
+            pending.accepted_pool_locked = (
+                bool(
+                    pending.accepted_pool_id
+                    and pending.accepted_pool_id == pending.pool_id
+                )
+                if pending.pool_id
+                else None
+            )
             if self.config.mode == "live" or (
                 self.quotes is not None and self.config.entry_quote_required
             ):
                 self._begin_quoted_open(pending, ts, px)
             else:
                 self._open(pending, ts, px)
+
+    def _track_pool_lock(
+        self,
+        position: Position,
+        event: dict[str, Any],
+        ts: int,
+        px: float,
+    ) -> None:
+        """Shadow-only pool provenance for one print while a position is open.
+
+        The primary mark keeps every print for the mint. This helper records
+        only prints that match the migration's ``poolId`` in
+        ``locked_prints``, and counts the rest. It never changes PnL.
+        """
+        if not position.pool_id:
+            position.unknown_pool_prints += 1
+            return
+        pool_id = str(event.get("poolId") or "")
+        if not pool_id:
+            position.unknown_pool_prints += 1
+        elif pool_id == position.pool_id:
+            self.locked_prints[position.mint].append((ts, px))
+            position.locked_marks_n += 1
+            if (
+                position.locked_mark_min_px is None
+                or px < position.locked_mark_min_px
+            ):
+                position.locked_mark_min_px = px
+                position.locked_mark_min_ts = ts
+            if (
+                position.locked_mark_max_px is None
+                or px > position.locked_mark_max_px
+            ):
+                position.locked_mark_max_px = px
+                position.locked_mark_max_ts = ts
+        else:
+            position.foreign_prints += 1
+
+    @staticmethod
+    def _seed_locked_marks(position: Position, ts: int, px: float) -> None:
+        if not position.entry_pool_locked:
+            return
+        position.locked_mark_min_px = px
+        position.locked_mark_max_px = px
+        position.locked_mark_min_ts = ts
+        position.locked_mark_max_ts = ts
+        position.locked_marks_n = 1
 
     def _observe_mark(self, position: Position, ts: int, px: float) -> None:
         """Track the intrabar mark range while a position is open.
@@ -1830,7 +1926,11 @@ class StreamMigrateLane:
         for _ in range(8):
             attempts += 1
             row = await self._quote_entry(
-                pending.mint, entry_ts, self.config.notional_sol
+                pending.mint,
+                entry_ts,
+                self.config.notional_sol,
+                pool_id=pending.pool_id,
+                pool_fee_rate=pending.pool_fee_rate,
             )
             if row.get("ok"):
                 rejection = self._entry_quote_rejection(row, entry_px)
@@ -1850,6 +1950,8 @@ class StreamMigrateLane:
                 # re-enter it.
                 if self.pending.pop(pending.mint, None) is pending:
                     self.skips[rejection] += 1
+                    self._direct_snapshots.pop(pending.mint, None)
+                    self._direct_locked_snapshots.pop(pending.mint, None)
                 self.quote_inflight.discard(pending.mint)
                 LOGGER.info(
                     "entry quote rejected for %s (%s); candidate dropped",
@@ -1867,6 +1969,8 @@ class StreamMigrateLane:
                         # cannot restart the loop, and count a distinct reason.
                         self.skips["entry_quote_not_ready"] += 1
                         self.pending.pop(pending.mint, None)
+                        self._direct_snapshots.pop(pending.mint, None)
+                        self._direct_locked_snapshots.pop(pending.mint, None)
                         self.quote_inflight.discard(pending.mint)
                         LOGGER.info(
                             "entry quote not ready for %s; candidate dropped",
@@ -2860,11 +2964,18 @@ class StreamMigrateLane:
             entry_sign_ms=fill.sign_ms,
             entry_broadcast_ms=fill.broadcast_ms,
             entry_fill_ratio=fill.fill_ratio,
+            pool_id=pending.pool_id,
+            pool_fee_rate=pending.pool_fee_rate,
+            entry_pool_id=pending.accepted_pool_id,
+            entry_pool_locked=pending.accepted_pool_locked,
         )
         if self.live_blocked_reason == "resumed_open_position":
             self.live_blocked_reason = None
         self.positions[position.mint] = position
         self.prints[position.mint].append((fill_ts, fill.price_sol))
+        if position.entry_pool_locked:
+            self.locked_prints[position.mint].append((fill_ts, fill.price_sol))
+            self._seed_locked_marks(position, fill_ts, fill.price_sol)
         if self._live_balance is not None:
             self._live_balance -= (
                 fill.value_sol + fill.fee_sol + fill.rent_sol
@@ -3353,10 +3464,21 @@ class StreamMigrateLane:
                 or (exit_fill_ratio or 1.0) < 0.99
             ),
             "live": True,
+            "migration_pool_id": position.pool_id or None,
+            "migration_pool_fee_rate": position.pool_fee_rate,
+            "entry_pool_id": position.entry_pool_id or None,
+            "entry_pool_locked": position.entry_pool_locked,
+            "foreign_prints": position.foreign_prints,
+            "unknown_pool_prints": position.unknown_pool_prints,
+            "shadow_locked_min_px": position.locked_mark_min_px,
+            "shadow_locked_max_px": position.locked_mark_max_px,
+            "shadow_locked_marks_n": position.locked_marks_n,
         }
         self._append_trade(trade)
         self.positions.pop(position.mint, None)
         self.prints.pop(position.mint, None)
+        self.locked_prints.pop(position.mint, None)
+        self._direct_locked_snapshots.pop(position.mint, None)
         if (
             self.live_blocked_reason == "resumed_open_position"
             and not self.positions
@@ -3424,9 +3546,16 @@ class StreamMigrateLane:
                 entry_quote and entry_quote.get("entry_impact_fallback")
             ),
             entry_quote_attempts=entry_quote_attempts,
+            pool_id=pending.pool_id,
+            pool_fee_rate=pending.pool_fee_rate,
+            entry_pool_id=pending.accepted_pool_id,
+            entry_pool_locked=pending.accepted_pool_locked,
         )
         self.positions[position.mint] = position
         self.prints[position.mint].append((entry_ts, entry_px))
+        if position.entry_pool_locked:
+            self.locked_prints[position.mint].append((entry_ts, entry_px))
+            self._seed_locked_marks(position, entry_ts, entry_px)
         balance_after = self.balance_sol()
         self.persist_state()
         LOGGER.info(
@@ -3465,6 +3594,7 @@ class StreamMigrateLane:
         if self.pending.pop(pending.mint, None) is not None:
             self.skips["entry_window_expired"] += 1
             self._direct_snapshots.pop(pending.mint, None)
+            self._direct_locked_snapshots.pop(pending.mint, None)
             LOGGER.info("skip      %s  entry window expired", pending.mint)
 
     def _close(
@@ -3481,6 +3611,28 @@ class StreamMigrateLane:
             fee=self.config.fee,
             notional_sol=position.notional_sol,
         )
+        shadow_exit_px: float | None = None
+        shadow_ret: float | None = None
+        shadow_pnl: float | None = None
+        shadow_status = "missing_migration_pool_id"
+        if position.pool_id and not position.entry_pool_id:
+            shadow_status = "unknown_entry_print"
+        elif position.pool_id and position.entry_pool_id != position.pool_id:
+            shadow_status = "foreign_entry_print"
+        elif position.pool_id and position.entry_pool_locked:
+            shadow_exit_px = pick_exit_price(
+                self.locked_prints.get(position.mint, ()),
+                exit_ts,
+                freshness_ms=self.config.freshness_ms,
+            )
+            shadow_ret, shadow_pnl = trade_return(
+                position.entry_px,
+                shadow_exit_px,
+                fee=self.config.fee,
+                notional_sol=position.notional_sol,
+            )
+            shadow_status = "ok" if shadow_exit_px is not None else "write_off"
+
         trade = {
             "mint": position.mint,
             "trigger_ts": position.trigger_ts,
@@ -3501,11 +3653,31 @@ class StreamMigrateLane:
             "entry_quote_attempts": position.entry_quote_attempts,
             "entry_out_amount": position.entry_out_amount,
             "entry_notional_sol": position.entry_notional_sol,
+            # Shadow pool-provenance diagnostics. Primary PnL above is unchanged.
+            "migration_pool_id": position.pool_id or None,
+            "migration_pool_fee_rate": position.pool_fee_rate,
+            "entry_pool_id": position.entry_pool_id or None,
+            "entry_pool_locked": position.entry_pool_locked,
+            "foreign_prints": position.foreign_prints,
+            "unknown_pool_prints": position.unknown_pool_prints,
+            "shadow_locked_status": shadow_status,
+            "shadow_locked_exit_px": shadow_exit_px,
+            "shadow_locked_return_pct": shadow_ret,
+            "shadow_locked_pnl_sol": shadow_pnl,
+            "shadow_locked_min_px": position.locked_mark_min_px,
+            "shadow_locked_max_px": position.locked_mark_max_px,
+            "shadow_locked_min_ts": position.locked_mark_min_ts,
+            "shadow_locked_max_ts": position.locked_mark_max_ts,
+            "shadow_locked_marks_n": position.locked_marks_n,
         }
         self._append_mark(position, exit_ts, exit_px, reason)
         self._append_trade(trade)
         self.positions.pop(position.mint, None)
         self.prints.pop(position.mint, None)
+        self.locked_prints.pop(position.mint, None)
+        if self.quotes is None:
+            self._direct_snapshots.pop(position.mint, None)
+            self._direct_locked_snapshots.pop(position.mint, None)
         balance_after = self.balance_sol()
         self.persist_state()
         stats = self.stats()
@@ -3593,6 +3765,9 @@ class StreamMigrateLane:
             "min_ret": (min_px / entry - 1.0) if entry > 0 else None,
             "max_ret": (max_px / entry - 1.0) if entry > 0 else None,
             "marks_n": position.marks_n,
+            "shadow_locked_min_px": position.locked_mark_min_px,
+            "shadow_locked_max_px": position.locked_mark_max_px,
+            "shadow_locked_marks_n": position.locked_marks_n,
         }
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
         with self.marks_path.open("a", encoding="utf-8") as handle:
@@ -3610,7 +3785,11 @@ class StreamMigrateLane:
         mint = str(event.get("mint") or "").strip()
         if not mint:
             return
-        if mint not in self._direct_snapshots and mint not in self.pending:
+        if (
+            mint not in self._direct_snapshots
+            and mint not in self.pending
+            and mint not in self.positions
+        ):
             return
         snapshot = snapshot_from_event(event)
         if (
@@ -3626,15 +3805,55 @@ class StreamMigrateLane:
             # Bound memory on a long run: evict the oldest candidate, which is
             # the least likely to still be inside its entry window.
             self._direct_snapshots.pop(next(iter(self._direct_snapshots)))
+        if (
+            len(self._direct_locked_snapshots) >= 4096
+            and mint not in self._direct_locked_snapshots
+        ):
+            self._direct_locked_snapshots.pop(
+                next(iter(self._direct_locked_snapshots))
+            )
         self._direct_snapshots[mint] = snapshot
+        pending = self.pending.get(mint)
+        position = self.positions.get(mint)
+        locked_pool = (
+            pending.pool_id
+            if pending is not None and pending.pool_id
+            else (
+                position.pool_id
+                if position is not None and position.pool_id
+                else ""
+            )
+        )
+        if locked_pool and snapshot.pool_id == locked_pool:
+            self._direct_locked_snapshots[mint] = snapshot
 
     def _direct_row(
-        self, mint: str, *, notional_sol: float | None, token_in: float | None
+        self,
+        mint: str,
+        *,
+        notional_sol: float | None,
+        token_in: float | None,
+        locked: bool = False,
     ) -> dict[str, Any]:
-        """Direct pump-amm quote for the same size as the aggregator quote."""
-        snapshot = self._direct_snapshots.get(mint)
+        """Direct pump-amm quote for the same size as the aggregator quote.
+
+        ``locked=True`` uses only the snapshot for the migration's selected
+        pool id. The primary (unlocked) snapshot is unchanged, so existing
+        records remain comparable; the locked row is an additive shadow.
+        """
+        snapshots = (
+            self._direct_locked_snapshots
+            if locked
+            else self._direct_snapshots
+        )
+        snapshot = snapshots.get(mint)
         if snapshot is None:
-            return {"ok": False, "error": "no_direct_snapshot"}
+            error = (
+                "no_direct_locked_snapshot"
+                if locked
+                else "no_direct_snapshot"
+            )
+            return {"ok": False, "error": error}
         common = {
             "source": f"{snapshot.pool}-reserves",
             "pool": snapshot.pool,
@@ -3643,6 +3862,7 @@ class StreamMigrateLane:
             "token_reserve": snapshot.token_reserve,
             "quote_reserve": snapshot.quote_reserve,
             "fee_rate": snapshot.fee_rate,
+            "pool_fee_rate": snapshot.pool_fee_rate,
             "snapshot_ts": snapshot.timestamp_ms,
         }
         try:
@@ -3719,7 +3939,12 @@ class StreamMigrateLane:
         }
 
     async def _quote_entry(
-        self, mint: str, entry_ts: int, notional_sol: float
+        self,
+        mint: str,
+        entry_ts: int,
+        notional_sol: float,
+        pool_id: str = "",
+        pool_fee_rate: float | None = None,
     ) -> dict[str, Any]:
         quoted_at = int(time.time() * 1000)
         row: dict[str, Any] = {
@@ -3728,15 +3953,22 @@ class StreamMigrateLane:
             "entry_ts": entry_ts,
             "notional_sol": notional_sol,
             "quoted_at": quoted_at,
+            "migration_pool_id": pool_id or None,
+            "migration_pool_fee_rate": pool_fee_rate,
         }
         direct = self._direct_row(
             mint, notional_sol=notional_sol, token_in=None
         )
-        if direct.get("ok"):
-            direct["age_ms"] = max(
-                0, quoted_at - int(direct["snapshot_ts"])
-            )
+        direct_locked = self._direct_row(
+            mint, notional_sol=notional_sol, token_in=None, locked=True
+        )
+        for block in (direct, direct_locked):
+            if block.get("ok"):
+                block["age_ms"] = max(
+                    0, quoted_at - int(block["snapshot_ts"])
+                )
         row["direct"] = direct
+        row["direct_locked"] = direct_locked
         started = time.monotonic()
         try:
             assert self.quotes is not None
@@ -3774,13 +4006,20 @@ class StreamMigrateLane:
         route = self._route_row("buy", row, direct)
         if route is not None:
             row["route"] = route
+        route_locked = self._route_row("buy", row, direct_locked)
+        if route_locked is not None:
+            row["route_locked"] = route_locked
         self._append_quote(row)
         return row
 
     async def _observe_entry_quote(self, position: Position) -> None:
         """Record the buy quote when the gate is in record-only mode."""
         row = await self._quote_entry(
-            position.mint, position.entry_ts, self.config.notional_sol
+            position.mint,
+            position.entry_ts,
+            self.config.notional_sol,
+            pool_id=position.pool_id,
+            pool_fee_rate=position.pool_fee_rate,
         )
         if row.get("ok") and row.get("out_amount"):
             position.entry_out_amount = int(row["out_amount"])
@@ -3801,6 +4040,8 @@ class StreamMigrateLane:
             "entry_ts": position.entry_ts,
             "notional_sol": position.notional_sol,
             "quoted_at": int(time.time() * 1000),
+            "migration_pool_id": position.pool_id or None,
+            "migration_pool_fee_rate": position.pool_fee_rate,
         }
         amount_raw = entry_row.get("out_amount") if entry_row else None
         if not amount_raw:
@@ -3821,11 +4062,23 @@ class StreamMigrateLane:
             if token_in
             else {"ok": False, "error": "no_entry_token_amount"}
         )
-        if direct.get("ok"):
-            direct["age_ms"] = max(
-                0, int(row["quoted_at"]) - int(direct["snapshot_ts"])
+        direct_locked = (
+            self._direct_row(
+                position.mint,
+                notional_sol=None,
+                token_in=token_in,
+                locked=True,
             )
+            if token_in
+            else {"ok": False, "error": "no_entry_token_amount"}
+        )
+        for block in (direct, direct_locked):
+            if block.get("ok"):
+                block["age_ms"] = max(
+                    0, int(row["quoted_at"]) - int(block["snapshot_ts"])
+                )
         row["direct"] = direct
+        row["direct_locked"] = direct_locked
         started = time.monotonic()
         try:
             assert self.quotes is not None
@@ -3875,6 +4128,9 @@ class StreamMigrateLane:
         route = self._route_row("sell", row, direct)
         if route is not None:
             row["route"] = route
+        route_locked = self._route_row("sell", row, direct_locked)
+        if route_locked is not None:
+            row["route_locked"] = route_locked
         self._append_quote(row)
         return row
 
@@ -3887,6 +4143,8 @@ class StreamMigrateLane:
             "entry_ts": position.entry_ts,
             "exit_reason": trade.get("exit_reason"),
             "quoted_at": int(time.time() * 1000),
+            "migration_pool_id": position.pool_id or None,
+            "migration_pool_fee_rate": position.pool_fee_rate,
             # The mark-based close this quote is compared with, so one row is
             # self-describing: what the paper lane booked and what the route
             # would have paid (docs/QUOTE_PNL.md). `notional_sol` is the stake
@@ -3902,11 +4160,19 @@ class StreamMigrateLane:
         direct = self._direct_row(
             position.mint, notional_sol=None, token_in=size_tokens
         )
-        if direct.get("ok"):
-            direct["age_ms"] = max(
-                0, int(row["quoted_at"]) - int(direct["snapshot_ts"])
-            )
+        direct_locked = self._direct_row(
+            position.mint,
+            notional_sol=None,
+            token_in=size_tokens,
+            locked=True,
+        )
+        for block in (direct, direct_locked):
+            if block.get("ok"):
+                block["age_ms"] = max(
+                    0, int(row["quoted_at"]) - int(block["snapshot_ts"])
+                )
         row["direct"] = direct
+        row["direct_locked"] = direct_locked
         started = time.monotonic()
         quote = None
         last_exc: Exception | None = None
@@ -3979,8 +4245,12 @@ class StreamMigrateLane:
         route = self._route_row("sell", row, direct)
         if route is not None:
             row["route"] = route
+        route_locked = self._route_row("sell", row, direct_locked)
+        if route_locked is not None:
+            row["route_locked"] = route_locked
         self._append_quote(row)
         self._direct_snapshots.pop(position.mint, None)
+        self._direct_locked_snapshots.pop(position.mint, None)
         return row
 
     # -- notifications ----------------------------------------------------
