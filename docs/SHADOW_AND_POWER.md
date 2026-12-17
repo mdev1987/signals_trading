@@ -52,6 +52,12 @@ trades. It is not yet a full prospective shadow engine for rejected entry
 candidates or live pool-health events; those capabilities require a separate
 prospective design and run-dir contract.
 
+The current lane's `_append_mark()` writes only `shadow_locked_min_px`,
+`shadow_locked_max_px` and `shadow_locked_marks_n`, not an ordered pool-locked
+price path. Pool-locked ratchet rows are therefore reported unavailable on
+normal lane-generated `marks.jsonl`; a future ratchet study must first record
+an ordered selected-pool mark stream.
+
 ## 2. Sequential / power report (`src/power_gate.py`)
 
 The minimum meaningful effect (MME) must be passed explicitly and comes from a
@@ -88,9 +94,10 @@ Behavior:
   (`blocked_inference_quality: preliminary_low_block_count`,
   `blocked_uncertainty_preliminary: true`,
   `blocked_uncertainty_reliable_for_consequential_decisions: false`) with
-  `minimum_reliable_blocks = 10`; two blocks technically identify a
-  between-block variance but are not stable cluster-bootstrap inference for a
-  consequential decision;
+  `minimum_reliable_blocks = 10`; ten blocks is an operational minimum, not a
+  mathematical guarantee of reliable inference, and two blocks technically
+  identify a between-block variance but are not stable cluster-bootstrap
+  inference for a consequential decision;
 * the sequential statistic is
   `z_vs_mme = (mean_pnl − mme) / blocked_se` with an O'Brien-Fleming-shaped
   monitoring boundary `z_alpha / sqrt(min(n / planned_n, 1))`; status reports

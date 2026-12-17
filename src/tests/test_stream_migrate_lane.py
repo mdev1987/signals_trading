@@ -330,6 +330,80 @@ class LaneTests(unittest.TestCase):
             0.1 * (2.0 * 0.9875 / 1.0125 - 1.0),
         )
 
+    def test_pre_entry_event_cannot_alter_locked_marks(self) -> None:
+        self.feed(migrate(poolId="POOL-A", tokensInPool=1_000_000.0))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        # Delayed event timestamped before the accepted entry print.
+        self.feed(buy(1_000_050, 5e-7, pool_id="POOL-A"))
+        position = self.lane.positions["MINT"]
+        self.assertEqual(position.locked_marks_n, 1)
+        self.assertEqual(position.locked_last_ts, 1_000_100)
+        self.assertEqual(position.locked_last_px, 1e-6)
+        self.assertEqual(position.locked_mark_min_ts, 1_000_100)
+        self.assertEqual(position.locked_mark_min_px, 1e-6)
+        self.assertEqual(position.locked_mark_max_px, 1e-6)
+        self.assertEqual(
+            list(self.lane.locked_prints["MINT"]), [(1_000_100, 1e-6)]
+        )
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_marks_n"], 1)
+        self.assertEqual(trade["shadow_locked_min_px"], 1e-6)
+
+    def test_post_horizon_event_cannot_alter_locked_marks(self) -> None:
+        self.feed(migrate(poolId="POOL-A", tokensInPool=1_000_000.0))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        # Arrives before the close tick but its event time is past the 60 s
+        # holding horizon.
+        self.feed(buy(1_060_101, 5e-6, pool_id="POOL-A"))
+        position = self.lane.positions["MINT"]
+        self.assertEqual(position.locked_marks_n, 1)
+        self.assertEqual(position.locked_last_ts, 1_000_100)
+        self.assertEqual(position.locked_last_px, 1e-6)
+        self.assertEqual(position.locked_mark_max_px, 1e-6)
+        self.assertEqual(position.locked_mark_max_ts, 1_000_100)
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_max_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_marks_n"], 1)
+
+    def test_older_in_window_event_keeps_min_max_but_not_persisted_latest(self) -> None:
+        self.feed(migrate(poolId="POOL-A", tokensInPool=1_000_000.0))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.feed(buy(1_030_000, 2e-6, pool_id="POOL-A"))
+        # In-window but timestamped between entry and the 1_030_000 mark.
+        self.feed(buy(1_020_000, 5e-7, pool_id="POOL-A"))
+        position = self.lane.positions["MINT"]
+        self.assertEqual(position.locked_marks_n, 3)
+        self.assertEqual(position.locked_mark_min_px, 5e-7)
+        self.assertEqual(position.locked_mark_min_ts, 1_020_000)
+        self.assertEqual(position.locked_mark_max_px, 2e-6)
+        self.assertEqual(position.locked_mark_max_ts, 1_030_000)
+        self.assertEqual(position.locked_last_ts, 1_030_000)
+        self.assertEqual(position.locked_last_px, 2e-6)
+        self.lane.persist_state()
+
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_040_100)
+        restored_pos = restored.positions["MINT"]
+        self.assertEqual(restored_pos.locked_last_ts, 1_030_000)
+        self.assertEqual(restored_pos.locked_last_px, 2e-6)
+        self.assertEqual(restored_pos.locked_marks_n, 3)
+        self.assertEqual(
+            list(restored.locked_prints["MINT"]), [(1_030_000, 2e-6)]
+        )
+        restored.close_due(1_060_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_min_px"], 5e-7)
+        self.assertEqual(trade["shadow_locked_max_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_marks_n"], 3)
+
     def test_restored_locked_mark_that_is_stale_writes_off(self) -> None:
         config = LaneConfig(
             run_dir=Path(self.tmp.name),

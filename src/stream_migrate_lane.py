@@ -1836,7 +1836,13 @@ class StreamMigrateLane:
         The primary mark keeps every print for the mint. This helper records
         only prints that match the migration's ``poolId`` in
         ``locked_prints``, and counts the rest. It never changes PnL.
+        Events outside the holding window are ignored even when they arrive
+        while the position is still open; in-window out-of-order events remain
+        in the mark history for min/max, but cannot replace the latest mark.
         """
+        deadline = position.entry_ts + self.config.horizon_ms
+        if ts < position.entry_ts or ts > deadline:
+            return
         if not position.pool_id:
             position.unknown_pool_prints += 1
             return
@@ -1846,8 +1852,12 @@ class StreamMigrateLane:
         elif pool_id == position.pool_id:
             self.locked_prints[position.mint].append((ts, px))
             position.locked_marks_n += 1
-            position.locked_last_ts = ts
-            position.locked_last_px = px
+            if (
+                position.locked_last_ts is None
+                or ts >= position.locked_last_ts
+            ):
+                position.locked_last_ts = ts
+                position.locked_last_px = px
             if (
                 position.locked_mark_min_px is None
                 or px < position.locked_mark_min_px
