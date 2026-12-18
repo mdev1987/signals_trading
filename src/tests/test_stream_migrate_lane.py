@@ -4002,6 +4002,20 @@ class DirectRouteMeasurementTests(unittest.TestCase):
             lane.handle_raw(json.dumps(raw))
             lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
             await asyncio.sleep(0.15)
+            # In-window selected-pool snapshot for the exit measurement.
+            snapshot_event = buy(1_030_000, 2e-6)
+            snapshot_event.update(
+                {
+                    "poolId": "POOL",
+                    "pool": "pump-amm",
+                    "tokensInPool": 900_000.0,
+                    "quoteInPool": 50.0,
+                    "virtualQuoteInPool": 0.0,
+                    "poolFeeRate": 0.003,
+                    "solRouteFeeRate": 0.003,
+                }
+            )
+            lane.handle_raw(json.dumps(snapshot_event))
             lane.close_due(1_060_100)
             await asyncio.sleep(0.15)
             rows = [
@@ -4023,6 +4037,9 @@ class DirectRouteMeasurementTests(unittest.TestCase):
             )
             self.assertTrue(exit_row["direct_locked"]["ok"])
             self.assertEqual(exit_row["direct_locked"]["pool_id"], "POOL")
+            self.assertEqual(
+                exit_row["direct_locked"]["snapshot_ts"], 1_030_000
+            )
             self.assertIn("route_locked", exit_row)
             self.assertNotIn("MINT", lane._direct_snapshots)
             self.assertNotIn("MINT", lane._direct_locked_snapshots)
@@ -4177,6 +4194,157 @@ class DirectRouteMeasurementTests(unittest.TestCase):
             self.assertEqual(
                 lane._direct_snapshots["MINT"].timestamp_ms, 1_020_000
             )
+
+    def test_migration_snapshot_predating_entry_cannot_be_exit_locked_snapshot(
+        self,
+    ) -> None:
+        class Routed:
+            async def entry_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=200_000_000_000,
+                    router="dflow",
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=300_000_000,
+                    router="okx",
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Routed())
+            lane.handle_raw(
+                json.dumps(
+                    migrate(
+                        poolId="POOL-A",
+                        tokensInPool=1_000_000.0,
+                        quoteInPool=40.0,
+                        virtualQuoteInPool=0.0,
+                        poolFeeRate=0.003,
+                        solRouteFeeRate=0.003,
+                    )
+                )
+            )
+            lane.handle_raw(
+                json.dumps(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+            )
+            await asyncio.sleep(0.15)
+            lane.close_due(1_060_100)
+            await asyncio.sleep(0.15)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            entry = next(row for row in rows if row["kind"] == "entry")
+            self.assertTrue(entry["direct_locked"]["ok"])
+            self.assertEqual(
+                entry["direct_locked"]["snapshot_ts"], 1_000_000
+            )
+            exit_row = next(row for row in rows if row["kind"] == "exit")
+            self.assertFalse(exit_row["direct_locked"]["ok"])
+            self.assertEqual(
+                exit_row["direct_locked"]["error"],
+                "direct_locked_snapshot_outside_holding_window",
+            )
+            self.assertFalse(exit_row["direct"]["ok"])
+            self.assertNotIn("route_locked", exit_row)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_delayed_quote_cannot_store_post_horizon_locked_snapshot(
+        self,
+    ) -> None:
+        class Delayed:
+            def __init__(self) -> None:
+                self.entry_started = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def entry_quote(self, *args, **kwargs):
+                self.entry_started.set()
+                await self.release.wait()
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=200_000_000_000,
+                    router="dflow",
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=300_000_000,
+                    router="okx",
+                )
+
+        async def scenario(tmp: str) -> None:
+            quotes = Delayed()
+            lane = self._lane(tmp, quotes=quotes)
+            lane.handle_raw(
+                json.dumps(
+                    migrate(
+                        poolId="POOL-A",
+                        tokensInPool=1_000_000.0,
+                        quoteInPool=40.0,
+                        virtualQuoteInPool=0.0,
+                        poolFeeRate=0.003,
+                        solRouteFeeRate=0.003,
+                    )
+                )
+            )
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(
+                        1_000_100, 1e-6, tokens=900_000.0, quote=50.0
+                    )
+                )
+            )
+            await asyncio.wait_for(quotes.entry_started.wait(), timeout=1.0)
+            # The accepted entry is still waiting on its Jupiter quote. A
+            # post-horizon selected-pool snapshot must not update the snapshot
+            # reserved for the eventual exit comparison.
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(
+                        1_060_101, 9e-6, tokens=500_000.0, quote=80.0
+                    )
+                )
+            )
+            self.assertEqual(
+                lane._direct_locked_snapshots["MINT"].timestamp_ms, 1_000_100
+            )
+            quotes.release.set()
+            await asyncio.sleep(0.15)
+            self.assertEqual(
+                lane.positions["MINT"].entry_ts, 1_000_100
+            )
+            lane.close_due(1_060_100)
+            await asyncio.sleep(0.15)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            exit_row = next(row for row in rows if row["kind"] == "exit")
+            self.assertTrue(exit_row["direct_locked"]["ok"])
+            self.assertEqual(
+                exit_row["direct_locked"]["snapshot_ts"], 1_000_100
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
 
     def test_entry_without_pool_reserves_is_marked_unknown(self) -> None:
         class Routed:

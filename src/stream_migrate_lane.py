@@ -3955,6 +3955,22 @@ class StreamMigrateLane:
                 else ""
             )
         )
+        # Entry-time snapshots stay available for the entry quote, but any
+        # snapshot destined for an already-accepted entry or an open position's
+        # exit comparison must lie inside its holding window. An accepted entry
+        # whose quote is still resolving has not created a Position yet, so the
+        # window is anchored on pending.accepted_ts.
+        window: tuple[int, int] | None = None
+        if position is not None:
+            window = (
+                position.entry_ts,
+                position.entry_ts + self.config.horizon_ms,
+            )
+        elif pending is not None and pending.accepted_ts is not None:
+            window = (
+                pending.accepted_ts,
+                pending.accepted_ts + self.config.horizon_ms,
+            )
         if locked_pool and snapshot.pool_id == locked_pool:
             current = self._direct_locked_snapshots.get(mint)
             # Never let an older snapshot replace a newer selected-pool view,
@@ -3962,15 +3978,8 @@ class StreamMigrateLane:
             accept = current is None or (
                 snapshot.timestamp_ms >= current.timestamp_ms
             )
-            if accept and position is not None:
-                # Once the position is open, only snapshots inside its
-                # holding window describe the mark the shadow is measuring.
-                deadline = position.entry_ts + self.config.horizon_ms
-                accept = (
-                    position.entry_ts
-                    <= snapshot.timestamp_ms
-                    <= deadline
-                )
+            if accept and window is not None:
+                accept = window[0] <= snapshot.timestamp_ms <= window[1]
             if accept:
                 self._direct_locked_snapshots[mint] = snapshot
 
@@ -3981,12 +3990,16 @@ class StreamMigrateLane:
         notional_sol: float | None,
         token_in: float | None,
         locked: bool = False,
+        window: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         """Direct pump-amm quote for the same size as the aggregator quote.
 
         ``locked=True`` uses only the snapshot for the migration's selected
         pool id. The primary (unlocked) snapshot is unchanged, so existing
         records remain comparable; the locked row is an additive shadow.
+        ``window=(start, end)`` enforces holding-window provenance for
+        post-entry measurements; entry quotes leave it unset so the entry-time
+        snapshot remains usable.
         """
         snapshots = (
             self._direct_locked_snapshots
@@ -3999,6 +4012,15 @@ class StreamMigrateLane:
                 "no_direct_locked_snapshot"
                 if locked
                 else "no_direct_snapshot"
+            )
+            return {"ok": False, "error": error}
+        if window is not None and not (
+            window[0] <= snapshot.timestamp_ms <= window[1]
+        ):
+            error = (
+                "direct_locked_snapshot_outside_holding_window"
+                if locked
+                else "direct_snapshot_outside_holding_window"
             )
             return {"ok": False, "error": error}
         common = {
@@ -4202,9 +4224,16 @@ class StreamMigrateLane:
             if entry_price
             else None
         )
+        holding_window = (
+            position.entry_ts,
+            position.entry_ts + self.config.horizon_ms,
+        )
         direct = (
             self._direct_row(
-                position.mint, notional_sol=None, token_in=token_in
+                position.mint,
+                notional_sol=None,
+                token_in=token_in,
+                window=holding_window,
             )
             if token_in
             else {"ok": False, "error": "no_entry_token_amount"}
@@ -4215,6 +4244,7 @@ class StreamMigrateLane:
                 notional_sol=None,
                 token_in=token_in,
                 locked=True,
+                window=holding_window,
             )
             if token_in
             else {"ok": False, "error": "no_entry_token_amount"}
@@ -4304,14 +4334,22 @@ class StreamMigrateLane:
         }
         size_tokens = position.notional_sol / position.entry_px
         amount_raw = position.entry_out_amount
+        holding_window = (
+            position.entry_ts,
+            position.entry_ts + self.config.horizon_ms,
+        )
         direct = self._direct_row(
-            position.mint, notional_sol=None, token_in=size_tokens
+            position.mint,
+            notional_sol=None,
+            token_in=size_tokens,
+            window=holding_window,
         )
         direct_locked = self._direct_row(
             position.mint,
             notional_sol=None,
             token_in=size_tokens,
             locked=True,
+            window=holding_window,
         )
         for block in (direct, direct_locked):
             if block.get("ok"):

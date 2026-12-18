@@ -64,9 +64,13 @@ min or max mark is dropped and the newest remaining valid mark is recovered,
 or the row fails closed when none survives. Trade and mark rows carry
 `shadow_locked_marks_validated` and `shadow_locked_marks_unvalidated_n`;
 legacy states written before timestamp validation report their historical
-count as unvalidated instead of claiming a clean history. `direct_locked` /
-`route_locked` snapshots for an open position update only inside the holding
-window and never replace a newer snapshot with an older one.
+count as unvalidated instead of claiming a clean history. Entry quotes keep the
+entry-time snapshot, while post-entry sell measurements (`roundtrip` and
+`exit`) require `position.entry_ts <= snapshot.timestamp_ms <=
+position.entry_ts + horizon_ms` and fail closed otherwise. Locked snapshots
+update only inside that window — including while an accepted entry is still
+waiting on its Jupiter quote, anchored on `pending.accepted_ts` — and never
+replace a newer snapshot with an older one.
 
 ## 2. Sequential / power report (`src/power_gate.py`)
 
