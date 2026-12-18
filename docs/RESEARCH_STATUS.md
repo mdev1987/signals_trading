@@ -1,33 +1,40 @@
-# Research status — 2026-12-16
+# Research status — 2026-12-18
 
-**Current (2026-12-16):** the deployed lane is **v8-nocap**
-(`stream-migrate`,
-`output/paper/stream_migrate_v8_nocap_20261216`) and it is paper-only. It is a
-new sample with the first-print cap off; the printcap10 sample is frozen at
-**15 closed, +0.0071 SOL, PF 1.0312** and is never extended, pooled or retuned.
-The parent **v8-directentry** sample
-(`stream_migrate_v8_directentry_20261213`) is also frozen at its last trade. It
-reached its **300-close checkpoint on 2026-12-14 23:31 UTC**:
-**+1.9688 SOL, PF 1.66, 56.0 % win, median +4.3 %, crash 1.67 %, 0 forced
-closes**, gate audited 300/300 with minimum first print 0.50 SOL — no
-falsification rule fired, so it continued (a keep/stop answer, not an edge
-verdict). Marking exits at the recorded Jupiter exit quote instead of the feed
-print gives **+1.1062 SOL, PF 1.34, 90 % CI [−0.00054, +0.00783]**, the number
-the live canary has to match. The relevant pre-registrations are
+**Current (2026-12-18):** the deployed lane is **v8-printcap10** (forward
+re-test) in a new run directory
+`output/paper/stream_migrate_v8_printcap10_20261218`, paper-only
+(`LIVE_TRADING_ENABLED=0`). It re-runs the single rule "abandon a mint whose
+first qualifying BUY print is `>= 10 SOL`" in a fresh sample; see
+[`V8_PRINTCAP10_FORWARD_20261218.md`](V8_PRINTCAP10_FORWARD_20261218.md). The
+previous **v8-nocap** sample
+(`output/paper/stream_migrate_v8_nocap_20261216`) was stopped and frozen at
+**303 closed** after its **300-close checkpoint failed on concentration and
+first-print mix**: +1.2632 SOL, PF 1.37, win 54.0 %, `crash60` 1.67 %, 0 forced
+closes, but top-5 PnL was **145.6 % of net**, the best trade alone was
+**92.6 %**, and excluding it left +0.0935 SOL at PF 1.03. The `>= 10 SOL`
+first-print cohort lost −0.9998 SOL (PF 0.29) while `< 10 SOL` made +2.2630 SOL
+(PF 2.13); hybrid quote PnL was +1.0177 SOL (PF 1.30) and −0.0275 SOL without
+the best trade. Full record:
+[`V8_NOCAP_CHECKPOINT_300.md`](V8_NOCAP_CHECKPOINT_300.md). The earlier
+`v8-printcap10_20261216` sample stays frozen at **15 closed, +0.0071 SOL, PF
+1.0312** and is never extended or pooled. The parent **v8-directentry** sample
+(`stream_migrate_v8_directentry_20261213`) is frozen at its last trade; its
+**300-close checkpoint on 2026-12-14 23:31 UTC** was **+1.9688 SOL, PF 1.66,
+56.0 % win, median +4.3 %, crash 1.67 %, 0 forced closes** (hybrid read
++1.1062 SOL, PF 1.34). Relevant pre-registrations:
 [`DIRECTENTRY_PREREGISTRATION.md`](DIRECTENTRY_PREREGISTRATION.md),
 [`FIRSTQUOTE_PREREGISTRATION.md`](FIRSTQUOTE_PREREGISTRATION.md),
-[`PRINTCAP_PREREGISTRATION.md`](PRINTCAP_PREREGISTRATION.md) and
-[`NOCAP_PREREGISTRATION.md`](NOCAP_PREREGISTRATION.md); the full checkpoint is
+[`PRINTCAP_PREREGISTRATION.md`](PRINTCAP_PREREGISTRATION.md),
+[`NOCAP_PREREGISTRATION.md`](NOCAP_PREREGISTRATION.md) and
+[`V8_PRINTCAP10_FORWARD_20261218.md`](V8_PRINTCAP10_FORWARD_20261218.md); the
+directentry checkpoint is
 [`V8_DIRECTENTRY_CHECKPOINT_300.md`](V8_DIRECTENTRY_CHECKPOINT_300.md). Live
 trading is disabled. The firstquote gate was **shelved** on 2026-12-16 (retry
-cohort mean −0.00415 SOL/trade, 90 % CI included 0). `v8-printcap10` was
-activated and then **frozen at 15 closes** after the archive replay failed to
-support the cap: on the latest five archive days (14:00–23:59 UTC) cap10 made
-**+1.3325 SOL over 172 trades** versus uncapped **+6.8829 SOL over 310** after
-excluding implausible >10×-pool prints, with better uncapped PF and tail. The
-replay has data artifacts, so the no-cap rule is being re-tested forward rather
-than assumed correct. The narrative below is the research trail from 2026-12-06
-and is kept as evidence.
+cohort mean −0.00415 SOL/trade, 90 % CI included 0). The archive replay that
+had argued against the cap has implausible print artifacts and is superseded
+as evidence by the two live samples, which both show the `>= 10 SOL` cohort
+losing. The narrative below is the research trail from 2026-12-06 and is kept
+as evidence.
 
 Historical status (2026-12-06): **v4 and v5 passed their pre-registered paper checkpoints and are
 frozen. v5 (`pump-amm` only) closed 300 trades at +0.8077 SOL, PF 1.373,

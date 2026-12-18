@@ -1006,3 +1006,22 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   Verified with mocked execution only (**1,172 tests passed, 111 subtests**).
   No key was read and no transaction was signed or broadcast. See
   [`LIVE_READINESS.md`](LIVE_READINESS.md) §7.
+* **2026-12-18 — `v8-nocap` 300-close checkpoint: failed on concentration,
+  frozen at 303 closes.** First 300 closes: **+1.2632 SOL, PF 1.37, 54.0 %
+  wins, `crash60` 1.67 %, 0 forced closes**. Top-5 PnL was **145.6 % of net**,
+  the best trade alone **92.6 %**, and the remaining 299 trades made +0.0935
+  SOL at PF 1.03. First print `< 10 SOL`: n=159, +2.2630 SOL, PF 2.13; `>= 10
+  SOL`: n=141, −0.9998 SOL, PF 0.29. Hybrid quote PnL +1.0177 SOL, PF 1.30
+  (−0.0275 SOL / PF 0.99 excluding the best trade). The lane was stopped with
+  0 open / 0 pending; the directory is frozen and never extended or pooled.
+  Full record: [`V8_NOCAP_CHECKPOINT_300.md`](V8_NOCAP_CHECKPOINT_300.md).
+* **2026-12-18 — VPS synced to `ac35907`; `v8-printcap10` forward re-test
+  pre-registered and activated.** The VPS repo was fast-forwarded from
+  `3964cc7` to `ac35907` (after removing the two untracked duplicates that
+  were byte-identical to tracked files), so the provenance/timestamp
+  instrumentation is active for the new sample. New run directory
+  `output/paper/stream_migrate_v8_printcap10_20261218` with
+  `LANE_MAX_FIRST_PRINT_SOL=10`; the frozen directories are never extended or
+  pooled. Pre-registration:
+  [`V8_PRINTCAP10_FORWARD_20261218.md`](V8_PRINTCAP10_FORWARD_20261218.md).
+  Paper only; `LIVE_TRADING_ENABLED=0`.
