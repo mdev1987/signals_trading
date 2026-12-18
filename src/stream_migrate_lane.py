@@ -45,6 +45,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import signal
@@ -550,6 +551,12 @@ class Position:
     locked_mark_min_ts: int | None = None
     locked_mark_max_ts: int | None = None
     locked_marks_n: int = 0
+    # True only when every mark counted in ``locked_marks_n`` was recorded by
+    # code that enforced the holding-window timestamp boundary. Legacy state
+    # counts are kept separately because their history cannot be reconstructed
+    # reliably from min/max/last alone.
+    locked_marks_timestamp_valid: bool = False
+    locked_marks_unvalidated_n: int = 0
     # Last pool-locked mark, persisted so a resumed position can restore the
     # tail of ``locked_prints`` after a process restart. The full deque is not
     # serialized; ``pick_exit_price`` only needs the latest mark within the
@@ -1536,44 +1543,84 @@ class StreamMigrateLane:
             self.prints[position.mint].append(
                 (position.last_ts, position.last_px)
             )
-            locked_ts = position.locked_last_ts
-            locked_px = position.locked_last_px
-            if locked_ts is None or locked_px is None:
-                # States written before ``locked_last_*`` existed still have
-                # the pool-locked min/max marks. Recover the most recent one by
-                # timestamp rather than leaving a resumed position with an
-                # empty locked deque.
-                candidates = []
-                if (
-                    position.locked_mark_min_ts is not None
-                    and position.locked_mark_min_px is not None
-                ):
-                    candidates.append(
-                        (
-                            position.locked_mark_min_ts,
-                            position.locked_mark_min_px,
-                        )
-                    )
-                if (
-                    position.locked_mark_max_ts is not None
-                    and position.locked_mark_max_px is not None
-                ):
-                    candidates.append(
-                        (
-                            position.locked_mark_max_ts,
-                            position.locked_mark_max_px,
-                        )
-                    )
-                if candidates:
-                    locked_ts, locked_px = max(candidates)
-            if locked_ts is not None and locked_px is not None:
-                self.locked_prints[position.mint].append(
-                    (int(locked_ts), float(locked_px))
+            # Sanitize every restored pool-locked timestamp, not only a
+            # missing ``locked_last_*`` pair. Older code could persist marks
+            # from before entry or after the holding deadline.
+            deadline = position.entry_ts + self.config.horizon_ms
+
+            def valid_locked_mark(ts: object, px: object) -> bool:
+                if ts is None or px is None:
+                    return False
+                try:
+                    ts_int = int(ts)
+                    px_float = float(px)
+                except (TypeError, ValueError, OverflowError):
+                    return False
+                return (
+                    position.entry_ts <= ts_int <= deadline
+                    and math.isfinite(px_float)
+                    and px_float > 0.0
                 )
-                if position.locked_last_ts is None:
-                    position.locked_last_ts = int(locked_ts)
-                if position.locked_last_px is None:
-                    position.locked_last_px = float(locked_px)
+
+            last_valid = valid_locked_mark(
+                position.locked_last_ts, position.locked_last_px
+            )
+            min_valid = valid_locked_mark(
+                position.locked_mark_min_ts, position.locked_mark_min_px
+            )
+            max_valid = valid_locked_mark(
+                position.locked_mark_max_ts, position.locked_mark_max_px
+            )
+            if not min_valid:
+                position.locked_mark_min_px = None
+                position.locked_mark_min_ts = None
+            if not max_valid:
+                position.locked_mark_max_px = None
+                position.locked_mark_max_ts = None
+            if not last_valid:
+                position.locked_last_px = None
+                position.locked_last_ts = None
+
+            candidates: list[tuple[int, float]] = []
+            for is_valid, ts, px in (
+                (last_valid, position.locked_last_ts, position.locked_last_px),
+                (min_valid, position.locked_mark_min_ts, position.locked_mark_min_px),
+                (max_valid, position.locked_mark_max_ts, position.locked_mark_max_px),
+            ):
+                if is_valid:
+                    candidates.append((int(ts), float(px)))  # type: ignore[arg-type]
+            if candidates:
+                locked_ts, locked_px = max(candidates)
+                self.locked_prints[position.mint].append(
+                    (locked_ts, locked_px)
+                )
+                position.locked_last_ts = locked_ts
+                position.locked_last_px = locked_px
+
+            # A state written before the validation flag existed cannot prove
+            # its historical count was timestamp-clean. Preserve the count as
+            # legacy/unvalidated instead of presenting it as validated.
+            if "locked_marks_timestamp_valid" not in raw:
+                position.locked_marks_timestamp_valid = False
+                position.locked_marks_unvalidated_n = max(
+                    position.locked_marks_unvalidated_n,
+                    position.locked_marks_n,
+                )
+            elif position.locked_marks_timestamp_valid:
+                fully_valid = last_valid and min_valid and max_valid
+                if not fully_valid and position.locked_marks_n > 0:
+                    position.locked_marks_timestamp_valid = False
+                    position.locked_marks_unvalidated_n = max(
+                        position.locked_marks_unvalidated_n,
+                        position.locked_marks_n,
+                    )
+                else:
+                    position.locked_marks_unvalidated_n = 0
+            else:
+                position.locked_marks_unvalidated_n = max(
+                    position.locked_marks_unvalidated_n,
+                    position.locked_marks_n,
+                )
             if position.entry_ts + self.config.horizon_ms <= now:
                 if self.config.mode == "live":
                     # Never write off a live position: the tokens are on chain.
@@ -1858,6 +1905,12 @@ class StreamMigrateLane:
             ):
                 position.locked_last_ts = ts
                 position.locked_last_px = px
+            # A new mark is validated by construction, but the cumulative
+            # count may still include marks restored from a legacy state whose
+            # timestamps could not be checked.
+            position.locked_marks_timestamp_valid = (
+                position.locked_marks_unvalidated_n == 0
+            )
             if (
                 position.locked_mark_min_px is None
                 or px < position.locked_mark_min_px
@@ -1884,6 +1937,8 @@ class StreamMigrateLane:
         position.locked_marks_n = 1
         position.locked_last_ts = ts
         position.locked_last_px = px
+        position.locked_marks_timestamp_valid = True
+        position.locked_marks_unvalidated_n = 0
 
     def _observe_mark(self, position: Position, ts: int, px: float) -> None:
         """Track the intrabar mark range while a position is open.
@@ -3531,6 +3586,12 @@ class StreamMigrateLane:
             "shadow_locked_min_px": position.locked_mark_min_px,
             "shadow_locked_max_px": position.locked_mark_max_px,
             "shadow_locked_marks_n": position.locked_marks_n,
+            "shadow_locked_marks_validated": (
+                position.locked_marks_timestamp_valid
+            ),
+            "shadow_locked_marks_unvalidated_n": (
+                position.locked_marks_unvalidated_n
+            ),
         }
         self._append_trade(trade)
         self.positions.pop(position.mint, None)
@@ -3727,6 +3788,12 @@ class StreamMigrateLane:
             "shadow_locked_min_ts": position.locked_mark_min_ts,
             "shadow_locked_max_ts": position.locked_mark_max_ts,
             "shadow_locked_marks_n": position.locked_marks_n,
+            "shadow_locked_marks_validated": (
+                position.locked_marks_timestamp_valid
+            ),
+            "shadow_locked_marks_unvalidated_n": (
+                position.locked_marks_unvalidated_n
+            ),
         }
         self._append_mark(position, exit_ts, exit_px, reason)
         self._append_trade(trade)
@@ -3826,6 +3893,12 @@ class StreamMigrateLane:
             "shadow_locked_min_px": position.locked_mark_min_px,
             "shadow_locked_max_px": position.locked_mark_max_px,
             "shadow_locked_marks_n": position.locked_marks_n,
+            "shadow_locked_marks_validated": (
+                position.locked_marks_timestamp_valid
+            ),
+            "shadow_locked_marks_unvalidated_n": (
+                position.locked_marks_unvalidated_n
+            ),
         }
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
         with self.marks_path.open("a", encoding="utf-8") as handle:
@@ -3883,7 +3956,23 @@ class StreamMigrateLane:
             )
         )
         if locked_pool and snapshot.pool_id == locked_pool:
-            self._direct_locked_snapshots[mint] = snapshot
+            current = self._direct_locked_snapshots.get(mint)
+            # Never let an older snapshot replace a newer selected-pool view,
+            # even if it arrives late.
+            accept = current is None or (
+                snapshot.timestamp_ms >= current.timestamp_ms
+            )
+            if accept and position is not None:
+                # Once the position is open, only snapshots inside its
+                # holding window describe the mark the shadow is measuring.
+                deadline = position.entry_ts + self.config.horizon_ms
+                accept = (
+                    position.entry_ts
+                    <= snapshot.timestamp_ms
+                    <= deadline
+                )
+            if accept:
+                self._direct_locked_snapshots[mint] = snapshot
 
     def _direct_row(
         self,

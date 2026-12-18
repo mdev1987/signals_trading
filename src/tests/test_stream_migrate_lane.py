@@ -446,6 +446,79 @@ class LaneTests(unittest.TestCase):
         self.assertEqual(trade["shadow_locked_exit_px"], 2e-6)
         self.assertEqual(trade["shadow_locked_status"], "ok")
 
+    def test_invalid_persisted_locked_last_mark_is_rejected(self) -> None:
+        """Issue A: a pre-entry persisted latest mark cannot be restored."""
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=30_000,
+            freshness_ms=60_000,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate(poolId="POOL-A")))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, pool_id="POOL-A")))
+        lane.persist_state()
+        state_path = Path(self.tmp.name) / "state.json"
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        row = payload["positions"][0]
+        row["locked_last_ts"] = 1_000_050
+        row["locked_last_px"] = 5e-7
+        state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        restored = StreamMigrateLane(config, {})
+        restored.load_state(now_ms=1_010_000)
+        restored_pos = restored.positions["MINT"]
+        self.assertEqual(restored_pos.locked_last_ts, 1_000_100)
+        self.assertEqual(restored_pos.locked_last_px, 1e-6)
+        self.assertEqual(
+            list(restored.locked_prints["MINT"]), [(1_000_100, 1e-6)]
+        )
+        self.assertFalse(restored_pos.locked_marks_timestamp_valid)
+        self.assertEqual(restored_pos.locked_marks_unvalidated_n, 1)
+        restored.close_due(1_030_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_return_pct"], 0.0)
+        self.assertFalse(trade["shadow_locked_marks_validated"])
+        self.assertEqual(trade["shadow_locked_marks_unvalidated_n"], 1)
+
+    def test_invalid_persisted_min_max_marks_are_dropped(self) -> None:
+        self.feed(migrate(poolId="POOL-A"))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.feed(buy(1_030_000, 2e-6, pool_id="POOL-A"))
+        self.lane.persist_state()
+        state_path = Path(self.tmp.name) / "state.json"
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        row = payload["positions"][0]
+        row["locked_mark_min_ts"] = 1_000_050
+        row["locked_mark_min_px"] = 5e-7
+        row["locked_mark_max_ts"] = 1_070_000
+        row["locked_mark_max_px"] = 9e-6
+        state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_040_100)
+        restored_pos = restored.positions["MINT"]
+        self.assertIsNone(restored_pos.locked_mark_min_ts)
+        self.assertIsNone(restored_pos.locked_mark_min_px)
+        self.assertIsNone(restored_pos.locked_mark_max_ts)
+        self.assertIsNone(restored_pos.locked_mark_max_px)
+        self.assertEqual(restored_pos.locked_last_ts, 1_030_000)
+        self.assertEqual(restored_pos.locked_last_px, 2e-6)
+        self.assertEqual(
+            list(restored.locked_prints["MINT"]), [(1_030_000, 2e-6)]
+        )
+        self.assertFalse(restored_pos.locked_marks_timestamp_valid)
+        self.assertEqual(restored_pos.locked_marks_unvalidated_n, 2)
+        restored.close_due(1_060_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 2e-6)
+        self.assertIsNone(trade["shadow_locked_min_px"])
+        self.assertIsNone(trade["shadow_locked_max_px"])
+
     def test_foreign_entry_print_is_not_pool_locked(self) -> None:
         self.feed(migrate(poolId="POOL-A"))
         self.feed(buy(1_000_100, 2e-6, pool_id="POOL-B"))
@@ -4001,6 +4074,108 @@ class DirectRouteMeasurementTests(unittest.TestCase):
             self.assertEqual(locked["pool_id"], "POOL-A")
             self.assertNotEqual(
                 direct["price_sol"], locked["price_sol"]
+            )
+
+    @staticmethod
+    def _pool_event(
+        ts: int,
+        px: float,
+        *,
+        tokens: float = 1_000_000.0,
+        quote: float = 40.0,
+    ) -> dict:
+        event = buy(ts, px, pool_id="POOL-A")
+        event.update(
+            {
+                "pool": "pump-amm",
+                "tokensInPool": tokens,
+                "quoteInPool": quote,
+                "virtualQuoteInPool": 0.0,
+                "poolFeeRate": 0.003,
+                "solRouteFeeRate": 0.003,
+            }
+        )
+        return event
+
+    def test_post_horizon_locked_snapshot_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = self._lane(tmp, quotes=None)
+            lane.handle_raw(
+                json.dumps(
+                    migrate(
+                        poolId="POOL-A",
+                        tokensInPool=1_000_000.0,
+                        quoteInPool=40.0,
+                        virtualQuoteInPool=0.0,
+                        poolFeeRate=0.003,
+                        solRouteFeeRate=0.003,
+                    )
+                )
+            )
+            lane.handle_raw(
+                json.dumps(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+            )
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(1_030_000, 2e-6, tokens=900_000.0, quote=50.0)
+                )
+            )
+            self.assertEqual(
+                lane._direct_locked_snapshots["MINT"].timestamp_ms, 1_030_000
+            )
+            # Arrives while the position is still open but is timestamped past
+            # the 60 s holding horizon.
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(
+                        1_060_101, 9e-6, tokens=500_000.0, quote=80.0
+                    )
+                )
+            )
+            locked = lane._direct_locked_snapshots["MINT"]
+            self.assertEqual(locked.timestamp_ms, 1_030_000)
+            self.assertEqual(locked.token_reserve, 900_000.0)
+            self.assertEqual(locked.quote_reserve, 50.0)
+            # The unfiltered direct view still tracks the latest event.
+            self.assertEqual(
+                lane._direct_snapshots["MINT"].timestamp_ms, 1_060_101
+            )
+
+    def test_older_in_window_locked_snapshot_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = self._lane(tmp, quotes=None)
+            lane.handle_raw(
+                json.dumps(
+                    migrate(
+                        poolId="POOL-A",
+                        tokensInPool=1_000_000.0,
+                        quoteInPool=40.0,
+                        virtualQuoteInPool=0.0,
+                        poolFeeRate=0.003,
+                        solRouteFeeRate=0.003,
+                    )
+                )
+            )
+            lane.handle_raw(
+                json.dumps(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+            )
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(1_030_000, 2e-6, tokens=900_000.0, quote=50.0)
+                )
+            )
+            # In-window but older than the stored selected-pool snapshot.
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(1_020_000, 1.5e-6, tokens=950_000.0, quote=45.0)
+                )
+            )
+            locked = lane._direct_locked_snapshots["MINT"]
+            self.assertEqual(locked.timestamp_ms, 1_030_000)
+            self.assertEqual(locked.token_reserve, 900_000.0)
+            self.assertEqual(locked.quote_reserve, 50.0)
+            self.assertEqual(
+                lane._direct_snapshots["MINT"].timestamp_ms, 1_020_000
             )
 
     def test_entry_without_pool_reserves_is_marked_unknown(self) -> None:

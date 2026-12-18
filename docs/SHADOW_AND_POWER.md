@@ -58,6 +58,16 @@ price path. Pool-locked ratchet rows are therefore reported unavailable on
 normal lane-generated `marks.jsonl`; a future ratchet study must first record
 an ordered selected-pool mark stream.
 
+Timestamp integrity is explicit. Restored pool-locked marks are sanitized
+against `entry_ts <= ts <= entry_ts + horizon_ms`: an invalid persisted latest,
+min or max mark is dropped and the newest remaining valid mark is recovered,
+or the row fails closed when none survives. Trade and mark rows carry
+`shadow_locked_marks_validated` and `shadow_locked_marks_unvalidated_n`;
+legacy states written before timestamp validation report their historical
+count as unvalidated instead of claiming a clean history. `direct_locked` /
+`route_locked` snapshots for an open position update only inside the holding
+window and never replace a newer snapshot with an older one.
+
 ## 2. Sequential / power report (`src/power_gate.py`)
 
 The minimum meaningful effect (MME) must be passed explicitly and comes from a
