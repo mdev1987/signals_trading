@@ -36,9 +36,23 @@ def quote(**overrides) -> str:
 
 
 class ParseQuoteTests(unittest.TestCase):
-    def test_platform_fee_is_counted_once(self) -> None:
-        # feeBps and platformFee.feeBps are the same charge.
+    def test_total_and_platform_fees_are_separate_fields(self) -> None:
         costs = parse_quote_costs(quote())
+        self.assertEqual(costs.total_fee_bps, 10.0)
+        self.assertEqual(costs.platform_fee_bps, 10.0)
+
+    def test_platform_fee_is_not_used_as_the_total_when_they_diverge(self) -> None:
+        # feeBps includes Jupiter's fee plus any gasless-support recoup;
+        # platformFee.feeBps is only Jupiter's share. Never conflate them.
+        costs = parse_quote_costs(quote(feeBps=50))
+        self.assertEqual(costs.total_fee_bps, 50.0)
+        self.assertEqual(costs.platform_fee_bps, 10.0)
+
+    def test_missing_total_fee_falls_back_to_the_platform_component(self) -> None:
+        body = json.loads(quote())
+        body.pop("feeBps")
+        costs = parse_quote_costs(json.dumps(body))
+        self.assertEqual(costs.total_fee_bps, 10.0)
         self.assertEqual(costs.platform_fee_bps, 10.0)
 
     def test_price_impact_is_a_positive_cost(self) -> None:
@@ -79,6 +93,20 @@ class DecomposeTests(unittest.TestCase):
         self.assertAlmostEqual(row["pnl_paper_sol"], 0.02)
         self.assertAlmostEqual(row["quote_embedded_bps"], 2 * (10.0 + 200.0))
         self.assertAlmostEqual(row["broker_fee_bps"], 2 * 125.0)
+
+    def test_quote_embedded_uses_total_fee_not_platform_share(self) -> None:
+        trade = self.build_trade(
+            entry_quote_raw=quote(feeBps=50),
+            exit_quote_raw=quote(feeBps=50),
+        )
+        row = decompose_trade(trade)
+        # 50 bps total per side + 200 bps price impact per side.
+        self.assertAlmostEqual(row["quote_embedded_bps"], 2 * (50.0 + 200.0))
+        self.assertAlmostEqual(row["total_fee_bps"], 100.0)
+        self.assertAlmostEqual(row["platform_fee_bps"], 20.0)
+        summary = summarize([row])
+        self.assertAlmostEqual(summary["total_fee_bps_mean"], 100.0)
+        self.assertAlmostEqual(summary["platform_fee_bps_mean"], 20.0)
 
     def test_threshold_fill_is_one_haircut_worse(self) -> None:
         row = decompose_trade(self.build_trade(), live_tx_lamports=0)

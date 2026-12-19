@@ -56,6 +56,7 @@ BASIS_POINTS = 10_000.0
 class QuoteCosts:
     """Costs visible in one Jupiter quote and whether they are applied."""
 
+    total_fee_bps: float
     platform_fee_bps: float
     price_impact_bps: float
     slippage_bps: float
@@ -75,20 +76,23 @@ def _float(value: Any, default: float = 0.0) -> float:
 def parse_quote_costs(raw: Any) -> QuoteCosts:
     """Extract one quote's cost fields.
 
-    ``feeBps`` and ``platformFee.feeBps`` are the same charge; prefer the
-    explicit platform value and fall back, never sum them. ``priceImpact`` is
-    already a percentage (``priceImpactPct`` is the same value as a fraction).
+    Top-level ``feeBps`` is the total rate charged for the swap (Jupiter's
+    platform fee plus any gasless-support recoup). ``platformFee.feeBps`` is
+    only Jupiter's share. They are distinct fields: report both, and use the
+    total in the quote-embedded cost. Never sum them.
+    ``priceImpact`` is already a percentage (``priceImpactPct`` is the same
+    value as a fraction).
     """
     if not raw:
-        return QuoteCosts(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        return QuoteCosts(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     quote = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
     if not isinstance(quote, dict):
-        return QuoteCosts(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        return QuoteCosts(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
     platform = quote.get("platformFee")
     platform_bps = _float(platform.get("feeBps")) if isinstance(platform, dict) else 0.0
-    if platform_bps <= 0:
-        platform_bps = _float(quote.get("feeBps"))
+    raw_total = quote.get("feeBps")
+    total_bps = _float(raw_total) if raw_total is not None else platform_bps
 
     impact = quote.get("priceImpact")
     if impact is None:
@@ -106,6 +110,7 @@ def parse_quote_costs(raw: Any) -> QuoteCosts:
     )
 
     return QuoteCosts(
+        total_fee_bps=total_bps,
         platform_fee_bps=platform_bps,
         price_impact_bps=price_impact_bps,
         slippage_bps=slippage_bps,
@@ -137,8 +142,8 @@ def decompose_trade(
     pnl = _float(trade.get("pnl_sol"))
 
     quote_embedded_bps = (
-        entry.platform_fee_bps
-        + exit_.platform_fee_bps
+        entry.total_fee_bps
+        + exit_.total_fee_bps
         + entry.price_impact_bps
         + exit_.price_impact_bps
     )
@@ -177,6 +182,7 @@ def decompose_trade(
         "exit_value_sol": _float(trade.get("exit_value_sol")),
         "return_pct": _float(trade.get("return_pct")),
         "quote_embedded_bps": quote_embedded_bps,
+        "total_fee_bps": entry.total_fee_bps + exit_.total_fee_bps,
         "platform_fee_bps": entry.platform_fee_bps + exit_.platform_fee_bps,
         "price_impact_bps": entry.price_impact_bps + exit_.price_impact_bps,
         "broker_fee_bps": broker_fee_bps,
@@ -269,6 +275,9 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "quote_embedded_bps_mean": statistics.mean(
                     row["quote_embedded_bps"] for row in quoted
                 ),
+                "total_fee_bps_mean": statistics.mean(
+                    row["total_fee_bps"] for row in quoted
+                ),
                 "platform_fee_bps_mean": statistics.mean(
                     row["platform_fee_bps"] for row in quoted
                 ),
@@ -307,6 +316,7 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "quote_embedded_bps_mean": None,
                 "quote_embedded_bps_median": None,
                 "price_impact_bps_median": None,
+                "total_fee_bps_mean": None,
                 "platform_fee_bps_mean": None,
                 "price_impact_bps_mean": None,
                 "quote_slippage_bps_median": None,
@@ -371,7 +381,9 @@ def format_report(summary: dict[str, Any]) -> str:
         f"({summary['quote_coverage'] * 100:.1f} %) have both quotes",
         "",
         "cost components (bps of entry notional, mean per trade with quotes)",
-        f"  quote platform fee : {_fmt_bps(summary['platform_fee_bps_mean'])}",
+        f"  quote total fee    : {_fmt_bps(summary['total_fee_bps_mean'])}",
+        f"  quote platform fee : {_fmt_bps(summary['platform_fee_bps_mean'])}"
+        "  (Jupiter share of the total)",
         f"  quote price impact : {_fmt_bps(summary['price_impact_bps_mean'])}"
         f"  (median {_fmt_bps(summary['price_impact_bps_median']).strip()})",
         f"  quote embedded     : {_fmt_bps(summary['quote_embedded_bps_mean'])}"

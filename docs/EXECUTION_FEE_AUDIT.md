@@ -180,6 +180,10 @@ price.
 **`feeBps` is route-dependent, not a constant.** Per Jupiter's docs the
 top-level `feeBps` is the *total* charged rate and `platformFee.feeBps` is
 Jupiter's own share; the two diverge when gasless support is being recouped.
+`src/cost_audit.py` keeps `total_fee_bps` and `platform_fee_bps` as separate
+fields and uses the total in quote-embedded cost; summing them would
+double-count, while using only the platform share understates the charge on a
+gasless-recoup route.
 Measured: USDC on `jupiterz` declares **2 bps**, while all 319 of the lane's
 pump-amm quotes on `metis` declare **10 bps** (`feeBps` and
 `platformFee.feeBps` both 10). So the 20 bps round-trip platform component in
@@ -200,12 +204,19 @@ signature and priority fees, or an integrator `payer`. The reliable test is
 `signatureFeePayer != taker`. A gasless leg paid no signature or priority fee,
 so the gap it shows is not a cost the lane would ever pay.
 
-The lane is immune: all 319 recorded quotes carry `taker: null` and
-`gasless: false`, because the paper provider quotes without a taker. The probe
-is not immune, because `--execute` must send a taker. `src/fee_probe.py`
-therefore records `fee_bps`, `platform_fee_bps`, `router`, `taker` and
-`signature_fee_payer` per leg, flags a gasless leg, and refuses to compare one
-against the deployed overlay.
+The lane is immune in practice: paper `/order` quotes are requested without a
+`taker`, so no signed gasless transaction can be produced and the probe's
+sponsorship test cannot match a recorded paper quote. The frozen sample's
+compact quote rows do not persist `taker`, `gasless` or the raw fee fields
+(they carry `ok`, amounts, `price_impact_pct`, `router`, `slippage_bps` and
+latency), so that claim is structural rather than a field read from
+`quotes.jsonl`; recording the raw fee/sponsorship fields is deferred to a new
+sample. The probe is not immune, because `--execute` must send a taker.
+`src/fee_probe.py` therefore records `fee_bps`, `platform_fee_bps`, `router`,
+`taker` and `signature_fee_payer` per leg, flags a gasless leg, and refuses to
+compare one against the deployed overlay. It also books the wallet totals
+(`totalInputAmount` / `totalOutputAmount`) and leaves a missing executed amount
+unmeasured instead of falling back to the quote or reporting a one-leg sum.
 
 `--quote-only` still cannot see fill-vs-quote, which is the one term left
 unmeasured; `--execute` measures it and is a human-run action.

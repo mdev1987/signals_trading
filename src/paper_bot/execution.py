@@ -524,6 +524,13 @@ class LiveSolanaExecutor:
             request["priorityFeeLamports"] = str(self.config.priority_fee_lamports)
         if self.config.jito_tip_lamports > 0:
             request["jitoTipLamports"] = str(self.config.jito_tip_lamports)
+        if (
+            self.config.priority_fee_lamports > 0
+            or self.config.jito_tip_lamports > 0
+        ):
+            # The configured priority fee and Jito tip are exact amounts, not
+            # a ceiling Jupiter may silently lower.
+            request["broadcastFeeType"] = "exactFee"
         client = self._client_or_create()
         headers = {"x-api-key": self.config.api_key} if self.config.api_key else {}
         last_error: QuoteError | None = None
@@ -877,17 +884,22 @@ class LiveSolanaExecutor:
             ) from exc
         broadcast_ms = int((time.perf_counter() - broadcast_started) * 1000)
         try:
-            in_raw = self._amount(result, "inputAmountResult")
-            out_raw = self._amount(result, "outputAmountResult")
+            # Book the wallet amounts, not the swap-route result. Per the
+            # Swap API V2 /execute contract, totalInputAmount includes a fee
+            # collected in the input mint and totalOutputAmount excludes one
+            # collected in the output mint; *AmountResult are the route
+            # amounts around those fees. Both sets stay in ``raw['execute']``.
+            in_raw = self._amount(result, "totalInputAmount")
+            out_raw = self._amount(result, "totalOutputAmount")
             if in_raw is None or out_raw is None:
-                # The response did not report both executed amounts. Falling
-                # back to the prepared quote would report a fill that was never
-                # verified, so treat the outcome as ambiguous; the caller
-                # rebuilds it from the confirmed transaction's balance deltas.
+                # The response did not report both actual wallet amounts.
+                # Falling back to the prepared quote would report a fill that
+                # was never verified, so treat the outcome as ambiguous; the
+                # caller rebuilds it from the confirmed transaction's deltas.
                 raise LiveExecutionError(
                     "live_missing_executed_amounts",
-                    "execution response omitted inputAmountResult or "
-                    "outputAmountResult",
+                    "execution response omitted totalInputAmount or "
+                    "totalOutputAmount",
                 )
             if prepared.side == "buy":
                 size = out_raw / (10**prepared.token_decimals)
@@ -1523,7 +1535,15 @@ class LiveSolanaExecutor:
                 "execute response is not a JSON object",
             )
         status = str(payload.get("status") or "").strip().lower()
-        if status and status != "success":
+        if not status:
+            # Per the Swap API V2 /execute contract, status is a required
+            # field (Success/Failed). A 200 without it is not a confirmed fill;
+            # treat it as ambiguous so the caller reconciles by signature.
+            raise LiveExecutionError(
+                "live_execute_result_failed",
+                f"execution response omitted status for {action}",
+            )
+        if status != "success":
             raise LiveExecutionError(
                 "live_swap_failed",
                 f"status={payload.get('status')} code={payload.get('code')} "

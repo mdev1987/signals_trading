@@ -2757,6 +2757,7 @@ class LiveOrderTests(unittest.IsolatedAsyncioTestCase):
         params = client.calls[0]["params"]
         self.assertEqual(params["priorityFeeLamports"], "2000")
         self.assertEqual(params["jitoTipLamports"], "10000")
+        self.assertEqual(params["broadcastFeeType"], "exactFee")
         self.assertEqual(params["maxSupportedTransactionVersion"], "1")
         self.assertIn("taker", params)
 
@@ -2767,6 +2768,7 @@ class LiveOrderTests(unittest.IsolatedAsyncioTestCase):
         params = client.calls[0]["params"]
         self.assertNotIn("priorityFeeLamports", params)
         self.assertNotIn("jitoTipLamports", params)
+        self.assertNotIn("broadcastFeeType", params)
         self.assertEqual(params["maxSupportedTransactionVersion"], "1")
 
     async def test_terminal_error_is_not_retried(self) -> None:
@@ -2966,16 +2968,19 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prepared.side, "sell")
         self.assertAlmostEqual(prepared.price_sol, 0.02 / 900.0)
 
-    async def test_execute_prepared_accounts_from_executed_amounts(self) -> None:
+    async def test_execute_prepared_accounts_from_wallet_total_amounts(self) -> None:
         client = _FakeHttpClient(
             [
                 self.order_response(),
                 _FakeResponse(
                     200,
                     {
+                        "status": "Success",
                         "signature": "sig-exec",
-                        "inputAmountResult": "19000000",
+                        "inputAmountResult": "19980000",
                         "outputAmountResult": "1000000000",
+                        "totalInputAmount": "20000000",
+                        "totalOutputAmount": "1000000000",
                     },
                 ),
             ]
@@ -2991,26 +2996,37 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
             prepared, before_broadcast=before_broadcast
         )
         self.assertEqual(fill.signature, "sig-exec")
-        self.assertAlmostEqual(fill.value_sol, 0.019)
+        # Booked from totalInputAmount (wallet debit), not inputAmountResult.
+        self.assertAlmostEqual(fill.value_sol, 0.02)
         self.assertEqual(fill.size, 1000.0)
-        self.assertAlmostEqual(fill.price_sol, 0.000019)
+        self.assertAlmostEqual(fill.price_sol, 0.00002)
         self.assertEqual([call["method"] for call in client.calls], ["get", "post"])
         self.assertIsNotNone(seen["signature"])
-        self.assertEqual(fill.quote.in_amount, 19_000_000)
+        self.assertEqual(fill.quote.in_amount, 20_000_000)
         self.assertEqual(fill.quote.out_amount, 1_000_000_000)
+        raw_execute = fill.quote.raw["execute"]
+        self.assertEqual(raw_execute["inputAmountResult"], "19980000")
+        self.assertEqual(raw_execute["totalInputAmount"], "20000000")
         self.assertIsNotNone(fill.sign_ms)
         self.assertIsNotNone(fill.broadcast_ms)
         self.assertAlmostEqual(fill.fill_ratio or 0.0, 1_000_000_000 / 900_000_000)
 
-    async def test_buy_without_both_executed_amounts_is_unresolved(self) -> None:
-        # A success response that omits outputAmountResult must not fall back
-        # to the prepared quote; the lane rebuilds it from chain deltas.
+    async def test_buy_without_both_wallet_amounts_is_unresolved(self) -> None:
+        # Even with the route-result fields present, a success response that
+        # omits a wallet total must not fall back to the route result or the
+        # prepared quote; the lane rebuilds it from chain deltas.
         client = _FakeHttpClient(
             [
                 self.order_response(),
                 _FakeResponse(
                     200,
-                    {"signature": "sig-buy", "inputAmountResult": "20000000"},
+                    {
+                        "status": "Success",
+                        "signature": "sig-buy",
+                        "inputAmountResult": "20000000",
+                        "outputAmountResult": "1000000000",
+                        "totalInputAmount": "20000000",
+                    },
                 ),
             ]
         )
@@ -3075,9 +3091,10 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
                 _FakeResponse(
                     200,
                     {
+                        "status": "Success",
                         "signature": "sig-exec",
-                        "inputAmountResult": "19000000",
-                        "outputAmountResult": "1000000000",
+                        "totalInputAmount": "20000000",
+                        "totalOutputAmount": "1000000000",
                     },
                 ),
             ]
@@ -3108,6 +3125,43 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
             await executor._post_execute("signed", "rid", action="entry")
         self.assertEqual(caught.exception.reason, "live_execute_network")
 
+    async def test_missing_execute_status_is_not_accepted(self) -> None:
+        client = _FakeHttpClient(
+            [
+                _FakeResponse(
+                    200,
+                    {
+                        "signature": "sig-exec",
+                        "totalInputAmount": "20000000",
+                        "totalOutputAmount": "1000000000",
+                    },
+                )
+            ]
+        )
+        executor = self.executor(client)
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor._post_execute("signed", "rid", action="entry")
+        self.assertEqual(caught.exception.reason, "live_execute_result_failed")
+
+    async def test_failed_execute_status_is_reported(self) -> None:
+        client = _FakeHttpClient(
+            [
+                _FakeResponse(
+                    200,
+                    {
+                        "status": "Failed",
+                        "signature": "sig-exec",
+                        "error": "transaction failed",
+                        "code": -1000,
+                    },
+                )
+            ]
+        )
+        executor = self.executor(client)
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor._post_execute("signed", "rid", action="entry")
+        self.assertEqual(caught.exception.reason, "live_swap_failed")
+
     async def test_non_object_execute_json_is_a_stable_error(self) -> None:
         client = _FakeHttpClient(
             [_FakeResponse(200, ["not", "an", "object"])]  # type: ignore[arg-type]
@@ -3129,9 +3183,10 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
                 _FakeResponse(
                     200,
                     {
+                        "status": "Success",
                         "signature": "sig-exec",
-                        "inputAmountResult": "19000000",
-                        "outputAmountResult": "1000000000",
+                        "totalInputAmount": "20000000",
+                        "totalOutputAmount": "1000000000",
                     },
                 )
             ]

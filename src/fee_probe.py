@@ -65,36 +65,63 @@ MAX_REPRESENTATIVE_IMPACT_PCT = 5.0
 DEPLOYED_OVERLAY_ROUND_TRIP_BPS = 250.0
 
 
-def deviation_bps(actual: int | float, reference: int | float) -> float | None:
+def deviation_bps(
+    actual: int | float | None, reference: int | float | None
+) -> float | None:
     """Signed distance of ``actual`` from ``reference``, in basis points.
 
-    Negative means the outcome was worse than the reference. ``None`` when the
-    reference is missing, so an absent quote never masquerades as a perfect one.
+    Negative means the outcome was worse than the reference. ``None`` when
+    either side is missing, so an absent quote or executed amount never
+    masquerades as a perfect fill.
     """
+    if actual is None or reference is None:
+        return None
     if not reference or float(reference) <= 0:
         return None
     return (float(actual) / float(reference) - 1.0) * 10_000.0
 
 
-def round_trip_bps(sol_in_lamports: int, sol_out_lamports: int) -> float | None:
+def round_trip_bps(
+    sol_in_lamports: int | None, sol_out_lamports: int | None
+) -> float | None:
     """Cost of a completed round trip, in bps of the SOL put in."""
     return deviation_bps(sol_out_lamports, sol_in_lamports)
 
 
-def executed_amounts(fill: Any) -> tuple[int, int, int, int]:
+def _positive_int(payload: dict[str, Any], key: str) -> int | None:
+    value = payload.get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def executed_amounts(
+    fill: Any,
+) -> tuple[int, int | None, int, int | None]:
     """``(quoted_out, executed_out, quoted_in, executed_in)`` for a live fill.
 
-    ``outputAmountResult`` is what the chain actually delivered; ``outAmount``
-    is only what Jupiter promised when it built the order. The difference is
-    the quantity this probe exists to measure.
+    ``totalOutputAmount`` / ``totalInputAmount`` are what the wallet actually
+    received/paid, after any fee collected in that mint. The route's
+    ``outputAmountResult`` / ``inputAmountResult`` exclude those fees and must
+    not be used as the executed wallet amount. Missing executed fields stay
+    ``None`` instead of falling back to the quote, which would report a
+    perfect fill that was never confirmed.
     """
     raw = getattr(getattr(fill, "quote", None), "raw", None) or {}
-    order = raw.get("order") or {}
-    result = raw.get("execute") or {}
-    quoted_out = int(order.get("outAmount") or 0)
-    quoted_in = int(order.get("inAmount") or 0)
-    executed_out = int(result.get("outputAmountResult") or quoted_out)
-    executed_in = int(result.get("inputAmountResult") or quoted_in)
+    if not isinstance(raw, dict):
+        raw = {}
+    order = _order_payload(fill.quote)
+    result = raw.get("execute")
+    if not isinstance(result, dict):
+        result = {}
+    quoted_out = _positive_int(order, "outAmount") or 0
+    quoted_in = _positive_int(order, "inAmount") or 0
+    executed_out = _positive_int(result, "totalOutputAmount")
+    executed_in = _positive_int(result, "totalInputAmount")
     return quoted_out, executed_out, quoted_in, executed_in
 
 
@@ -115,13 +142,18 @@ def probe_environment(path: Path | None = None) -> dict[str, str]:
 
 
 def _order_payload(payload: Any) -> dict[str, Any]:
-    """The raw ``/order`` body, whichever shape the caller produced."""
+    """The raw ``/order`` body, whichever shape the caller produced.
+
+    Paper quotes keep the order body directly in ``raw``; live fills keep it
+    under ``raw['prepared']``. Older fixtures may still use ``raw['order']``.
+    """
     raw = getattr(payload, "raw", None) or {}
     if not isinstance(raw, dict):
         return {}
-    order = raw.get("order")
-    if isinstance(order, dict):
-        return order
+    for key in ("order", "prepared"):
+        order = raw.get(key)
+        if isinstance(order, dict):
+            return order
     return raw
 
 
@@ -180,6 +212,9 @@ def _filled_leg(fill: Any) -> dict[str, Any]:
         "executed_out": executed_out,
         "quoted_in": quoted_in,
         "executed_in": executed_in,
+        "executed_amounts_missing": (
+            executed_out is None or executed_in is None
+        ),
         "fill_vs_quote_bps": deviation_bps(executed_out, quoted_out),
     }
 
@@ -292,15 +327,19 @@ async def execute(
     record["quote_implied_round_trip_bps"] = round_trip_bps(
         entry_leg["quoted_in"], exit_leg["quoted_out"]
     )
-    legs = [
-        value
-        for value in (
-            entry_leg["fill_vs_quote_bps"],
-            exit_leg["fill_vs_quote_bps"],
-        )
-        if value is not None
-    ]
-    record["unmodeled_round_trip_bps"] = sum(legs) if legs else None
+    entry_gap = entry_leg["fill_vs_quote_bps"]
+    exit_gap = exit_leg["fill_vs_quote_bps"]
+    if (
+        entry_gap is not None
+        and exit_gap is not None
+        and not entry_leg.get("executed_amounts_missing")
+        and not exit_leg.get("executed_amounts_missing")
+    ):
+        record["unmodeled_round_trip_bps"] = entry_gap + exit_gap
+    else:
+        # A partial sum would understate the gap while still looking like a
+        # measured round trip; leave it unmeasured and say why.
+        record["unmodeled_round_trip_bps"] = None
     return record
 
 
@@ -351,12 +390,25 @@ def render(record: dict[str, Any]) -> str:
                 f"- **GASLESS**: fees paid by "
                 f"`{leg.get('signature_fee_payer')}`, not the taker",
             ]
-        if leg.get("executed_out") is not None:
-            lines += [
-                f"- executed: {leg['executed_in']} in -> "
-                f"{leg['executed_out']} out",
-                f"- fill vs quote: **{leg['fill_vs_quote_bps']:+.1f} bps**",
-            ]
+        if leg.get("executed_amounts_missing") or leg.get("executed_out") is None:
+            if record["mode"] == "execute":
+                lines.append(
+                    f"- executed amounts missing from /execute ({name}); "
+                    "fill vs quote not measured"
+                )
+        else:
+            lines.append(
+                f"- executed: {leg.get('executed_in')} in -> "
+                f"{leg['executed_out']} out"
+            )
+            if leg.get("fill_vs_quote_bps") is not None:
+                lines.append(
+                    f"- fill vs quote: **{leg['fill_vs_quote_bps']:+.1f} bps**"
+                )
+            else:
+                lines.append(
+                    "- fill vs quote: not measured (missing quoted output)"
+                )
 
     gasless = [
         name for name in ("entry", "exit") if (record.get(name) or {}).get(
@@ -401,6 +453,12 @@ def render(record: dict[str, Any]) -> str:
             "",
             "_Quote-only: the executed-vs-quote term is not measured. "
             "Re-run with `--execute` for it._",
+        ]
+    elif record["mode"] == "execute":
+        lines += [
+            "",
+            "_Executed amounts were missing from /execute, so the "
+            "executed-vs-quote term is not measured._",
         ]
     return "\n".join(lines)
 

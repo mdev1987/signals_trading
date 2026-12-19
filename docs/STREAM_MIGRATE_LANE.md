@@ -801,10 +801,12 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
 * **2026-12-09 — third audit pass, execution accounting only.** A review of
   `a6b717b` found three live-path gaps; all are closed without touching the v8
   entry, horizon, fee, size or gates. (1) A successful execute response that
-  omits either `inputAmountResult` or `outputAmountResult` no longer falls back
-  to the prepared quote: it raises `live_missing_executed_amounts`, the lane
-  rebuilds the fill from the confirmed transaction's balance deltas, and an
-  unreadable transaction stays `confirmed_unverified` with entries blocked.
+  omits either executed amount no longer falls back to the prepared quote: it
+  raises `live_missing_executed_amounts`, the lane rebuilds the fill from the
+  confirmed transaction's balance deltas, and an unreadable transaction stays
+  `confirmed_unverified` with entries blocked. The booked amounts are the
+  wallet totals (`totalInputAmount` / `totalOutputAmount`), not the route
+  results (`inputAmountResult` / `outputAmountResult`); both stay in raw.
   (2) Rent is now the actual lamport movement of the token accounts that
   appeared or closed in the transaction, not a fixed estimate. It is kept out
   of trade PnL but carried in the wallet ledger and in the in-memory balance,
@@ -1025,3 +1027,18 @@ env PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   pooled. Pre-registration:
   [`V8_PRINTCAP10_FORWARD_20261218.md`](V8_PRINTCAP10_FORWARD_20261218.md).
   Paper only; `LIVE_TRADING_ENABLED=0`.
+* **2026-12-19 — Swap API V2 review fixes (live/offline only).** No strategy
+  parameter, guard, size or frozen sample quote schema changed.
+  (1) Live fills book `totalInputAmount` / `totalOutputAmount` (wallet totals)
+  and keep both those and `inputAmountResult` / `outputAmountResult` in raw;
+  a missing wallet total still raises `live_missing_executed_amounts`.
+  (2) `fee_probe.py` reads the live payload shape (`raw['prepared']` +
+  `raw['execute']`), books wallet totals, and leaves missing executed amounts
+  unmeasured instead of falling back to quotes or summing one leg.
+  (3) A 200 `/execute` without `status` is rejected as ambiguous
+  (`live_execute_result_failed`); live orders explicitly send
+  `broadcastFeeType=exactFee` when a priority fee or Jito tip is configured.
+  (4) `cost_audit.py` separates total `feeBps` from `platformFee.feeBps` and
+  uses the total for quote-embedded cost. Quote-row fee/sponsorship persistence
+  is deferred to a new sample so the active sample is untouched. Live trading
+  remains disabled.

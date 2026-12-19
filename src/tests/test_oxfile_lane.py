@@ -6,7 +6,7 @@ The command in ``oxfile.toml`` carries only the sample identity
 the deployed sample, the "settings stay out of the command" rule, or the
 versioned copy of the settings drifts.
 
-The pre-registration is ``docs/NOCAP_PREREGISTRATION.md``.
+The pre-registration is ``docs/V8_PRINTCAP10_FORWARD_20261218.md``.
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ class OxfileLaneTests(unittest.TestCase):
         flags = _flags(_app())
         self.assertEqual(
             Path(flags["--run-dir"]).name,
-            "stream_migrate_v8_nocap_20261216",
+            "stream_migrate_v8_printcap10_20261218",
         )
 
     def test_settings_stay_out_of_the_command(self) -> None:

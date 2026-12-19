@@ -44,10 +44,13 @@ TOKEN = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
 def _fill(quoted_out: int, executed_out: int, quoted_in: int, executed_in: int):
     quote = SimpleNamespace(
         raw={
-            "order": {"outAmount": str(quoted_out), "inAmount": str(quoted_in)},
+            "prepared": {
+                "outAmount": str(quoted_out),
+                "inAmount": str(quoted_in),
+            },
             "execute": {
-                "outputAmountResult": str(executed_out),
-                "inputAmountResult": str(executed_in),
+                "totalOutputAmount": str(executed_out),
+                "totalInputAmount": str(executed_in),
             },
         }
     )
@@ -66,6 +69,7 @@ class DeviationTests(unittest.TestCase):
         # was never quoted, which is the failure mode that flatters a probe.
         self.assertIsNone(deviation_bps(100, 0))
         self.assertIsNone(deviation_bps(100, None))
+        self.assertIsNone(deviation_bps(None, 100))
 
     def test_round_trip_is_measured_against_sol_in(self) -> None:
         # 0.1 SOL in, 0.0975 SOL out: 250 bps of round-trip cost.
@@ -81,18 +85,36 @@ class ExecutedAmountTests(unittest.TestCase):
         )
         self.assertEqual(executed_amounts(fill), (1_000, 980, 500, 500))
 
-    def test_missing_execute_amounts_fall_back_to_the_quote(self) -> None:
+    def test_route_result_amounts_are_not_used_as_wallet_amounts(self) -> None:
         quote = SimpleNamespace(
-            raw={"order": {"outAmount": "1000", "inAmount": "500"}}
+            raw={
+                "prepared": {"outAmount": "1000", "inAmount": "500"},
+                "execute": {
+                    "outputAmountResult": "990",
+                    "totalOutputAmount": "980",
+                    "inputAmountResult": "499",
+                    "totalInputAmount": "500",
+                },
+            }
+        )
+        self.assertEqual(executed_amounts(SimpleNamespace(quote=quote)), (1000, 980, 500, 500))
+
+    def test_missing_execute_amounts_do_not_fall_back_to_the_quote(self) -> None:
+        quote = SimpleNamespace(
+            raw={
+                "prepared": {"outAmount": "1000", "inAmount": "500"},
+                "execute": {},
+            }
         )
         self.assertEqual(
-            executed_amounts(SimpleNamespace(quote=quote)), (1000, 1000, 500, 500)
+            executed_amounts(SimpleNamespace(quote=quote)),
+            (1000, None, 500, None),
         )
 
     def test_a_fill_with_no_raw_payload_is_safe(self) -> None:
         self.assertEqual(
             executed_amounts(SimpleNamespace(quote=SimpleNamespace(raw=None))),
-            (0, 0, 0, 0),
+            (0, None, 0, None),
         )
 
 
@@ -179,7 +201,23 @@ class FeeFieldTests(unittest.TestCase):
         payload = SimpleNamespace(raw={"feeBps": 10, "signatureFeePayer": None})
         self.assertFalse(fee_fields(payload)["gasless"])
 
-    def test_live_fills_read_the_nested_order(self) -> None:
+    def test_live_fills_read_the_prepared_order(self) -> None:
+        # LiveSolanaExecutor stores the /order body under raw['prepared'].
+        payload = SimpleNamespace(
+            raw={
+                "prepared": {
+                    "feeBps": 10,
+                    "taker": "T",
+                    "signatureFeePayer": "MM",
+                },
+                "execute": {},
+            }
+        )
+        fields = fee_fields(payload)
+        self.assertTrue(fields["gasless"])
+        self.assertEqual(fields["fee_bps"], 10)
+
+    def test_legacy_fixture_still_reads_raw_order(self) -> None:
         payload = SimpleNamespace(
             raw={
                 "order": {
@@ -193,6 +231,31 @@ class FeeFieldTests(unittest.TestCase):
         fields = fee_fields(payload)
         self.assertTrue(fields["gasless"])
         self.assertEqual(fields["fee_bps"], 10)
+
+    def test_filled_leg_marks_partial_execute_amounts_missing(self) -> None:
+        fill = SimpleNamespace(
+            quote=SimpleNamespace(
+                in_amount=500,
+                out_amount=1000,
+                price_sol=0.01,
+                price_impact_pct=-1.0,
+                router="metis",
+                request_id="r1",
+                slippage_bps=50,
+                latency_ms=10,
+                quoted_at_ms=1,
+                raw={
+                    "prepared": {"outAmount": "1000", "inAmount": "500"},
+                    "execute": {"totalOutputAmount": "990"},
+                },
+            ),
+            signature="sig",
+            size=10.0,
+            value_sol=0.1,
+        )
+        leg = _filled_leg(fill)
+        self.assertTrue(leg["executed_amounts_missing"])
+        self.assertIsNone(leg["executed_in"])
 
 
 class RenderTests(unittest.TestCase):
@@ -256,6 +319,22 @@ class RenderTests(unittest.TestCase):
             unmodeled_round_trip_bps=None,
         )
         self.assertIn("not measured", render(record))
+
+    def test_missing_execute_amounts_are_reported_not_hidden(self) -> None:
+        record = self._record(unmodeled_round_trip_bps=None)
+        record["entry"].update(
+            {
+                "executed_out": None,
+                "executed_in": None,
+                "executed_amounts_missing": True,
+                "fill_vs_quote_bps": None,
+            }
+        )
+        text = render(record)
+        entry_text = text.split("## exit")[0]
+        self.assertIn("executed amounts missing", entry_text)
+        self.assertNotIn("fill vs quote: **", entry_text)
+        self.assertIn("executed-vs-quote term is not measured", text)
 
     def test_a_gasless_leg_is_not_compared_to_the_overlay(self) -> None:
         record = self._record(unmodeled_round_trip_bps=-10.0)
@@ -326,10 +405,10 @@ class FilledLegTests(unittest.TestCase):
                 latency_ms=10,
                 quoted_at_ms=1,
                 raw={
-                    "order": {"outAmount": "1000", "inAmount": "500"},
+                    "prepared": {"outAmount": "1000", "inAmount": "500"},
                     "execute": {
-                        "outputAmountResult": "990",
-                        "inputAmountResult": "500",
+                        "totalOutputAmount": "990",
+                        "totalInputAmount": "500",
                     },
                 },
             ),
