@@ -1,5 +1,14 @@
 # v8-printcap10 small live canary (0.04 SOL) — pre-registration
 
+> **Superseded 2026-12-23 UTC, with zero fills.** The first live attempt under
+> this pre-registration failed on-chain with `Slippage tolerance exceeded`
+> before any fill or position was booked. Its run directory
+> (`output/live/stream_migrate_v8_printcap10_canary02_small`) is kept on
+> record and not reused. The active pre-registration is
+> [`V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V2.md`](V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V2.md)
+> (`500..1000 bps`, run directory `..._canary02_small_v2`). Everything below
+> is the historical v1 text, unchanged.
+
 Status: **pre-registered 2026-12-23, before the first fill in the new run
 directory.** This is a separate preset, app and run directory from both the
 frozen 0.1 SOL `canary-v8` (`..._canary01`) and the pre-registered 0.1 SOL
