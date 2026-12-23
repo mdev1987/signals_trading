@@ -5,9 +5,10 @@
 > before any fill or position was booked. Its run directory
 > (`output/live/stream_migrate_v8_printcap10_canary02_small`) is kept on
 > record and not reused. The active pre-registration is
-> [`V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V2.md`](V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V2.md)
-> (`500..1000 bps`, run directory `..._canary02_small_v2`). Everything below
-> is the historical v1 text, unchanged.
+> [`V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V3.md`](V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V3.md)
+> (`500..1000 bps` plus live route hardening, run directory
+> `..._canary02_small_v3`). Everything below is the historical v1 text,
+> unchanged.
 
 Status: **pre-registered 2026-12-23, before the first fill in the new run
 directory.** This is a separate preset, app and run directory from both the

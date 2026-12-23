@@ -1,5 +1,14 @@
 # v8-printcap10 small live canary (0.04 SOL) — pre-registration v2
 
+> **Superseded 2026-12-24 UTC.** This v2 pre-registration produced zero fills
+> in `output/live/stream_migrate_v8_printcap10_canary02_small_v2`: its single
+> entry was routed by Jupiter/Dflow through the completed Pump.fun bonding
+> curve and reverted with `BondingCurveComplete` (6005) before any swap
+> transfer. The directory stays on record and is never reused. The active
+> small canary is
+> [`V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V3.md`](V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V3.md)
+> with run directory `output/live/stream_migrate_v8_printcap10_canary02_small_v3`.
+
 Status: **pre-registered 2026-12-23 UTC, before the first fill in the new run
 directory.** This v2 supersedes
 [`V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION.md`](V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION.md)
