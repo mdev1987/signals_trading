@@ -47,8 +47,9 @@ of strategies that were rejected — they are kept on purpose, not maintained.
 - [`QUOTE_PNL.md`](QUOTE_PNL.md) — shadow quote PnL recorded on every exit
   quote row: the mark-vs-executable gap.
 - [`EXECUTION_AWARE_PAPER.md`](EXECUTION_AWARE_PAPER.md) — additive paper-only
-  observer: `mark_pnl`, `quoted_pnl` and `execution_adjusted_pnl` side by side
-  with live-style latency, fees, slippage, failures and retries.
+  observer: `mark_pnl`, `quoted_pnl`, `execution_adjusted_pnl` and
+  `execution_expected_pnl` side by side with live-style latency, fees,
+  slippage, optional failures/retries and isolated quote traffic.
 - [`FIRSTQUOTE_PREREGISTRATION.md`](FIRSTQUOTE_PREREGISTRATION.md) — the
   first-attempt retry cohort bar, evaluated with [`COHORT_LAB.md`](COHORT_LAB.md).
 - [`CAPACITY_CURVE.md`](CAPACITY_CURVE.md) — impact vs size from the recorded

@@ -27,16 +27,19 @@ primary conventions side by side plus an expected-output variant:
 | field | meaning |
 | --- | --- |
 | `mark_pnl` | existing paper trade `pnl_sol` (feed mark with the flat paper fee) |
-| `quoted_pnl` | actual Jupiter entry quote output (`outAmount`) sold through an actual Jupiter sell quote at the paper exit time; no extra fees, no slippage haircut |
+| `quoted_pnl` | actual Jupiter entry quote output (`outAmount`) sold through the primary paper exit quote's actual Jupiter sell quote at the paper exit time (reused, not re-requested); no extra fees, no slippage haircut |
 | `execution_adjusted_pnl` | conservative path: actual Jupiter buy quote taken after a sampled live signal-to-fill delay, executed at the quote's slippage threshold (`otherAmountThreshold` / `slippageBps`), sold through an actual Jupiter sell quote taken after a sampled live exit delay at its threshold, minus network fee, priority fee and Jito tip per transaction, with quote failures, retries and optional modeled on-chain failures |
 | `execution_expected_pnl` | same execution path using each quote's expected output (`outAmount`) instead of the conservative slippage threshold, reported separately |
 
 `mark_pnl` and `quoted_pnl` are always recorded when their inputs exist, even
 if the execution-adjusted simulation fails or is exhausted; failures are
 visible as null PnL plus a status (`entry_quote_unavailable`,
-`quote_unavailable`, `execution_failure_exhausted`,
+`quote_unavailable`, `quote_budget_exhausted`, `deferred_for_primary_quote`,
+`observer_quote_concurrency_timeout`, `primary_exit_quote_missing`,
+`execution_failure_exhausted`,
 `entry_observation_unavailable_after_restart`,
-`exit_observation_unavailable_after_restart`) rather than inferred.
+`exit_observation_unavailable_after_restart`) rather than inferred. A skipped
+or incomplete observation is never recorded as a zero fill.
 `execution_adjusted_pnl` and `execution_expected_pnl` stay distinct: the
 former uses `otherAmountThreshold` (or the configured slippage override), the
 latter uses `outAmount`. Paper-only observations have no actual confirmed fill:
@@ -60,11 +63,19 @@ explicit nulls, and quote-derived simulation fills are marked
   `LANE_EXECUTION_JITO_TIP_LAMPORTS` (default 10000 lamports). A failed
   transaction pays network + priority and no tip. ATA rent (`0.00203928 SOL`)
   is reported separately because it is recoverable capital, not a swap cost.
+- `execution_adjusted_pnl` and `execution_expected_pnl` are simulated
+  delayed-quote outcomes; they are not proof a transaction would have landed.
+  Confirmed fills require actual execution, so paper observation keeps
+  `confirmed_entry_fill_out_amount` / `confirmed_exit_fill_out_amount` null.
 
 ### Exit model
 
-- `quoted_pnl` uses an actual sell quote for the primary paper entry amount
-  fetched at the paper close time.
+- `quoted_pnl` reuses the primary `_quote_exit` row (an actual Jupiter sell
+  quote for the primary paper entry amount at the paper close time) instead
+  of issuing a duplicate sell request. The row records
+  `quoted_exit_reused_primary_quote = true` and the primary quote result as
+  audit detail; if the primary quote failed or was not Jupiter, the observer
+  records that failure rather than substituting another quote.
 - `execution_adjusted_pnl` and `execution_expected_pnl` sample a live-style
   exit delay (deterministically from the 16 observed successful horizon exits:
   `[433, 578, 588, 631, 638, 644, 704, 711, 718, 734, 758, 805, 811, 815,
@@ -82,13 +93,40 @@ explicit nulls, and quote-derived simulation fills are marked
   on-chain failure deterministically. If every exit attempt fails, the row
   conservatively books the position as unsold (`exit_value_sol = 0`) with all
   incurred fees paid.
+- With `LANE_EXECUTION_FAILURE_PROBABILITY=0` (the deployed validation
+  configuration), results must be labeled **execution-aware, without modeled
+  on-chain failures** (`model.result_scope = execution_aware_without_modeled_onchain_failures`
+  and the same `result_scope` in `summary.json`). They must not be interpreted
+  as including live on-chain failure behavior.
+
+## Quote traffic isolation and priority
+
+- Primary entry, round-trip and exit quote paths are unchanged and are marked
+  as active (`_run_primary_quote`). Observer-only requests never route through
+  the primary provider configuration changes: they use a dedicated concurrency
+  semaphore (`LANE_EXECUTION_MAX_CONCURRENT_QUOTES`, default 1), a per-trade
+  request budget (`LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE`, default 9 covering
+  the delayed entry quote plus delayed conservative/expected exit quotes), and
+  defer for at most `LANE_EXECUTION_MAX_PRIMARY_DEFER_MS` (default 2000 ms)
+  while a primary quote operation is active.
+- Each observer quote attempt passes `single_slippage_bps` (the execution
+  slippage override, else `quote_slippage_bps`) and `max_attempts=1` to
+  `JupiterQuoteProvider`. One observer attempt is therefore one HTTP request:
+  retries do not fan out across the provider's slippage ladder or its internal
+  retry loop. The provider's default ladder/retry path for primary quotes is
+  untouched.
+- The primary `_quote_exit` result supplies `quoted_pnl`, so the observer does
+  not re-request the same sell quote. Budget-exhausted/deferred/concurrency
+  skips are recorded explicitly in the attempt audit with null PnL and a
+  status; they are never treated as fills.
 
 ## Persistence and resume
 
 - `execution.jsonl` is append-only and durably appended; deduplication is by
   `(mint, entry_ts)`.
 - Pending entry and close observations are persisted in `state.json`
-  (`execution_entries`, `execution_pending`) while the flag is enabled. On
+  (`execution_entries`, `execution_pending`, plus observer quote budget counts
+  in `execution_quote_requests`) while the flag is enabled. On
   restart `load_state` restores them and `run` resumes pending observations.
   A pending entry or exit observation whose target time already passed while
   the process was down is recorded with an explicit
@@ -96,11 +134,18 @@ explicit nulls, and quote-derived simulation fills are marked
   `exit_observation_unavailable_after_restart` status, null PnL, and
   `unavailable_at_ms`; no post-restart quote is substituted for missed history.
   Only future targets resume. Rows already appended are never duplicated.
-- `summary.json` carries an `execution_aware` aggregate (`closed`,
-  `quoted_closed`, `execution_closed`, `execution_expected_closed`, sums of
-  the PnL fields, coverage percentages, `incomplete_trades`, unresolved
-  pending counts, and status counts). Use coverage and status counts together
-  with aggregate PnL; missing observations are not silent zero fills.
+- `summary.json` carries an `execution_aware` aggregate. Coverage uses all
+  primary closed trades as the denominator and distinguishes `primary_closed`
+  (alias `closed`), `completed_observations` (alias `observed_closed`),
+  `pending_observations`, `missing_observations`,
+  `observation_coverage_pct`, `quoted_closed`, `execution_closed`,
+  `execution_expected_closed`, `quoted_coverage_pct`, `execution_coverage_pct`,
+  `execution_expected_coverage_pct`, sums of the PnL fields,
+  `incomplete_trades`, `incomplete_primary_closed`, unresolved pending entry
+  counts, status counts, `failure_modeling_enabled` and `result_scope`. A
+  pending close therefore lowers coverage instead of inflating it. Use
+  coverage and status counts together with aggregate PnL; missing observations
+  are not silent zero fills.
 - `state.json` from a run started without this flag is refused when the flag is
   enabled (`fresh --run-dir` required), so an old paper sample cannot be
   silently mixed with execution-aware observations.
@@ -115,10 +160,12 @@ explicit nulls, and quote-derived simulation fills are marked
    execution-gap sample.
 3. Report the distribution of the pairwise gaps
    `quoted_pnl - mark_pnl`, `execution_adjusted_pnl - mark_pnl` and
-   `execution_expected_pnl - mark_pnl`, plus failure/retry and restart-skip
-   statuses and execution coverage, per closed trade and in aggregate. Use
-   medians and quantiles alongside means; quote-only marks can be stale and
-   tail-driven. Never report aggregate execution PnL without its
-   `execution_coverage_pct` / `incomplete_trades` context.
+   `execution_expected_pnl - mark_pnl`, plus failure/retry, budget/deferral
+   and restart-skip statuses and execution coverage, per closed trade and in
+   aggregate. Use medians and quantiles alongside means; quote-only marks can
+   be stale and tail-driven. Never report aggregate execution PnL without its
+   `execution_coverage_pct` / `incomplete_trades` context. Label a
+   failure-probability-0 run **execution-aware, without modeled on-chain
+   failures**; do not present its delayed-quote PnL as proof of landing.
 4. Until a separate pre-registration, this is measurement only: no live
    restart, no live-rule edit, no change to frozen presets from this sample.
