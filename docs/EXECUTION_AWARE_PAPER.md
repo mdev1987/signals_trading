@@ -150,7 +150,7 @@ explicit nulls, and quote-derived simulation fills are marked
   `execution_expected_closed`, `quoted_coverage_pct`, `execution_coverage_pct`,
   `execution_expected_coverage_pct`, sums of the PnL fields,
   `incomplete_trades`, `incomplete_primary_closed`, unresolved pending entry
-  counts, status counts (including `execution_expected_skipped_statuses`, so an
+  counts, status counts (including `execution_expected_statuses`, so an
   expected-output failure stays visible when the conservative path succeeded),
   `failure_modeling_enabled` and `result_scope`. A pending close therefore
   lowers coverage instead of inflating it. Use coverage and status counts
