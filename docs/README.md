@@ -46,6 +46,9 @@ of strategies that were rejected — they are kept on purpose, not maintained.
   — what a round trip really costs, and why 1.25 %/side is a model.
 - [`QUOTE_PNL.md`](QUOTE_PNL.md) — shadow quote PnL recorded on every exit
   quote row: the mark-vs-executable gap.
+- [`EXECUTION_AWARE_PAPER.md`](EXECUTION_AWARE_PAPER.md) — additive paper-only
+  observer: `mark_pnl`, `quoted_pnl` and `execution_adjusted_pnl` side by side
+  with live-style latency, fees, slippage, failures and retries.
 - [`FIRSTQUOTE_PREREGISTRATION.md`](FIRSTQUOTE_PREREGISTRATION.md) — the
   first-attempt retry cohort bar, evaluated with [`COHORT_LAB.md`](COHORT_LAB.md).
 - [`CAPACITY_CURVE.md`](CAPACITY_CURVE.md) — impact vs size from the recorded
