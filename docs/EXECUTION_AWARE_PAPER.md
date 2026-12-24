@@ -109,6 +109,14 @@ explicit nulls, and quote-derived simulation fills are marked
   the delayed entry quote plus delayed conservative/expected exit quotes), and
   defer for at most `LANE_EXECUTION_MAX_PRIMARY_DEFER_MS` (default 2000 ms)
   while a primary quote operation is active.
+- Waiting behind *another observer request* is a separate policy from
+  primary-quote deferral: the observer semaphore queue uses its own timeout
+  (`LANE_EXECUTION_OBSERVER_QUEUE_TIMEOUT_S`, 0 derives `quote_timeout_s + 2`,
+  the longest a slot-holding observer request can run), so a queued observer
+  is not cut off merely because the primary-defer interval elapsed. After
+  acquiring a slot the observer re-checks primary activity before sending.
+  `queue_wait_ms` is recorded per attempt so observer-queue waiting is never
+  conflated with Jupiter request latency.
 - Each observer quote attempt passes `single_slippage_bps` (the execution
   slippage override, else `quote_slippage_bps`) and `max_attempts=1` to
   `JupiterQuoteProvider`. One observer attempt is therefore one HTTP request:
@@ -142,10 +150,11 @@ explicit nulls, and quote-derived simulation fills are marked
   `execution_expected_closed`, `quoted_coverage_pct`, `execution_coverage_pct`,
   `execution_expected_coverage_pct`, sums of the PnL fields,
   `incomplete_trades`, `incomplete_primary_closed`, unresolved pending entry
-  counts, status counts, `failure_modeling_enabled` and `result_scope`. A
-  pending close therefore lowers coverage instead of inflating it. Use
-  coverage and status counts together with aggregate PnL; missing observations
-  are not silent zero fills.
+  counts, status counts (including `execution_expected_skipped_statuses`, so an
+  expected-output failure stays visible when the conservative path succeeded),
+  `failure_modeling_enabled` and `result_scope`. A pending close therefore
+  lowers coverage instead of inflating it. Use coverage and status counts
+  together with aggregate PnL; missing observations are not silent zero fills.
 - `state.json` from a run started without this flag is refused when the flag is
   enabled (`fresh --run-dir` required), so an old paper sample cannot be
   silently mixed with execution-aware observations.
