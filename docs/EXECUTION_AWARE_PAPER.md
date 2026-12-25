@@ -68,6 +68,60 @@ explicit nulls, and quote-derived simulation fills are marked
   Confirmed fills require actual execution, so paper observation keeps
   `confirmed_entry_fill_out_amount` / `confirmed_exit_fill_out_amount` null.
 
+### Optional entry-delay sensitivity sweep
+
+The single sampled entry delay is insufficient to separate latency cost from
+path cost. `--execution-entry-delay-sweep`
+(`LANE_EXECUTION_ENTRY_DELAY_SWEEP=1`) adds five independent, time-aligned
+actual Jupiter buy quotes per entry at **100, 250, 500, 750 and 1000 ms after
+`entry_ts`**, in addition to the main sampled-latency observation. It is
+additive, default off, paper-only, requires `--execution-aware-paper`
+(and therefore `--quote-checks`) and a fresh `--run-dir`, and is not part of
+`STRATEGY_KEYS`. It never changes primary paper entries, exits, marks, skips,
+balance, trades, quotes or the strategy fingerprint.
+
+- Every interval has its own pending record with `delay_ms`, `target_ts =
+  entry_ts + delay_ms`, `started_at_ms`, `observed_at_ms`,
+  `observation_delay_ms`, quote audit, output/threshold amounts, fee
+  components, attempt audit and status. Each interval waits for its own target
+  and issues one distinct actual Jupiter quote request (`max_attempts=1`,
+  pinned observer slippage); no quote result is reused or substituted between
+  intervals. Intervals run as independent tasks so higher
+  `LANE_EXECUTION_MAX_CONCURRENT_QUOTES` values can capture overlapping
+  intervals concurrently. A bounded future-timestamp guard (target wait at
+  most `delay_ms + 1000 ms`) prevents a pathological event timestamp from
+  holding an entry observer open indefinitely.
+- Sweep requests use the same observer-only semaphore, primary-quote deferral
+  and per-trade quote budget as the existing observer; primary quotes never
+  route through them. Their requests count toward
+  `quote_requests_used`/`execution_quote_requests`. Enabling the sweep
+  requires `LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE >= 6` (main entry
+  observation plus five interval requests). For full retry headroom, size the
+  budget to at least `5 + 3 * LANE_EXECUTION_MAX_ATTEMPTS` (14 with defaults
+  9 for the original observer paths plus 5 sweep quotes); a no-failure trade
+  otherwise uses 8 observer requests. Budget exhaustion is recorded as
+  `quote_budget_exhausted` on the affected interval, never as a zero output.
+- Rows carry `entry_delay_sweep` (per-interval records), and the model block
+  records `entry_delay_sweep_enabled`, `entry_delay_sweep_ms` and the
+  `mark_unavailable_never_substitute` restart policy. Each interval reports
+  `entry_quote_output_ratio_vs_primary`,
+  `entry_quote_output_ratio_vs_main_observation`,
+  `exit_value_sol_estimate`, `execution_adjusted_pnl_estimate` and
+  `execution_expected_pnl_estimate`; the estimate basis is the primary/main
+  exit quote price scaled by that interval's entry quote output (not a new
+  exit quote), and is labeled explicitly as an estimate.
+- `summary.json["execution_aware"]["entry_delay_sweep"]` reports per-delay
+  observation and status counts, mean output ratio versus primary, and
+  estimate counts/sums under `by_delay_ms` keyed by delay in milliseconds.
+  When the sweep is off, none of these row/summary fields are emitted.
+- Restart semantics inherit the no-substitution rule per interval: an interval
+  whose `target_ts` passed while the process was down is marked
+  `entry_delay_unavailable_after_restart` with
+  `error=target_ts_passed_before_restart` and no quote. Only intervals whose
+  target is still in the future are scheduled after resume. Pending sweep
+  state lives inside `execution_entries` in `state.json`; changing the sweep
+  flag on an existing run directory is refused (`fresh --run-dir` required).
+
 ### Exit model
 
 - `quoted_pnl` reuses the primary `_quote_exit` row (an actual Jupiter sell
@@ -159,12 +213,69 @@ explicit nulls, and quote-derived simulation fills are marked
   enabled (`fresh --run-dir` required), so an old paper sample cannot be
   silently mixed with execution-aware observations.
 
+## Entry execution path benchmark (read-first, no live approval)
+
+`src/paper_bot/entry_paths.py` independently measures the three requested
+entry paths before any live-rule change:
+
+- `jupiter_order_execute` — Jupiter Swap API V2 `/order` (quote and unsigned
+  transaction), local signing, Jupiter `/execute` broadcast/confirmation.
+- `pumpapi_local_transaction` — PumpAPI unsigned local transaction
+  (`publicKey` only), local signing, direct Solana RPC `sendTransaction` plus
+  `getSignatureStatuses` confirmation polling.
+- `local_signing_jito_rpcfast_beam` — PumpAPI unsigned local transaction,
+  local signing, then delivery via Jito `sendBundle` or RPC Fast Beam
+  `sendTransaction` (plus RPC confirmation polling).
+
+Every result records the ten requested entry timestamps:
+`signal_received_ms`, `quote_started_ms`, `quote_completed_ms`,
+`transaction_built_ms`, `sign_completed_ms`, `broadcast_started_ms`,
+`rpc_accepted_ms`, `transaction_processed_ms`, `transaction_confirmed_ms`,
+`actual_fill_ms`, with derived latencies in a stable order. Co-observed
+stages are explicitly noted: Jupiter `/order` supplies quote and unsigned
+transaction together; `/execute` reports accepted and confirmed in one HTTP
+response; confirmation-polled paths stamp `transaction_processed_ms` when a
+`processed` status is observed and `transaction_confirmed_ms` /
+`actual_fill_ms` when `confirmed`/`finalized` is observed (the latter is the
+confirmed-status observation, not a balance parse).
+
+Safety and secrecy:
+
+- Default `--stage quote` builds/requests an unsigned transaction and never
+  signs or broadcasts. `--stage sign` signs locally with
+  `SOLANA_PRIVATE_KEY` / encrypted key resolution and still never broadcasts.
+  `--stage broadcast` refuses to run without BOTH explicit operator approval
+  `--approve-live-broadcast` and `LIVE_TRADING_ENABLED=1`; RPC Fast Beam also
+  requires `--beam-provider-tip-verified` attesting that the unsigned
+  transaction already contains the provider's required tip transfer. The CLI
+  defaults `--max-notional-sol` to 0.04 SOL.
+- Endpoint URLs, API keys, Jito UUIDs and private keys are excluded from
+  config reprs, results and error messages (errors report only context/type/
+  HTTP status). PumpAPI lightning mode's `privateKey`/`apiKey` fields are
+  never sent; only the local-transaction public key flow is implemented.
+
+```bash
+PYTHONPATH=src .venv/bin/python -m paper_bot.entry_paths \
+  --env-file .env --mint <MINT> --path jupiter_order_execute --stage quote
+PYTHONPATH=src .venv/bin/python -m paper_bot.entry_paths \
+  --env-file .env --mint <MINT> --path pumpapi_local_transaction --stage sign
+PYTHONPATH=src .venv/bin/python -m paper_bot.entry_paths \
+  --env-file .env --mint <MINT> --path local_signing_jito_rpcfast_beam \
+  --delivery rpcfast_beam --stage quote
+```
+
+Broadcast benchmark runs require explicit operator approval, a fresh
+pre-registration/spend plan and are not approved by this measurement work.
+
 ## Validation protocol
 
 1. Run paper only (`LIVE_TRADING_ENABLED=0`) with a fresh run directory, e.g.
    `output/paper/stream_migrate_execution_aware_YYYYMMDD`, and
-   `--execution-aware-paper --quote-checks`. Never reuse or edit old canary or
-   v1–v5 run directories.
+   `--execution-aware-paper --quote-checks`. For the entry-delay sweep add
+   `--execution-entry-delay-sweep` with a fresh run directory and a quote
+   budget sufficient for all five intervals (>= 6 required, >= 14 recommended
+   for default retry headroom). Never reuse or edit old canary or v1–v5 run
+   directories.
 2. Do not change signal logic or strategy parameters while collecting the
    execution-gap sample.
 3. Report the distribution of the pairwise gaps
