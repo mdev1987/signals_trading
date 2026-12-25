@@ -96,15 +96,19 @@ balance, trades, quotes or the strategy fingerprint.
   no quote result is reused or substituted between intervals. Intervals run
   as independent tasks so higher `LANE_EXECUTION_MAX_CONCURRENT_QUOTES`
   values can capture overlapping intervals concurrently.
-- An interval is valid only when its outbound HTTP request starts within
-  `±50 ms` of `target_ts`. If primary-quote priority or the observer queue
-  prevents alignment, the request is **not sent** and the interval is marked
-  `entry_delay_unavailable_start_late` with `request_alignment=late`
-  (`not_started` for deferral/queue timeout, `missed_after_restart` for
-  downtime misses). Misaligned/late intervals have no quote, output ratio or
-  PnL estimate, do not consume quote budget, and are never recorded as
-  `status=ok`. A bounded future-timestamp guard still limits target waits to
-  `delay_ms + 1000 ms` for pathological event timestamps.
+- An interval is valid only when its outbound HTTP request starts inside the
+  inclusive `±50 ms` window around `target_ts`
+  (`request_earliest_ts = target_ts - 50 ms`, `request_deadline_ts =
+  target_ts + 50 ms`). Early wakes wait until the earliest permitted boundary
+  instead of sending before the window. If primary-quote priority or the
+  observer queue prevents alignment, the request is **not sent** and the
+  interval is marked `entry_delay_unavailable_start_late` with
+  `request_alignment=late` (`not_started` for deferral/queue timeout,
+  `missed_after_restart` for downtime misses). Out-of-window intervals have
+  no quote, output ratio or PnL estimate, do not consume quote budget, and
+  are never recorded as `status=ok`. A bounded future-timestamp guard still
+  limits target waits to `delay_ms + 1000 ms` for pathological event
+  timestamps.
 - Sweep requests use the same observer-only semaphore, primary-quote deferral
   and per-trade quote budget as the existing observer; primary quotes never
   route through them. Their requests count toward
@@ -251,8 +255,9 @@ Every result records the ten requested entry timestamps:
 `transaction_built_ms`, `sign_completed_ms`, `broadcast_started_ms`,
 `rpc_accepted_ms`, `transaction_processed_ms`, `transaction_confirmed_ms`,
 `actual_fill_ms`, with derived latencies in a stable order, plus supplemental
-`observations` (`confirmation_observed_ms`, `provider_reported_fill_ms`,
-`onchain_fill_verified_ms`) and a `fill_verification` block. Co-observed
+`observations` (`transaction_confirmed_observed_ms`,
+`provider_reported_fill_ms`, `fill_verified_observed_ms`,
+`actual_fill_block_time_ms`) and a `fill_verification` block. Co-observed
 stages are noted in `stage_notes`: Jupiter `/order` supplies quote and
 unsigned transaction together; `/execute` reports accepted/confirmed and
 provider-reported executed amounts in one HTTP response.
@@ -265,24 +270,38 @@ Timestamp semantics are explicit:
   `signal_received_source=benchmark_call_time` with a stage note.
 - Confirmation-polled paths stamp `transaction_processed_ms` when `processed`
   is observed and `transaction_confirmed_ms` plus
-  `confirmation_observed_ms` when `confirmed`/`finalized` is observed.
-  Confirmation status is never treated as fill evidence.
-- `actual_fill_ms` is stamped only after a separate `getTransaction` check
-  proves a positive post-minus-pre token balance delta for the requested mint
-  owned by the taker; its timestamp is the observation time of that verified
-  on-chain evidence and is recorded alongside
-  `onchain_fill_verified_ms`/`fill_verification`. If verification is
-  unavailable, times out or shows no requested-mint delta, `actual_fill_ms`
-  stays null with an explicit `fill_verification` reason.
+  `transaction_confirmed_observed_ms` when `confirmed`/`finalized` is
+  observed. Confirmation status is never treated as fill evidence.
+- `actual_fill_ms` uses the on-chain transaction `blockTime` (Unix seconds
+  converted to epoch milliseconds and labeled with its one-second resolution)
+  only after a separate `getTransaction` check proves a positive
+  post-minus-pre token balance delta for the requested mint owned by the
+  taker. The RPC verification observation time is recorded separately as
+  `observations.fill_verified_observed_ms`, never as `actual_fill_ms`. If
+  `blockTime` is missing, `actual_fill_ms` stays null while
+  `fill_verification.status=verified_without_block_time` and
+  `fill_verified_observed_ms` is still recorded. If verification is
+  unavailable, times out, has ambiguous balance rows or shows no
+  requested-mint delta, `actual_fill_ms` stays null with an explicit
+  `fill_verification` reason.
+- Token-balance parsing treats a present balance list with no matching
+  taker/mint row as an explicit zero (normal for a newly created token
+  account's missing pre-balance row), while absent or malformed balance rows
+  are reported as ambiguous/unavailable rather than silently zero.
 - Jupiter `/execute` response time is recorded as
   `provider_reported_fill_ms`, not `actual_fill_ms`.
 
 PumpAPI unsigned transactions are decoded and inspected before path
-comparison: the requested mint and taker fee payer must be present, an
-optional `--expected-pool` account must be present, and provider-returned
-mint/pool/input/output metadata must match the request; mismatches fail with
-sanitized `pumpapi_local_*_mismatch` errors. Jupiter requests use the
-production route exclusions (`excludeRouters=dflow,okx,jupiterz`,
+comparison: the requested mint and taker fee payer must be present; the
+decoded instruction account-index mapping must reference the requested mint
+and, when `--expected-pool` is set, the expected pool inside an instruction
+that also references that mint (account-key presence alone is insufficient);
+and provider-returned mint/pool/input/output metadata must match the request.
+Input amount verification explicitly distinguishes provider metadata verified,
+provider metadata plus instruction data verified, instruction data verified,
+unverified missing provider metadata, and unverified metadata/instruction data
+unavailable. Mismatches fail with sanitized `pumpapi_local_*` errors. Jupiter
+requests use the production route exclusions (`excludeRouters=dflow,okx,jupiterz`,
 `excludeDexes=Pump.fun`).
 
 Safety and secrecy:
