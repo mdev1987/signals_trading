@@ -15,10 +15,11 @@ Stages (all read-only research; no live or paper strategy files are touched):
 
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from .config import ResearchConfig
 from .engine import (
@@ -100,6 +101,442 @@ def _scenario_meta_row(scenario: Scenario) -> dict[str, Any]:
         "exit_delay_ms": int(scenario.exit_strategy_delay_ms),
         "hold_ms": int(scenario.hold_ms),
     }
+
+
+def _finalize_research_outputs(
+    *,
+    run_dir: Path,
+    config: ResearchConfig,
+    config_payload: dict[str, Any],
+    archive_manifest: dict[str, Any],
+    filtered_manifest: dict[str, Any],
+    normalization_manifest: dict[str, Any] | None,
+    strategy_replay_summary: dict[str, Any] | None,
+    parity: dict[str, Any],
+    split_assigner: SplitAssigner,
+    split_info: dict[str, Any],
+    scenario_order: Sequence[str],
+    scenario_defs: dict[str, dict[str, Any]],
+    metrics_by_name: dict[str, dict[str, Any]],
+    rows_by_name: dict[str, list[dict[str, Any]]],
+    stages: dict[str, dict[str, Any]],
+    combined_hold_ms: int | None,
+    combined_hold_source: str | None,
+    baseline_names: list[str],
+    reference_name: str,
+    started_at: str,
+    elapsed_s: float,
+    write_trades: bool = True,
+    extra_manifest_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write all analysis/report artifacts from already-computed trade rows.
+
+    Shared by the normal pipeline and the report-only rebuild path so both
+    always emit identical schemas, paired bootstraps and reconciliation fields.
+    """
+    parity_passed = bool(parity.get("passed"))
+    reference_rows = rows_by_name[reference_name]
+    common_by_name: dict[str, dict[str, Any]] = {}
+    adverse_all: list[dict[str, Any]] = []
+    direct_scenario_names: set[str] = set()
+    for name in scenario_order:
+        scenario_meta = scenario_defs[name]
+        if scenario_meta.get("execution_model") == "direct_pool":
+            direct_scenario_names.add(name)
+        common_by_name[name] = compute_common_subset(
+            rows_by_name[name],
+            reference_rows,
+            scenario_name=name,
+            reference_name=reference_name,
+            config=config,
+            split_assigner=split_assigner,
+        )
+        cases = compute_adverse_cases(
+            rows_by_name[name],
+            reference_rows,
+            limit=int(config.adverse_case_limit),
+            reference_name=reference_name,
+        )
+        for case in cases:
+            case["scenario"] = name
+            adverse_all.append(case)
+    adverse_all.sort(
+        key=lambda case: (
+            float(case.get("delta_pnl_sol") or 0.0),
+            str(case.get("scenario") or ""),
+            str(case.get("decision_key") or ""),
+        )
+    )
+
+    rejected_executions = {
+        "schema": "historical_research_rejected_executions_v1",
+        "provenance": "modeled_direct_pool_or_print_mark_rejections_are_not_live_orders",
+        "examples_per_scenario": 20,
+        "strategy_replay_summary": strategy_replay_summary or {},
+        "scenarios": {
+            name: {
+                "counts": metrics_by_name[name]["counts"],
+                "examples": rejection_examples(rows_by_name[name], limit=20),
+            }
+            for name in scenario_order
+        },
+    }
+
+    metrics_for_json = {
+        name: {
+            key: value
+            for key, value in metrics_by_name[name].items()
+            if key != "equity_curve"
+        }
+        for name in scenario_order
+    }
+    write_json(
+        run_dir / "scenario_definitions.json",
+        {
+            "schema": "historical_research_scenario_definitions_v1",
+            "order": list(scenario_order),
+            "baseline_reference_scenario": reference_name,
+            "scenarios": scenario_defs,
+        },
+    )
+    write_json(
+        run_dir / "scenario_metrics.json",
+        {
+            "schema": "historical_research_scenario_metrics_v1",
+            "provenance_labels": config_payload.get("provenance_labels"),
+            "scenarios": metrics_for_json,
+        },
+    )
+    metrics_rows = scenario_metrics_rows(scenario_order, metrics_by_name)
+    write_csv(run_dir / "scenario_metrics.csv", metrics_rows)
+    write_json(
+        run_dir / "common_subset.json",
+        {
+            "schema": "historical_research_common_subset_v1",
+            "reference_scenario": reference_name,
+            "note": (
+                "Common closed decision-key intersection versus the zero-delay "
+                "direct-pool baseline; scenario-only and reference-only closed "
+                "trades are excluded from the common metrics and counted. "
+                "paired_bootstrap is the paired per-trade PnL difference "
+                "(scenario minus baseline); split_breakdown reports the same "
+                "paired comparison within each chronological split. Delta is "
+                "denominated over the stated subset only."
+            ),
+            "scenarios": common_by_name,
+        },
+    )
+    write_csv(
+        run_dir / "common_subset.csv",
+        common_subset_rows(scenario_order, common_by_name),
+    )
+    write_csv(
+        run_dir / "breakdowns.csv",
+        breakdown_rows(scenario_order, metrics_by_name),
+    )
+    if write_trades:
+        write_jsonl(
+            run_dir / "trades.jsonl",
+            (row for name in scenario_order for row in rows_by_name[name]),
+        )
+    equity_rows: list[dict[str, Any]] = []
+    for name in scenario_order:
+        for point in metrics_by_name[name].get("equity_curve", []):
+            equity_rows.append({"scenario": name, **point})
+    write_csv(
+        run_dir / "equity_curves.csv",
+        equity_rows,
+        fieldnames=[
+            "scenario",
+            "trade_index",
+            "exit_ts",
+            "pnl_sol",
+            "balance_sol",
+            "peak_sol",
+            "drawdown_sol",
+            "drawdown_pct",
+        ],
+    )
+    write_json(run_dir / "rejected_executions.json", rejected_executions)
+    write_json(
+        run_dir / "adverse_selection_cases.json",
+        {
+            "schema": "historical_research_adverse_selection_v1",
+            "reference_scenario": reference_name,
+            "provenance": (
+                "common-trade PnL deterioration of modeled scenarios versus the "
+                "modeled zero-delay direct-pool baseline"
+            ),
+            "limit_per_scenario": int(config.adverse_case_limit),
+            "cases": adverse_all,
+        },
+    )
+    write_csv(
+        run_dir / "adverse_selection_cases.csv",
+        adverse_all,
+        fieldnames=[
+            "scenario",
+            "reference_scenario",
+            "stage",
+            "decision_key",
+            "mint",
+            "pool",
+            "decision_ts",
+            "decision_delay_ms",
+            "base_entry_fill_ts",
+            "scenario_entry_fill_ts",
+            "entry_fill_delta_ms",
+            "base_entry_px",
+            "scenario_entry_px",
+            "entry_price_change_pct",
+            "base_exit_fill_ts",
+            "scenario_exit_fill_ts",
+            "base_pnl_sol",
+            "scenario_pnl_sol",
+            "delta_pnl_sol",
+            "base_return_pct",
+            "scenario_return_pct",
+            "entry_bundle_deferral_ms",
+            "exit_bundle_deferral_ms",
+            "scenario_entry_status",
+            "scenario_exit_status",
+        ],
+    )
+
+    optimization = build_optimization_payload(
+        parity=parity,
+        split_assigner=split_info,
+        stages=stages,
+    )
+    optimization["combined_matrix_hold_ms"] = combined_hold_ms
+    optimization["combined_matrix_hold_source"] = combined_hold_source
+    optimization["baseline_scenarios"] = baseline_names
+    optimization["reference_scenario"] = reference_name
+    matrix_stage = stages.get("combined_matrix") or {}
+    matrix_selected = matrix_stage.get("selected")
+    if parity_passed and matrix_selected:
+        optimization["final_selected"] = {
+            "stage": "combined_matrix",
+            "scenario": matrix_selected["scenario"],
+            "basis": (
+                "validation-selected entry and exit delay at the "
+                "validation-selected holding period; chronological test split "
+                "untouched during selection"
+            ),
+            "selected_on": "validation",
+            "test_used_for_selection": False,
+            "hold_ms": combined_hold_ms,
+            "hold_source": combined_hold_source,
+        }
+    elif parity_passed:
+        optimization["final_selected"] = {
+            "stage": "combined_matrix",
+            "scenario": None,
+            "basis": (
+                "no combined-matrix candidate met min_selection_trades on the "
+                "validation split"
+            ),
+            "selected_on": "validation",
+            "test_used_for_selection": False,
+            "hold_ms": combined_hold_ms,
+            "hold_source": combined_hold_source,
+        }
+    else:
+        optimization["final_selected"] = {
+            "stage": None,
+            "scenario": None,
+            "basis": "zero-delay parity gate failed; optimization skipped",
+            "selected_on": None,
+            "test_used_for_selection": False,
+        }
+    write_json(run_dir / "optimization.json", optimization)
+
+    direct_adverse = [
+        case for case in adverse_all if case.get("scenario") in direct_scenario_names
+    ]
+    final_selected_name = (optimization.get("final_selected") or {}).get("scenario")
+    report_adverse = direct_adverse
+    if final_selected_name:
+        focus = [c for c in direct_adverse if c.get("scenario") == final_selected_name]
+        if focus:
+            report_adverse = focus
+    write_markdown_summary(
+        run_dir / "summary.md",
+        config_payload=config_payload,
+        archive_manifest=archive_manifest,
+        filtered_manifest=filtered_manifest,
+        normalization_manifest=normalization_manifest,
+        parity=parity,
+        scenario_order=scenario_order,
+        scenario_meta=scenario_defs,
+        metrics_by_name=metrics_by_name,
+        common_by_name=common_by_name,
+        optimization=optimization,
+        adverse_cases=report_adverse[:20],
+        rejected_executions=rejected_executions,
+        run_dir=run_dir,
+        elapsed_s=elapsed_s,
+    )
+
+    extra = {
+        "schema": "historical_research_run_metadata_v1",
+        "elapsed_s": round(elapsed_s, 3),
+        "parity_passed": parity_passed,
+        "scenario_count": len(scenario_order),
+        "baseline_scenarios": baseline_names,
+        "reference_scenario": reference_name,
+        "final_selected_scenario": final_selected_name,
+        "decision_anchor": "first_qualifying_buy_print_not_migration",
+        "read_only_research": True,
+    }
+    if extra_manifest_metadata:
+        extra.update(extra_manifest_metadata)
+    manifest = build_output_manifest(
+        run_dir,
+        config_path=run_dir / "config.json",
+        started_at=started_at,
+        extra=extra,
+    )
+    return {
+        "run_dir": str(run_dir),
+        "parity_passed": parity_passed,
+        "parity": parity,
+        "optimization": optimization,
+        "scenario_order": list(scenario_order),
+        "metrics_by_name": metrics_by_name,
+        "common_by_name": common_by_name,
+        "adverse_cases": adverse_all,
+        "elapsed_s": elapsed_s,
+        "manifest": manifest,
+    }
+
+
+def rebuild_research_reports(run_dir: Path) -> dict[str, Any]:
+    """Recompute metrics, paired bootstraps and reports from saved trades.
+
+    Reads ``trades.jsonl``, ``config.json``, ``split_manifest.json``,
+    ``scenario_definitions.json``, ``parity.json`` and ``optimization.json``
+    from an existing run. No archives are re-read and no simulations are
+    re-run; trade rows and archived data are not modified.
+    """
+    run_dir = Path(run_dir)
+    started = time.time()
+    config_payload = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+    config = ResearchConfig.from_dict(config_payload)
+    split_payload = json.loads(
+        (run_dir / "split_manifest.json").read_text(encoding="utf-8")
+    )
+    split_info = {
+        key: value for key, value in split_payload.items() if key != "schema"
+    }
+    split_assigner = SplitAssigner(
+        mode=str(split_info.get("mode") or "calendar_days"),
+        day_splits=dict(split_info.get("day_splits") or {}),
+        train_ts_max=split_info.get("train_ts_max"),
+        validation_ts_max=split_info.get("validation_ts_max"),
+        day_boundaries=dict(split_info.get("day_boundaries") or {}),
+        reference_timestamps=int(split_info.get("reference_decision_timestamps") or 0),
+        note=str(split_info.get("note") or ""),
+    )
+    definitions = json.loads(
+        (run_dir / "scenario_definitions.json").read_text(encoding="utf-8")
+    )
+    scenario_order = list(definitions.get("order") or [])
+    scenario_defs = dict(definitions.get("scenarios") or {})
+    reference_name = str(
+        definitions.get("baseline_reference_scenario") or "direct_zero_delay_h30s"
+    )
+    rows_by_name: dict[str, list[dict[str, Any]]] = {
+        name: [] for name in scenario_order
+    }
+    with (run_dir / "trades.jsonl").open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            name = str(row.get("scenario") or "")
+            if name not in rows_by_name:
+                raise ValueError(f"trades.jsonl contains unknown scenario {name!r}")
+            rows_by_name[name].append(row)
+
+    metrics_by_name: dict[str, dict[str, Any]] = {}
+    for name in scenario_order:
+        metrics = compute_scenario_metrics(
+            rows_by_name[name], config, split_assigner
+        )
+        metrics["scenario"] = scenario_defs[name]
+        metrics["stage"] = scenario_defs[name].get("stage")
+        metrics_by_name[name] = metrics
+
+    parity = json.loads((run_dir / "parity.json").read_text(encoding="utf-8"))
+    previous_optimization = json.loads(
+        (run_dir / "optimization.json").read_text(encoding="utf-8")
+    )
+    stages = dict(previous_optimization.get("stages") or {})
+    baseline_names = list(previous_optimization.get("baseline_scenarios") or [])
+    if not baseline_names:
+        baseline_names = [
+            name
+            for name in scenario_order
+            if (scenario_defs.get(name) or {}).get("stage") == "baseline"
+        ]
+    reference_name = str(
+        previous_optimization.get("reference_scenario") or reference_name
+    )
+    combined_hold_ms = previous_optimization.get("combined_matrix_hold_ms")
+    combined_hold_source = previous_optimization.get("combined_matrix_hold_source")
+    archive_manifest = json.loads(
+        (run_dir / "archive_manifest.json").read_text(encoding="utf-8")
+    )
+    filtered_manifest = json.loads(
+        (run_dir / "filtered_cache_manifest.json").read_text(encoding="utf-8")
+    )
+    normalization_path = run_dir / "normalized_events_manifest.json"
+    normalization_manifest = (
+        json.loads(normalization_path.read_text(encoding="utf-8"))
+        if normalization_path.exists()
+        else None
+    )
+    strategy_replay_path = run_dir / "strategy_replay.json"
+    strategy_replay_summary = (
+        json.loads(strategy_replay_path.read_text(encoding="utf-8"))
+        if strategy_replay_path.exists()
+        else None
+    )
+    previous_manifest_path = run_dir / "output_manifest.json"
+    previous_manifest = (
+        json.loads(previous_manifest_path.read_text(encoding="utf-8"))
+        if previous_manifest_path.exists()
+        else {}
+    )
+    previous_extra = previous_manifest.get("extra") or {}
+    started_at = str(previous_manifest.get("started_utc") or utc_now_iso())
+    elapsed_s = float(previous_extra.get("elapsed_s") or (time.time() - started))
+    return _finalize_research_outputs(
+        run_dir=run_dir,
+        config=config,
+        config_payload=config_payload,
+        archive_manifest=archive_manifest,
+        filtered_manifest=filtered_manifest,
+        normalization_manifest=normalization_manifest,
+        strategy_replay_summary=strategy_replay_summary,
+        parity=parity,
+        split_assigner=split_assigner,
+        split_info=split_info,
+        scenario_order=scenario_order,
+        scenario_defs=scenario_defs,
+        metrics_by_name=metrics_by_name,
+        rows_by_name=rows_by_name,
+        stages=stages,
+        combined_hold_ms=combined_hold_ms,
+        combined_hold_source=combined_hold_source,
+        baseline_names=baseline_names,
+        reference_name=reference_name,
+        started_at=started_at,
+        elapsed_s=elapsed_s,
+        write_trades=False,
+        extra_manifest_metadata={"report_only_rebuild": True},
+    )
 
 
 def run_research(
@@ -255,279 +692,30 @@ def run_research(
                 stage, "zero_delay_parity_failed"
             )
 
-    # Common-trade-subset and severe adverse-selection analyses vs the direct
-    # zero-delay baseline. These are descriptive and never used for selection.
-    reference_rows = rows_by_name[reference_name]
-    common_by_name: dict[str, dict[str, Any]] = {}
-    adverse_all: list[dict[str, Any]] = []
-    direct_scenario_names: set[str] = set()
-    for name in scenario_order:
-        scenario_meta = scenario_defs[name]
-        if scenario_meta.get("execution_model") == "direct_pool":
-            direct_scenario_names.add(name)
-        common_by_name[name] = compute_common_subset(
-            rows_by_name[name],
-            reference_rows,
-            scenario_name=name,
-            reference_name=reference_name,
-        )
-        cases = compute_adverse_cases(
-            rows_by_name[name],
-            reference_rows,
-            limit=int(config.adverse_case_limit),
-            reference_name=reference_name,
-        )
-        for case in cases:
-            case["scenario"] = name
-            adverse_all.append(case)
-    adverse_all.sort(
-        key=lambda case: (
-            float(case.get("delta_pnl_sol") or 0.0),
-            str(case.get("scenario") or ""),
-            str(case.get("decision_key") or ""),
-        )
-    )
-
-    rejected_executions = {
-        "schema": "historical_research_rejected_executions_v1",
-        "provenance": "modeled_direct_pool_or_print_mark_rejections_are_not_live_orders",
-        "examples_per_scenario": 20,
-        "strategy_replay_summary": strategy_replay_summary,
-        "scenarios": {
-            name: {
-                "counts": metrics_by_name[name]["counts"],
-                "examples": rejection_examples(
-                    rows_by_name[name], limit=20
-                ),
-            }
-            for name in scenario_order
-        },
-    }
-
-    metrics_for_json = {
-        name: {
-            key: value
-            for key, value in metrics_by_name[name].items()
-            if key != "equity_curve"
-        }
-        for name in scenario_order
-    }
-    write_json(
-        run_dir / "scenario_definitions.json",
-        {
-            "schema": "historical_research_scenario_definitions_v1",
-            "order": list(scenario_order),
-            "baseline_reference_scenario": reference_name,
-            "scenarios": scenario_defs,
-        },
-    )
-    write_json(
-        run_dir / "scenario_metrics.json",
-        {
-            "schema": "historical_research_scenario_metrics_v1",
-            "provenance_labels": config_payload.get("provenance_labels"),
-            "scenarios": metrics_for_json,
-        },
-    )
-    metrics_rows = scenario_metrics_rows(scenario_order, metrics_by_name)
-    write_csv(run_dir / "scenario_metrics.csv", metrics_rows)
-    write_json(
-        run_dir / "common_subset.json",
-        {
-            "schema": "historical_research_common_subset_v1",
-            "reference_scenario": reference_name,
-            "note": (
-                "Common closed decision-key intersection versus the zero-delay "
-                "direct-pool baseline; scenario-only and reference-only closed "
-                "trades are excluded from the common metrics and counted."
-            ),
-            "scenarios": common_by_name,
-        },
-    )
-    write_csv(
-        run_dir / "common_subset.csv",
-        common_subset_rows(scenario_order, common_by_name),
-    )
-    write_csv(
-        run_dir / "breakdowns.csv",
-        breakdown_rows(scenario_order, metrics_by_name),
-    )
-    write_jsonl(
-        run_dir / "trades.jsonl",
-        (
-            row
-            for name in scenario_order
-            for row in rows_by_name[name]
-        ),
-    )
-    equity_rows: list[dict[str, Any]] = []
-    for name in scenario_order:
-        for point in metrics_by_name[name].get("equity_curve", []):
-            equity_rows.append({"scenario": name, **point})
-    write_csv(
-        run_dir / "equity_curves.csv",
-        equity_rows,
-        fieldnames=[
-            "scenario",
-            "trade_index",
-            "exit_ts",
-            "pnl_sol",
-            "balance_sol",
-            "peak_sol",
-            "drawdown_sol",
-            "drawdown_pct",
-        ],
-    )
-    write_json(run_dir / "rejected_executions.json", rejected_executions)
-    write_json(
-        run_dir / "adverse_selection_cases.json",
-        {
-            "schema": "historical_research_adverse_selection_v1",
-            "reference_scenario": reference_name,
-            "provenance": (
-                "common-trade PnL deterioration of modeled scenarios versus the "
-                "modeled zero-delay direct-pool baseline"
-            ),
-            "limit_per_scenario": int(config.adverse_case_limit),
-            "cases": adverse_all,
-        },
-    )
-    write_csv(
-        run_dir / "adverse_selection_cases.csv",
-        adverse_all,
-        fieldnames=[
-            "scenario",
-            "reference_scenario",
-            "stage",
-            "decision_key",
-            "mint",
-            "pool",
-            "decision_ts",
-            "decision_delay_ms",
-            "base_entry_fill_ts",
-            "scenario_entry_fill_ts",
-            "entry_fill_delta_ms",
-            "base_entry_px",
-            "scenario_entry_px",
-            "entry_price_change_pct",
-            "base_exit_fill_ts",
-            "scenario_exit_fill_ts",
-            "base_pnl_sol",
-            "scenario_pnl_sol",
-            "delta_pnl_sol",
-            "base_return_pct",
-            "scenario_return_pct",
-            "entry_bundle_deferral_ms",
-            "exit_bundle_deferral_ms",
-            "scenario_entry_status",
-            "scenario_exit_status",
-        ],
-    )
-
-    optimization = build_optimization_payload(
-        parity=parity,
-        split_assigner=split_info,
-        stages=stages,
-    )
-    optimization["combined_matrix_hold_ms"] = combined_hold_ms
-    optimization["combined_matrix_hold_source"] = combined_hold_source
-    optimization["baseline_scenarios"] = baseline_names
-    optimization["reference_scenario"] = reference_name
-    matrix_stage = stages.get("combined_matrix") or {}
-    matrix_selected = matrix_stage.get("selected")
-    if parity_passed and matrix_selected:
-        optimization["final_selected"] = {
-            "stage": "combined_matrix",
-            "scenario": matrix_selected["scenario"],
-            "basis": (
-                "validation-selected entry and exit delay at the "
-                "validation-selected holding period; chronological test split "
-                "untouched during selection"
-            ),
-            "selected_on": "validation",
-            "test_used_for_selection": False,
-            "hold_ms": combined_hold_ms,
-            "hold_source": combined_hold_source,
-        }
-    elif parity_passed:
-        optimization["final_selected"] = {
-            "stage": "combined_matrix",
-            "scenario": None,
-            "basis": (
-                "no combined-matrix candidate met min_selection_trades on the "
-                "validation split"
-            ),
-            "selected_on": "validation",
-            "test_used_for_selection": False,
-            "hold_ms": combined_hold_ms,
-            "hold_source": combined_hold_source,
-        }
-    else:
-        optimization["final_selected"] = {
-            "stage": None,
-            "scenario": None,
-            "basis": "zero-delay parity gate failed; optimization skipped",
-            "selected_on": None,
-            "test_used_for_selection": False,
-        }
-    write_json(run_dir / "optimization.json", optimization)
-
-    elapsed_s = time.time() - started
-    direct_adverse = [
-        case for case in adverse_all if case.get("scenario") in direct_scenario_names
-    ]
-    final_selected_name = (optimization.get("final_selected") or {}).get("scenario")
-    report_adverse = direct_adverse
-    if final_selected_name:
-        focus = [c for c in direct_adverse if c.get("scenario") == final_selected_name]
-        if focus:
-            report_adverse = focus
-    write_markdown_summary(
-        run_dir / "summary.md",
+    return _finalize_research_outputs(
+        run_dir=run_dir,
+        config=config,
         config_payload=config_payload,
         archive_manifest=archive_manifest,
         filtered_manifest=filtered_manifest,
         normalization_manifest=loaded.normalized_output,
+        strategy_replay_summary=strategy_replay_summary,
         parity=parity,
+        split_assigner=split_assigner,
+        split_info=split_info,
         scenario_order=scenario_order,
-        scenario_meta=scenario_defs,
+        scenario_defs=scenario_defs,
         metrics_by_name=metrics_by_name,
-        common_by_name=common_by_name,
-        optimization=optimization,
-        adverse_cases=report_adverse[:20],
-        rejected_executions=rejected_executions,
-        run_dir=run_dir,
-        elapsed_s=elapsed_s,
-    )
-
-    manifest = build_output_manifest(
-        run_dir,
-        config_path=run_dir / "config.json",
+        rows_by_name=rows_by_name,
+        stages=stages,
+        combined_hold_ms=combined_hold_ms,
+        combined_hold_source=combined_hold_source,
+        baseline_names=baseline_names,
+        reference_name=reference_name,
         started_at=started_at,
-        extra={
-            "schema": "historical_research_run_metadata_v1",
-            "elapsed_s": round(elapsed_s, 3),
-            "parity_passed": parity_passed,
-            "scenario_count": len(scenario_order),
-            "baseline_scenarios": baseline_names,
-            "reference_scenario": reference_name,
-            "final_selected_scenario": final_selected_name,
-            "decision_anchor": "first_qualifying_buy_print_not_migration",
-            "read_only_research": True,
-        },
+        elapsed_s=time.time() - started,
+        write_trades=True,
     )
-    return {
-        "run_dir": str(run_dir),
-        "parity_passed": parity_passed,
-        "parity": parity,
-        "optimization": optimization,
-        "scenario_order": scenario_order,
-        "metrics_by_name": metrics_by_name,
-        "common_by_name": common_by_name,
-        "adverse_cases": adverse_all,
-        "elapsed_s": elapsed_s,
-        "manifest": manifest,
-    }
 
 
-__all__ = ["default_run_dir", "run_research"]
+__all__ = ["default_run_dir", "run_research", "rebuild_research_reports"]

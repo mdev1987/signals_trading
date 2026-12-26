@@ -7,7 +7,7 @@ lane state, wallet code, signing code or live execution path.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -176,6 +176,7 @@ class ResearchConfig:
     holding_periods_ms: tuple[int, ...] = HOLDING_PERIODS_MS
     bootstrap_resamples: int = 500
     bootstrap_seed: int = 20261226
+    block_bootstrap_block_size: int = 5
     equity_curve_max_rows: int = 500_000
     adverse_case_limit: int = 100
     run_dir: Path | None = None
@@ -239,6 +240,7 @@ class ResearchConfig:
             "holding_periods_ms": list(self.holding_periods_ms),
             "bootstrap_resamples": self.bootstrap_resamples,
             "bootstrap_seed": self.bootstrap_seed,
+            "block_bootstrap_block_size": self.block_bootstrap_block_size,
             "equity_curve_max_rows": self.equity_curve_max_rows,
             "adverse_case_limit": self.adverse_case_limit,
             "dedupe_window_ms": self.dedupe_window_ms,
@@ -251,6 +253,39 @@ class ResearchConfig:
             "collection_window_ms": self.collection_window_ms(),
             "provenance_labels": dict(PROVENANCE_LABELS),
         }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "ResearchConfig":
+        """Rebuild a config from a saved ``config.json`` payload.
+
+        Unknown derived keys (``collection_window_ms``, ``provenance_labels``)
+        in older payloads are ignored so report rebuilds stay forward-compatible.
+        """
+        known = {item.name for item in fields(cls)}
+        values: dict[str, Any] = {
+            key: value for key, value in payload.items() if key in known
+        }
+        if "strategy" in values and isinstance(values["strategy"], dict):
+            values["strategy"] = FrozenStrategyConfig.from_dict(values["strategy"])
+        if "latency" in values and isinstance(values["latency"], dict):
+            values["latency"] = LatencyConfig(**values["latency"])
+        if "bundle" in values and isinstance(values["bundle"], dict):
+            values["bundle"] = BundleConfig(**values["bundle"])
+        if "splits" in values and isinstance(values["splits"], dict):
+            values["splits"] = SplitsConfig(**values["splits"])
+        for key in ("replay_root", "run_dir"):
+            if key in values and values[key] is not None:
+                values[key] = Path(values[key])
+        for key in (
+            "days",
+            "hours",
+            "entry_delays_ms",
+            "exit_delays_ms",
+            "holding_periods_ms",
+        ):
+            if key in values and values[key] is not None:
+                values[key] = tuple(int(v) if key != "days" else str(v) for v in values[key])
+        return cls(**values)
 
     def write(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

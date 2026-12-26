@@ -23,7 +23,7 @@ from .config import (
 )
 from .fetch import FetchError, download_hour
 from .ingest import CorpusIngestError, list_expected_hours
-from .pipeline import run_research
+from .pipeline import rebuild_research_reports, run_research
 
 
 def _parse_days(values: Sequence[str]) -> tuple[str, ...]:
@@ -172,7 +172,22 @@ def build_parser() -> argparse.ArgumentParser:
     splits.add_argument("--bootstrap-resamples", type=int, default=500)
     splits.add_argument("--bootstrap-seed", type=int, default=20261226)
     splits.add_argument(
+        "--block-bootstrap-block-size",
+        type=int,
+        default=5,
+        help="chronological trade block size for moving-block bootstrap CIs",
+    )
+    splits.add_argument(
         "--adverse-case-limit", type=int, default=100
+    )
+
+    parser.add_argument(
+        "--rebuild-report-only",
+        action="store_true",
+        help=(
+            "recompute metrics/common-subset/bootstrap/report artifacts from an "
+            "existing run's trades.jsonl without re-ingesting or re-simulating"
+        ),
     )
 
     strategy = parser.add_argument_group("frozen strategy baseline (defaults frozen)")
@@ -192,6 +207,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     hours = _parse_hours(args.hours)
     if args.workers < 1:
         raise SystemExit("--workers must be >= 1")
+    if args.block_bootstrap_block_size < 1:
+        raise SystemExit("--block-bootstrap-block-size must be >= 1")
+    if args.rebuild_report_only:
+        if not args.run_dir:
+            raise SystemExit("--rebuild-report-only requires --run-dir")
+        try:
+            result = rebuild_research_reports(Path(args.run_dir))
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"historical research report rebuild failed: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "run_dir": result["run_dir"],
+                        "parity_passed": result["parity_passed"],
+                        "scenario_count": len(result["scenario_order"]),
+                        "final_selected": result["optimization"].get(
+                            "final_selected"
+                        ),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(f"run_dir: {result['run_dir']}")
+            print(f"scenarios_rebuilt: {len(result['scenario_order'])}")
+        return 0 if result["parity_passed"] else 2
     if args.max_state_age_ms < 0:
         max_state_age_ms: int | None = None
     else:
@@ -248,6 +292,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         bootstrap_resamples=int(args.bootstrap_resamples),
         bootstrap_seed=int(args.bootstrap_seed),
+        block_bootstrap_block_size=int(args.block_bootstrap_block_size),
         adverse_case_limit=int(args.adverse_case_limit),
         run_dir=Path(args.run_dir) if args.run_dir else None,
         max_state_age_ms=max_state_age_ms,

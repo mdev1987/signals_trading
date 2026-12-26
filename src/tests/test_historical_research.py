@@ -57,6 +57,7 @@ from historical_research.ingest import (  # noqa: E402
     list_expected_hours,
 )
 from historical_research.metrics import (  # noqa: E402
+    SplitAssigner,
     build_split_assigner,
     compute_adverse_cases,
     compute_common_subset,
@@ -68,7 +69,10 @@ from historical_research.optimize import (  # noqa: E402
     selected_hold_ms_from_stage,
 )
 from historical_research.parity import run_strategy_parity  # noqa: E402
-from historical_research.pipeline import run_research  # noqa: E402
+from historical_research.pipeline import (  # noqa: E402
+    rebuild_research_reports,
+    run_research,
+)
 from historical_research.replay import (  # noqa: E402
     evaluate_print_mark,
     replay_strategy,
@@ -982,6 +986,91 @@ def test_metrics_equity_drawdown_common_subset_and_adverse_cases() -> None:
     assert common["reference_only_closed_count"] == 0
     assert common["delta_pnl_sol"] == pytest.approx(0.10)
     assert common["better_trades"] == 1
+    assert common["tied_trades"] == 0
+    assert common["paired_bootstrap"] is None
+
+    # Paired bootstrap, ties and per-split reconciliation as used by the report.
+    assigner = SplitAssigner(
+        mode="calendar_days",
+        day_splits={
+            "2026-01-01": "train",
+            "2026-01-02": "validation",
+            "2026-01-03": "test",
+        },
+        train_ts_max=None,
+        validation_ts_max=None,
+        day_boundaries={},
+        reference_timestamps=3,
+        note="test",
+    )
+    paired_scenario = [
+        _fake_row("p1", BASE_TS + 1_000, 0.20, 1.0),
+        _fake_row("p2", BASE_TS + 86_400_000 + 1_000, 0.05, 0.25),
+        _fake_row("p3", BASE_TS + 2 * 86_400_000 + 1_000, 0.01, 0.05),
+        _fake_row("p4", BASE_TS + 2 * 86_400_000 + 2_000, -0.02, -0.1),
+    ]
+    paired_reference = [
+        _fake_row("p1", BASE_TS + 1_000, 0.10, 0.5),
+        _fake_row("p2", BASE_TS + 86_400_000 + 1_000, 0.10, 0.5),
+        _fake_row("p3", BASE_TS + 2 * 86_400_000 + 1_000, 0.01, 0.05),
+        _fake_row("p4", BASE_TS + 2 * 86_400_000 + 2_000, -0.04, -0.2),
+        _fake_row("p5", BASE_TS + 2 * 86_400_000 + 3_000, 0.03, 0.15),
+    ]
+    paired = compute_common_subset(
+        paired_scenario,
+        paired_reference,
+        scenario_name="scenario",
+        reference_name="reference",
+        config=cfg,
+        split_assigner=assigner,
+    )
+    assert paired["common_closed_trades"] == 4
+    assert paired["scenario_only_closed_count"] == 0
+    assert paired["reference_only_closed_count"] == 1
+    assert paired["better_trades"] == 2
+    assert paired["worse_trades"] == 1
+    assert paired["tied_trades"] == 1
+    assert paired["delta_pnl_sol"] == pytest.approx(0.07)
+    boot = paired["paired_bootstrap"]
+    assert boot["available"] is True
+    assert boot["n"] == 4
+    assert boot["resamples"] == 100
+    assert len(boot["ci95_mean_delta_sol"]) == 2
+    assert boot["mean_delta_sol"] == pytest.approx(0.0175)
+    assert boot["moving_block"]["block_size"] == 4
+    assert len(boot["moving_block"]["ci95_mean_delta_sol"]) == 2
+    split_breakdown = paired["split_breakdown"]
+    assert split_breakdown["train"]["n"] == 1
+    assert split_breakdown["train"]["delta_pnl_sol"] == pytest.approx(0.10)
+    assert split_breakdown["train"]["better_trades"] == 1
+    assert split_breakdown["validation"]["delta_pnl_sol"] == pytest.approx(-0.05)
+    assert split_breakdown["validation"]["worse_trades"] == 1
+    assert split_breakdown["test"]["n"] == 2
+    assert split_breakdown["test"]["delta_pnl_sol"] == pytest.approx(0.02)
+    assert split_breakdown["test"]["better_trades"] == 1
+    assert split_breakdown["test"]["worse_trades"] == 0
+    assert split_breakdown["test"]["tied_trades"] == 1
+    assert sum(
+        split_breakdown[name]["delta_pnl_sol"]
+        for name in ("train", "validation", "test")
+    ) == pytest.approx(paired["delta_pnl_sol"])
+    assert paired == compute_common_subset(
+        paired_scenario,
+        paired_reference,
+        scenario_name="scenario",
+        reference_name="reference",
+        config=cfg,
+        split_assigner=assigner,
+    )
+
+    # Config serialization round-trip used by report-only rebuilds.
+    restored = ResearchConfig.from_dict(cfg.to_dict())
+    assert restored.block_bootstrap_block_size == cfg.block_bootstrap_block_size
+    assert restored.bootstrap_resamples == cfg.bootstrap_resamples
+    assert restored.bootstrap_seed == cfg.bootstrap_seed
+    assert restored.days == cfg.days
+    assert restored.hours == cfg.hours
+    assert restored.entry_delays_ms == cfg.entry_delays_ms
 
     cases = compute_adverse_cases(
         scenario_rows,
@@ -1214,10 +1303,39 @@ def test_pipeline_end_to_end_artifacts_and_determinism(tmp_path: Path) -> None:
     summary_text = (run_dir1 / "summary.md").read_text()
     assert "not** an actual historical Jupiter fill" in summary_text
     assert "localTimestamp" in summary_text
+    assert "Paired comparison versus zero-delay direct-pool baseline" in summary_text
+    assert "Delta reconciliation" in summary_text
+    assert "common B/W/T" in summary_text
 
     manifest1 = json.loads((run_dir1 / "output_manifest.json").read_text())
     assert manifest1["artifact_count"] > 20
     assert all("sha256" in item for item in manifest1["artifacts"])
+
+    # Report-only rebuild recomputes paired/bootstrap metrics from saved trades
+    # without rewriting trades.jsonl or changing the selected configuration.
+    trades_path = run_dir1 / "trades.jsonl"
+    trades_bytes = trades_path.read_bytes()
+    rebuilt = rebuild_research_reports(run_dir1)
+    assert rebuilt["parity_passed"] is True
+    assert (
+        rebuilt["optimization"]["final_selected"]["scenario"]
+        == result1["optimization"]["final_selected"]["scenario"]
+    )
+    assert trades_path.read_bytes() == trades_bytes
+    rebuilt_common = json.loads((run_dir1 / "common_subset.json").read_text())
+    direct_common = rebuilt_common["scenarios"]["direct_zero_delay_h30s"]
+    assert direct_common["paired_bootstrap"]["available"] is True
+    assert (
+        direct_common["paired_bootstrap"]["moving_block"]["block_size"]
+        == min(5, direct_common["common_closed_trades"])
+    )
+    assert set(direct_common["split_breakdown"]) == {
+        "train",
+        "validation",
+        "test",
+    }
+    rebuilt_manifest = json.loads((run_dir1 / "output_manifest.json").read_text())
+    assert rebuilt_manifest["extra"]["report_only_rebuild"] is True
 
     # Determinism: same config/corpus in a different output directory yields
     # identical model outputs (path/elapsed metadata differs only in manifests,

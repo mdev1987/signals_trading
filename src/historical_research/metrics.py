@@ -205,41 +205,84 @@ def _compact_stats(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _percentile(values: Sequence[float], q: float) -> float:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, int(q * len(ordered))))]
+
+
+def _block_length(n: int, config: ResearchConfig) -> int:
+    block_size = int(getattr(config, "block_bootstrap_block_size", 5) or 1)
+    return max(1, min(block_size, max(1, n)))
+
+
 def _bootstrap_ci(
     rows: Sequence[dict[str, Any]],
     config: ResearchConfig,
 ) -> dict[str, Any]:
     n = len(rows)
-    if n == 0 or config.bootstrap_resamples <= 0:
+    block_size = _block_length(n, config)
+    seed = int(config.bootstrap_seed)
+    block_seed = seed + 1
+    resamples = int(max(0, config.bootstrap_resamples))
+    if n == 0 or resamples <= 0:
         return {
-            "resamples": int(max(0, config.bootstrap_resamples)),
-            "seed": int(config.bootstrap_seed),
+            "resamples": resamples,
+            "seed": seed,
             "ci95_mean_pnl_sol": None,
             "ci95_median_return": None,
             "ci95_win_rate": None,
+            "moving_block": {
+                "block_size": block_size,
+                "resamples": resamples,
+                "seed": block_seed,
+                "ci95_mean_pnl_sol": None,
+                "ci95_median_return": None,
+                "ci95_win_rate": None,
+            },
             "available": False,
         }
-    pnls = [float(r["pnl_sol"]) for r in rows]
-    rets = [float(r["return_pct"]) for r in rows]
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            int(row.get("entry_decision_ts") or 0),
+            str(row.get("decision_key") or ""),
+        ),
+    )
+    pnls = [float(r["pnl_sol"]) for r in ordered]
+    rets = [float(r["return_pct"]) for r in ordered]
     try:
         import numpy as np
 
-        rng = np.random.default_rng(int(config.bootstrap_seed))
-        indices = rng.integers(
-            0,
-            n,
-            size=(int(config.bootstrap_resamples), n),
-        )
         pnl_arr = np.asarray(pnls, dtype=np.float64)
         ret_arr = np.asarray(rets, dtype=np.float64)
+
+        rng = np.random.default_rng(seed)
+        indices = rng.integers(0, n, size=(resamples, n))
         sampled_pnl = pnl_arr[indices]
         sampled_ret = ret_arr[indices]
         means = sampled_pnl.mean(axis=1)
         medians = np.median(sampled_ret, axis=1)
         win_rates = (sampled_pnl > 0).mean(axis=1)
+
+        block_rng = np.random.default_rng(block_seed)
+        n_blocks = math.ceil(n / block_size)
+        starts = block_rng.integers(
+            0, n - block_size + 1, size=(resamples, n_blocks)
+        )
+        offsets = np.arange(block_size)
+        block_indices = (
+            (starts[:, :, None] + offsets[None, None, :])
+            .reshape(resamples, n_blocks * block_size)[:, :n]
+        )
+        block_pnl = pnl_arr[block_indices]
+        block_ret = ret_arr[block_indices]
+        block_means = block_pnl.mean(axis=1)
+        block_medians = np.median(block_ret, axis=1)
+        block_win_rates = (block_pnl > 0).mean(axis=1)
+
         return {
-            "resamples": int(config.bootstrap_resamples),
-            "seed": int(config.bootstrap_seed),
+            "resamples": resamples,
+            "seed": seed,
             "available": True,
             "ci95_mean_pnl_sol": [
                 round(float(np.percentile(means, 2.5)), 9),
@@ -253,38 +296,256 @@ def _bootstrap_ci(
                 round(float(np.percentile(win_rates, 2.5)), 6),
                 round(float(np.percentile(win_rates, 97.5)), 6),
             ],
+            "moving_block": {
+                "block_size": block_size,
+                "resamples": resamples,
+                "seed": block_seed,
+                "ci95_mean_pnl_sol": [
+                    round(float(np.percentile(block_means, 2.5)), 9),
+                    round(float(np.percentile(block_means, 97.5)), 9),
+                ],
+                "ci95_median_return": [
+                    round(float(np.percentile(block_medians, 2.5)), 9),
+                    round(float(np.percentile(block_medians, 97.5)), 9),
+                ],
+                "ci95_win_rate": [
+                    round(float(np.percentile(block_win_rates, 2.5)), 6),
+                    round(float(np.percentile(block_win_rates, 97.5)), 6),
+                ],
+            },
         }
     except ImportError:  # pragma: no cover
         import random
 
-        rng = random.Random(int(config.bootstrap_seed))
+        def sample_indices(rng: random.Random, *, block: int) -> list[int]:
+            if block <= 1:
+                return [rng.randrange(n) for _ in range(n)]
+            result: list[int] = []
+            while len(result) < n:
+                start = rng.randrange(n - block + 1)
+                result.extend(range(start, start + block))
+            return result[:n]
+
         means: list[float] = []
         medians: list[float] = []
         win_rates: list[float] = []
-        for _ in range(int(config.bootstrap_resamples)):
-            sample_pnl = [rng.choice(pnls) for _ in range(n)]
-            sample_ret = [rng.choice(rets) for _ in range(n)]
+        block_means: list[float] = []
+        block_medians: list[float] = []
+        block_win_rates: list[float] = []
+        rng = random.Random(seed)
+        block_rng = random.Random(block_seed)
+        for _ in range(resamples):
+            iid_idx = sample_indices(rng, block=1)
+            sample_pnl = [pnls[i] for i in iid_idx]
+            sample_ret = [rets[i] for i in iid_idx]
             means.append(sum(sample_pnl) / n)
             medians.append(statistics.median(sample_ret))
             win_rates.append(sum(1 for p in sample_pnl if p > 0) / n)
 
-        def pct(values: list[float], q: float) -> float:
-            ordered = sorted(values)
-            return ordered[min(len(ordered) - 1, max(0, int(q * len(ordered))))]
+            block_idx = sample_indices(block_rng, block=block_size)
+            sample_pnl = [pnls[i] for i in block_idx]
+            sample_ret = [rets[i] for i in block_idx]
+            block_means.append(sum(sample_pnl) / n)
+            block_medians.append(statistics.median(sample_ret))
+            block_win_rates.append(sum(1 for p in sample_pnl if p > 0) / n)
 
         return {
-            "resamples": int(config.bootstrap_resamples),
-            "seed": int(config.bootstrap_seed),
+            "resamples": resamples,
+            "seed": seed,
             "available": True,
-            "ci95_mean_pnl_sol": [round(pct(means, 0.025), 9), round(pct(means, 0.975), 9)],
+            "ci95_mean_pnl_sol": [
+                round(_percentile(means, 0.025), 9),
+                round(_percentile(means, 0.975), 9),
+            ],
             "ci95_median_return": [
-                round(pct(medians, 0.025), 9),
-                round(pct(medians, 0.975), 9),
+                round(_percentile(medians, 0.025), 9),
+                round(_percentile(medians, 0.975), 9),
             ],
             "ci95_win_rate": [
-                round(pct(win_rates, 0.025), 6),
-                round(pct(win_rates, 0.975), 6),
+                round(_percentile(win_rates, 0.025), 6),
+                round(_percentile(win_rates, 0.975), 6),
             ],
+            "moving_block": {
+                "block_size": block_size,
+                "resamples": resamples,
+                "seed": block_seed,
+                "ci95_mean_pnl_sol": [
+                    round(_percentile(block_means, 0.025), 9),
+                    round(_percentile(block_means, 0.975), 9),
+                ],
+                "ci95_median_return": [
+                    round(_percentile(block_medians, 0.025), 9),
+                    round(_percentile(block_medians, 0.975), 9),
+                ],
+                "ci95_win_rate": [
+                    round(_percentile(block_win_rates, 0.025), 6),
+                    round(_percentile(block_win_rates, 0.975), 6),
+                ],
+            },
+        }
+
+
+def _paired_delta_bootstrap(
+    deltas: Sequence[float],
+    config: ResearchConfig,
+) -> dict[str, Any]:
+    """Bootstrap paired per-trade PnL differences (scenario - baseline).
+
+    Reports both the ordinary trade-level bootstrap and a chronological
+    moving-block bootstrap, which preserves short-range correlation between
+    nearby trades. Both use the same common-trade intersection.
+    """
+    n = len(deltas)
+    block_size = _block_length(n, config)
+    seed = int(config.bootstrap_seed)
+    block_seed = seed + 1
+    resamples = int(max(0, config.bootstrap_resamples))
+    empty = {
+        "n": n,
+        "mean_delta_sol": None,
+        "total_delta_sol": None,
+        "resamples": resamples,
+        "seed": seed,
+        "available": False,
+        "ci95_mean_delta_sol": None,
+        "ci95_total_delta_sol": None,
+        "prob_mean_delta_gt_zero": None,
+        "moving_block": {
+            "block_size": block_size,
+            "resamples": resamples,
+            "seed": block_seed,
+            "ci95_mean_delta_sol": None,
+            "ci95_total_delta_sol": None,
+            "prob_mean_delta_gt_zero": None,
+        },
+    }
+    if n == 0 or resamples <= 0:
+        return empty
+    mean_delta = statistics.fmean(deltas)
+    total_delta = sum(deltas)
+    try:
+        import numpy as np
+
+        arr = np.asarray(deltas, dtype=np.float64)
+        rng = np.random.default_rng(seed)
+        indices = rng.integers(0, n, size=(resamples, n))
+        sampled = arr[indices]
+        sampled_means = sampled.mean(axis=1)
+        sampled_totals = sampled.sum(axis=1)
+
+        block_rng = np.random.default_rng(block_seed)
+        n_blocks = math.ceil(n / block_size)
+        starts = block_rng.integers(
+            0, n - block_size + 1, size=(resamples, n_blocks)
+        )
+        offsets = np.arange(block_size)
+        block_indices = (
+            (starts[:, :, None] + offsets[None, None, :])
+            .reshape(resamples, n_blocks * block_size)[:, :n]
+        )
+        block_sampled = arr[block_indices]
+        block_means = block_sampled.mean(axis=1)
+        block_totals = block_sampled.sum(axis=1)
+        return {
+            "n": n,
+            "mean_delta_sol": round(mean_delta, 9),
+            "total_delta_sol": round(total_delta, 9),
+            "resamples": resamples,
+            "seed": seed,
+            "available": True,
+            "ci95_mean_delta_sol": [
+                round(float(np.percentile(sampled_means, 2.5)), 9),
+                round(float(np.percentile(sampled_means, 97.5)), 9),
+            ],
+            "ci95_total_delta_sol": [
+                round(float(np.percentile(sampled_totals, 2.5)), 9),
+                round(float(np.percentile(sampled_totals, 97.5)), 9),
+            ],
+            "prob_mean_delta_gt_zero": round(
+                float((sampled_means > 0).mean()), 6
+            ),
+            "moving_block": {
+                "block_size": block_size,
+                "resamples": resamples,
+                "seed": block_seed,
+                "ci95_mean_delta_sol": [
+                    round(float(np.percentile(block_means, 2.5)), 9),
+                    round(float(np.percentile(block_means, 97.5)), 9),
+                ],
+                "ci95_total_delta_sol": [
+                    round(float(np.percentile(block_totals, 2.5)), 9),
+                    round(float(np.percentile(block_totals, 97.5)), 9),
+                ],
+                "prob_mean_delta_gt_zero": round(
+                    float((block_means > 0).mean()), 6
+                ),
+            },
+        }
+    except ImportError:  # pragma: no cover
+        import random
+
+        def sample_values(
+            rng: random.Random, *, block: int
+        ) -> tuple[list[float], list[float]]:
+            if block <= 1:
+                values = [deltas[rng.randrange(n)] for _ in range(n)]
+            else:
+                values = []
+                while len(values) < n:
+                    start = rng.randrange(n - block + 1)
+                    values.extend(deltas[start : start + block])
+                values = values[:n]
+            return values, [sum(values) / n, sum(values)]
+
+        rng = random.Random(seed)
+        block_rng = random.Random(block_seed)
+        paired_means: list[float] = []
+        paired_totals: list[float] = []
+        block_means: list[float] = []
+        block_totals: list[float] = []
+        for _ in range(resamples):
+            _values, (mean_value, total_value) = sample_values(rng, block=1)
+            paired_means.append(mean_value)
+            paired_totals.append(total_value)
+            _values, (mean_value, total_value) = sample_values(
+                block_rng, block=block_size
+            )
+            block_means.append(mean_value)
+            block_totals.append(total_value)
+        return {
+            "n": n,
+            "mean_delta_sol": round(mean_delta, 9),
+            "total_delta_sol": round(total_delta, 9),
+            "resamples": resamples,
+            "seed": seed,
+            "available": True,
+            "ci95_mean_delta_sol": [
+                round(_percentile(paired_means, 0.025), 9),
+                round(_percentile(paired_means, 0.975), 9),
+            ],
+            "ci95_total_delta_sol": [
+                round(_percentile(paired_totals, 0.025), 9),
+                round(_percentile(paired_totals, 0.975), 9),
+            ],
+            "prob_mean_delta_gt_zero": round(
+                sum(1 for value in paired_means if value > 0) / resamples, 6
+            ),
+            "moving_block": {
+                "block_size": block_size,
+                "resamples": resamples,
+                "seed": block_seed,
+                "ci95_mean_delta_sol": [
+                    round(_percentile(block_means, 0.025), 9),
+                    round(_percentile(block_means, 0.975), 9),
+                ],
+                "ci95_total_delta_sol": [
+                    round(_percentile(block_totals, 0.025), 9),
+                    round(_percentile(block_totals, 0.975), 9),
+                ],
+                "prob_mean_delta_gt_zero": round(
+                    sum(1 for value in block_means if value > 0) / resamples, 6
+                ),
+            },
         }
 
 
@@ -552,14 +813,55 @@ def compute_scenario_metrics(
     }
 
 
+def _split_common_subset(
+    scenario_closed: dict[str, dict[str, Any]],
+    reference_closed: dict[str, dict[str, Any]],
+    keys: Sequence[str],
+    *,
+    config: ResearchConfig,
+) -> dict[str, Any]:
+    scenario_rows = [scenario_closed[key] for key in keys]
+    reference_rows = [reference_closed[key] for key in keys]
+    deltas = [
+        float(scenario_closed[key]["pnl_sol"]) - float(reference_closed[key]["pnl_sol"])
+        for key in keys
+    ]
+    scenario_stats = _compact_stats(scenario_rows)
+    reference_stats = _compact_stats(reference_rows)
+    return {
+        "n": len(keys),
+        "scenario_pnl_sol": scenario_stats["pnl_sol"],
+        "reference_pnl_sol": reference_stats["pnl_sol"],
+        "delta_pnl_sol": round(
+            scenario_stats["pnl_sol"] - reference_stats["pnl_sol"], 9
+        ),
+        "delta_mean_pnl_sol": (
+            round(statistics.fmean(deltas), 9) if deltas else None
+        ),
+        "better_trades": sum(1 for d in deltas if d > 0),
+        "worse_trades": sum(1 for d in deltas if d < 0),
+        "tied_trades": sum(1 for d in deltas if d == 0),
+        "paired_bootstrap": _paired_delta_bootstrap(deltas, config),
+    }
+
+
 def compute_common_subset(
     rows: Sequence[dict[str, Any]],
     reference_rows: Sequence[dict[str, Any]],
     *,
     scenario_name: str,
     reference_name: str,
+    config: ResearchConfig | None = None,
+    split_assigner: SplitAssigner | None = None,
 ) -> dict[str, Any]:
-    """Compare scenario vs reference on the intersection of closed decision keys."""
+    """Compare scenario vs reference on the intersection of closed decision keys.
+
+    When ``config`` is supplied, adds a paired bootstrap of the per-trade PnL
+    difference (scenario minus reference) and, when ``split_assigner`` is also
+    supplied, a per-split paired breakdown. The paired interval answers whether
+    the scenario improves on the baseline; the absolute scenario CI in
+    ``compute_scenario_metrics`` answers a different question.
+    """
     scenario_closed = {
         str(r["decision_key"]): r
         for r in rows
@@ -570,7 +872,14 @@ def compute_common_subset(
         for r in reference_rows
         if r.get("closed") and r.get("pnl_sol") is not None
     }
-    common_keys = sorted(set(scenario_closed) & set(reference_closed))
+
+    def chronological_key(key: str) -> tuple[int, str]:
+        row = scenario_closed[key]
+        return (int(row.get("entry_decision_ts") or 0), key)
+
+    common_keys = sorted(
+        set(scenario_closed) & set(reference_closed), key=chronological_key
+    )
     scenario_common = [scenario_closed[key] for key in common_keys]
     reference_common = [reference_closed[key] for key in common_keys]
     deltas = [
@@ -586,6 +895,21 @@ def compute_common_subset(
     reference_stats = _compact_stats(reference_common)
     scenario_only = sorted(set(scenario_closed) - set(reference_closed))
     reference_only = sorted(set(reference_closed) - set(scenario_closed))
+    split_breakdown: dict[str, Any] | None = None
+    if config is not None and split_assigner is not None:
+        split_breakdown = {}
+        for split_name in ("train", "validation", "test"):
+            split_keys = [
+                key
+                for key in common_keys
+                if split_assigner.split_for(
+                    int(scenario_closed[key].get("entry_decision_ts") or 0)
+                )
+                == split_name
+            ]
+            split_breakdown[split_name] = _split_common_subset(
+                scenario_closed, reference_closed, split_keys, config=config
+            )
     return {
         "scenario": scenario_name,
         "reference": reference_name,
@@ -611,6 +935,12 @@ def compute_common_subset(
         "better_trades": sum(1 for d in deltas if d > 0),
         "worse_trades": sum(1 for d in deltas if d < 0),
         "tied_trades": sum(1 for d in deltas if d == 0),
+        "paired_bootstrap": (
+            _paired_delta_bootstrap(deltas, config)
+            if config is not None
+            else None
+        ),
+        "split_breakdown": split_breakdown,
     }
 
 

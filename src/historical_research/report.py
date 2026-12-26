@@ -87,6 +87,12 @@ def _fmt(value: Any, digits: int = 4) -> str:
     return str(value)
 
 
+def _fmt_ci(ci: Sequence[Any] | None, digits: int = 6) -> str:
+    if not ci or len(ci) < 2:
+        return "n/a"
+    return f"[{float(ci[0]):.{digits}f}, {float(ci[1]):.{digits}f}]"
+
+
 def _table(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -103,6 +109,7 @@ def _scenario_summary_row(name: str, metrics: dict[str, Any]) -> dict[str, Any]:
     costs = metrics["costs"]
     bootstrap = metrics["bootstrap"]
     ci = bootstrap.get("ci95_mean_pnl_sol")
+    block_ci = (bootstrap.get("moving_block") or {}).get("ci95_mean_pnl_sol")
     return {
         "scenario": name,
         "closed": metrics["closed"],
@@ -128,6 +135,11 @@ def _scenario_summary_row(name: str, metrics: dict[str, Any]) -> dict[str, Any]:
         "bundle_deferred_exits": counts["bundle_deferred_exits"],
         "ci95_low_pnl": ci[0] if ci else None,
         "ci95_high_pnl": ci[1] if ci else None,
+        "ci95_low_pnl_moving_block": block_ci[0] if block_ci else None,
+        "ci95_high_pnl_moving_block": block_ci[1] if block_ci else None,
+        "block_bootstrap_block_size": (
+            bootstrap.get("moving_block") or {}
+        ).get("block_size"),
     }
 
 
@@ -151,6 +163,10 @@ def common_subset_rows(
         item = common_by_name.get(name)
         if not item:
             continue
+        paired = item.get("paired_bootstrap") or {}
+        moving_block = paired.get("moving_block") or {}
+        paired_ci = paired.get("ci95_mean_delta_sol")
+        block_ci = moving_block.get("ci95_mean_delta_sol")
         rows.append(
             {
                 "scenario": name,
@@ -166,6 +182,22 @@ def common_subset_rows(
                 "better_trades": item["better_trades"],
                 "worse_trades": item["worse_trades"],
                 "tied_trades": item["tied_trades"],
+                "paired_ci95_mean_delta_low": (
+                    paired_ci[0] if paired_ci else None
+                ),
+                "paired_ci95_mean_delta_high": (
+                    paired_ci[1] if paired_ci else None
+                ),
+                "paired_prob_mean_delta_gt_zero": paired.get(
+                    "prob_mean_delta_gt_zero"
+                ),
+                "paired_moving_block_size": moving_block.get("block_size"),
+                "paired_ci95_mean_delta_block_low": (
+                    block_ci[0] if block_ci else None
+                ),
+                "paired_ci95_mean_delta_block_high": (
+                    block_ci[1] if block_ci else None
+                ),
             }
         )
     return rows
@@ -221,7 +253,27 @@ def build_optimization_payload(
             "factor, then scenario name. The chronological test split is never "
             "used to select parameters."
         ),
-        "stage_order": list(stages.keys()),
+        "stage_order": [
+            name
+            for name in (
+                "entry_sweep",
+                "exit_sweep",
+                "hold_sweep",
+                "combined_matrix",
+            )
+            if name in stages
+        ]
+        + [
+            name
+            for name in stages
+            if name
+            not in (
+                "entry_sweep",
+                "exit_sweep",
+                "hold_sweep",
+                "combined_matrix",
+            )
+        ],
         "stages": stages,
     }
 
@@ -442,6 +494,12 @@ def write_markdown_summary(
                     _fmt(metrics["breakdowns"]["by_split"]["validation"]["mean_pnl_sol"]),
                     _fmt(metrics["breakdowns"]["by_split"]["test"]["pnl_sol"]),
                     _fmt(common["delta_pnl_sol"]) if common else "n/a",
+                    (
+                        f"{common['better_trades']}/{common['worse_trades']}/"
+                        f"{common['tied_trades']}"
+                        if common
+                        else "n/a"
+                    ),
                 ]
             )
         lines.append(
@@ -460,7 +518,8 @@ def write_markdown_summary(
                     "val PnL",
                     "val mean",
                     "test PnL",
-                    "common delta",
+                    "full common delta",
+                    "common B/W/T",
                 ],
                 rows,
             )
@@ -540,10 +599,13 @@ def write_markdown_summary(
                 f"{metrics['equity']['max_drawdown_sol']} SOL "
                 f"({metrics['equity']['max_drawdown_pct']}%)."
             )
+            block = metrics["bootstrap"].get("moving_block") or {}
             lines.append(
-                f"- Bootstrap 95% CI mean PnL: {ci}; median return CI: "
+                f"- Absolute bootstrap 95% CI mean PnL: {ci}; median return CI: "
                 f"{metrics['bootstrap'].get('ci95_median_return')}; resamples "
-                f"{metrics['bootstrap'].get('resamples')}, seed {metrics['bootstrap'].get('seed')}."
+                f"{metrics['bootstrap'].get('resamples')}, seed {metrics['bootstrap'].get('seed')}. "
+                f"Moving-block absolute mean PnL CI (block size "
+                f"{block.get('block_size')} trades): {block.get('ci95_mean_pnl_sol')}."
             )
             costs = metrics["costs"]
             lines.append(
@@ -552,6 +614,147 @@ def write_markdown_summary(
                 f"avg entry impact {_fmt(costs['avg_entry_price_impact_bps'])} bps, "
                 f"avg exit impact {_fmt(costs['avg_exit_price_impact_bps'])} bps."
             )
+        lines.append("")
+
+    reference_name = optimization.get("reference_scenario") or "direct_zero_delay_h30s"
+    final_name = final.get("scenario")
+    if (
+        final_name
+        and final_name in metrics_by_name
+        and final_name in common_by_name
+        and reference_name in metrics_by_name
+    ):
+        selected_metrics = metrics_by_name[final_name]
+        baseline_metrics = metrics_by_name[reference_name]
+        common = common_by_name[final_name]
+        paired = common.get("paired_bootstrap") or {}
+        moving_block = paired.get("moving_block") or {}
+        split_breakdown = common.get("split_breakdown") or {}
+        lines.append("## Paired comparison versus zero-delay direct-pool baseline")
+        lines.append(
+            f"- Scenario under test: `{final_name}`; paired reference: `{reference_name}`. "
+            "The paired delta is `scenario PnL - baseline PnL` for the same closed "
+            "decision key; only the common closed intersection is used."
+        )
+        lines.append(
+            f"- Full-sample common intersection: n = {common['common_closed_trades']}; "
+            f"better/worse/tied = {common['better_trades']}/{common['worse_trades']}/"
+            f"{common['tied_trades']} (sum = "
+            f"{common['better_trades'] + common['worse_trades'] + common['tied_trades']}); "
+            f"scenario-only closed = {common['scenario_only_closed_count']}, "
+            f"baseline-only closed = {common['reference_only_closed_count']}."
+        )
+        paired_ci = paired.get("ci95_mean_delta_sol")
+        block_ci = moving_block.get("ci95_mean_delta_sol")
+        lines.append(
+            f"- Paired bootstrap 95% CI for mean per-trade delta: iid {paired_ci}; "
+            f"moving-block {block_ci} (block size {moving_block.get('block_size')}; "
+            f"resamples {paired.get('resamples')}, iid seed {paired.get('seed')}, "
+            f"block seed {moving_block.get('seed')}); "
+            f"P(mean delta > 0) = {paired.get('prob_mean_delta_gt_zero')} (iid), "
+            f"{moving_block.get('prob_mean_delta_gt_zero')} (moving-block)."
+        )
+        paired_rows = []
+        for label in ("full", "train", "validation", "test"):
+            if label == "full":
+                all_selected_n = selected_metrics["closed"]
+                all_baseline_n = baseline_metrics["closed"]
+                all_selected_pnl = selected_metrics["pnl_sol"]
+                all_baseline_pnl = baseline_metrics["pnl_sol"]
+                subset = {
+                    "n": common["common_closed_trades"],
+                    "delta_pnl_sol": common["delta_pnl_sol"],
+                    "better_trades": common["better_trades"],
+                    "worse_trades": common["worse_trades"],
+                    "tied_trades": common["tied_trades"],
+                    "paired_bootstrap": paired,
+                }
+            else:
+                all_selected_n = selected_metrics["breakdowns"]["by_split"][label]["n"]
+                all_baseline_n = baseline_metrics["breakdowns"]["by_split"][label]["n"]
+                all_selected_pnl = selected_metrics["breakdowns"]["by_split"][label][
+                    "pnl_sol"
+                ]
+                all_baseline_pnl = baseline_metrics["breakdowns"]["by_split"][label][
+                    "pnl_sol"
+                ]
+                subset = split_breakdown.get(label) or {}
+            subset_paired = subset.get("paired_bootstrap") or {}
+            subset_mb = subset_paired.get("moving_block") or {}
+            paired_rows.append(
+                [
+                    label,
+                    all_selected_n,
+                    all_baseline_n,
+                    _fmt(all_selected_pnl),
+                    _fmt(all_baseline_pnl),
+                    _fmt(all_selected_pnl - all_baseline_pnl, 6),
+                    subset.get("n", "n/a"),
+                    _fmt(subset.get("delta_pnl_sol"), 6),
+                    (
+                        f"{subset.get('better_trades')}/{subset.get('worse_trades')}/"
+                        f"{subset.get('tied_trades')}"
+                        if subset
+                        else "n/a"
+                    ),
+                    _fmt_ci(subset_paired.get("ci95_mean_delta_sol")),
+                    _fmt_ci(subset_mb.get("ci95_mean_delta_sol")),
+                ]
+            )
+        lines.append(
+            _table(
+                [
+                    "subset",
+                    "all-closed n sel",
+                    "all-closed n base",
+                    "sel PnL",
+                    "base PnL",
+                    "all-closed delta",
+                    "common n",
+                    "common delta",
+                    "B/W/T",
+                    "paired mean CI iid",
+                    "paired mean CI block",
+                ],
+                paired_rows,
+            )
+        )
+        full_all_delta = selected_metrics["pnl_sol"] - baseline_metrics["pnl_sol"]
+        test_all_delta = (
+            selected_metrics["breakdowns"]["by_split"]["test"]["pnl_sol"]
+            - baseline_metrics["breakdowns"]["by_split"]["test"]["pnl_sol"]
+        )
+        test_common_delta = (
+            split_breakdown.get("test") or {}
+        ).get("delta_pnl_sol")
+        test_common = split_breakdown.get("test") or {}
+        lines.append(
+            f"- **Delta reconciliation:** full-sample all-closed PnL delta = "
+            f"{full_all_delta:.6f} SOL; full-sample common-intersection delta = "
+            f"{common['delta_pnl_sol']:.6f} SOL. Test-split all-closed PnL delta = "
+            f"{test_all_delta:.6f} SOL; test-split common-intersection delta = "
+            f"{_fmt(test_common_delta, 6)} SOL. The full-sample figure spans the "
+            "train, validation and test splits and is the column shown in the sweep "
+            "tables; it is **not** the test-only delta. The test delta is the "
+            "untouched chronological holdout difference only."
+        )
+        lines.append(
+            f"- Test-split paired counts: better/worse/tied = "
+            f"{test_common.get('better_trades', 'n/a')}/"
+            f"{test_common.get('worse_trades', 'n/a')}/"
+            f"{test_common.get('tied_trades', 'n/a')} across "
+            f"{test_common.get('n', 'n/a')} common test trades. Full-sample counts "
+            f"reconcile {common['better_trades']} + {common['worse_trades']} + "
+            f"{common['tied_trades']} = "
+            f"{common['better_trades'] + common['worse_trades'] + common['tied_trades']} "
+            "common trades; tied trades are exact per-trade PnL equality."
+        )
+        lines.append(
+            "- Absolute mean-PnL bootstrap CIs and the paired delta bootstrap CI "
+            "answer different questions: the absolute interval describes the level "
+            "of scenario returns; the paired interval tests whether the scenario "
+            "improves on the zero-delay baseline."
+        )
         lines.append("")
 
     lines.append("## Chronological splits and selection")
