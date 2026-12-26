@@ -120,3 +120,8 @@ unified_logs = true
 PATH = "/home/mdev/.local/bin:/usr/local/bin:/usr/bin:/bin"
 HOME = "/home/mdev"
 PYTHONUNBUFFERED = "1"
+# Measurement-only Shyft observer, explicitly enabled for this paper app/run
+# only. It writes execution_simulation.jsonl beside the sample and never feeds
+# strategy, quotes or PnL. Live mode ignores it; keep the default .env 0.
+SHYFT_SIMULATION_ENABLED = "1"
+SHYFT_SIMULATION_TAKER = "8tyAik6H5Xa8EKxf6xm1Lf6wpDzFa8WjQkUjr6zQ1tuc"

@@ -73,6 +73,11 @@ from paper_bot.execution import (
 from paper_bot.models import FillQuote
 from paper_bot.notifier import TelegramReporter
 from paper_bot.quotes import JupiterQuoteProvider
+from paper_bot.shyft_probe import PaperShyftProbe, PaperShyftProbeConfig
+from paper_bot.shyft_simulation import (
+    ShyftSimulationConfig,
+    ShyftSimulationObserver,
+)
 from execution_simulator import (
     direct_buy_quote,
     direct_sell_quote,
@@ -1010,6 +1015,24 @@ class StreamMigrateLane:
             if config.quote_checks and config.mode == "paper"
             else None
         )
+        # Optional read-only Shyft simulateTransaction measurement. Paper-only
+        # and completely isolated from entry, exit, quote guards and PnL. An
+        # explicit invalid configuration fails startup; transient RPC/order
+        # failures are counted and never propagate into the lane.
+        self.shyft_simulation: ShyftSimulationObserver | None = None
+        self.shyft_probe: PaperShyftProbe | None = None
+        if config.mode == "paper":
+            shyft_config = ShyftSimulationConfig.from_env(
+                env, run_dir=config.run_dir
+            )
+            if shyft_config.enabled:
+                self.shyft_simulation = ShyftSimulationObserver(shyft_config)
+                self.shyft_probe = PaperShyftProbe(
+                    PaperShyftProbeConfig.from_env(
+                        env, default_timeout_s=config.quote_timeout_s
+                    ),
+                    self.shyft_simulation,
+                )
         self.live: LiveSolanaExecutor | None = None
         self.live_config: LiveExecutionConfig | None = None
         self.live_blocked_reason: str | None = None
@@ -3694,6 +3717,18 @@ class StreamMigrateLane:
                 self._schedule_quote(
                     self._quote_roundtrip(position, entry_quote)
                 )
+        if (
+            self.shyft_probe is not None
+            and entry_quote is not None
+            and entry_quote.get("ok")
+        ):
+            try:
+                self._schedule_shyft_entry_probe(position, entry_quote)
+            except Exception as exc:  # noqa: BLE001 - measurement only
+                LOGGER.warning(
+                    "Shyft entry probe scheduling failed: %s",
+                    type(exc).__name__,
+                )
         self._notify(
             format_open_message(
                 position,
@@ -3835,6 +3870,64 @@ class StreamMigrateLane:
         )
 
     # -- Jupiter route checks ---------------------------------------------
+    def _schedule_shyft_entry_probe(
+        self,
+        position: Position,
+        entry_quote: dict[str, Any],
+    ) -> None:
+        """Queue a keyless entry simulation; never affects the paper trade."""
+        if self.shyft_probe is None:
+            return
+        try:
+            in_amount = int(
+                entry_quote.get("in_amount")
+                or round(position.notional_sol * 1_000_000_000)
+            )
+        except (TypeError, ValueError):
+            in_amount = int(round(position.notional_sol * 1_000_000_000))
+        try:
+            slippage_bps = int(
+                entry_quote.get("slippage_bps")
+                or self.config.quote_slippage_bps
+            )
+        except (TypeError, ValueError):
+            slippage_bps = int(self.config.quote_slippage_bps)
+        metadata = {
+            "lane": "stream_migrate",
+            "paper_fill_basis": "feed_print_mark_not_live_fill",
+            "run_dir": self.config.run_dir.name,
+            "entry_ts": position.entry_ts,
+            "trigger_ts": position.trigger_ts,
+            "delay_ms": position.delay_ms,
+            "notional_sol": position.notional_sol,
+            "quote_in_amount": entry_quote.get("in_amount"),
+            "quote_out_amount": entry_quote.get("out_amount"),
+            "quote_price_sol": entry_quote.get("price_sol"),
+            "quote_price_impact_pct": entry_quote.get("price_impact_pct"),
+            "quote_router": entry_quote.get("router"),
+            "quote_request_id": entry_quote.get("request_id"),
+            "quote_slippage_bps": entry_quote.get("slippage_bps"),
+            "quote_route_plan": entry_quote.get("route_plan"),
+            "entry_quote_attempts": position.entry_quote_attempts,
+            "entry_impact_pct": position.entry_impact_pct,
+            "entry_impact_fallback": position.entry_impact_fallback,
+        }
+        observation_id = (
+            f"stream_migrate:{self.config.run_dir.name}:buy:"
+            f"{position.mint}:{position.entry_ts}"
+        )
+        scheduled = self.shyft_probe.schedule_entry(
+            observation_id=observation_id,
+            mint=position.mint,
+            in_amount=in_amount,
+            slippage_bps=slippage_bps,
+            metadata=metadata,
+        )
+        if not scheduled:
+            LOGGER.debug(
+                "Shyft entry simulation not scheduled for %s", position.mint
+            )
+
     def _schedule_quote(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
         self.quote_tasks.add(task)
@@ -4752,6 +4845,13 @@ class StreamMigrateLane:
             c.quote_max_slippage_bps,
         )
         LOGGER.info("  telegram  %s", "on" if self._notifier_ready else "off")
+        if self.shyft_simulation is not None:
+            LOGGER.info(
+                "  shyft     on | simulateTransaction read-only | output %s | "
+                "taker %s",
+                self.shyft_simulation.output_path,
+                self.shyft_probe.config.taker if self.shyft_probe else "n/a",
+            )
         LOGGER.info(
             "  entry     quote_not_ready retries %s",
             (
@@ -5093,6 +5193,28 @@ class StreamMigrateLane:
             for task in list(self._rpc_tasks):
                 task.cancel()
             await asyncio.gather(*self._rpc_tasks, return_exceptions=True)
+        if self.shyft_probe is not None:
+            try:
+                await self.shyft_probe.close()
+            except Exception as exc:  # noqa: BLE001 - shutdown must finish
+                LOGGER.warning(
+                    "Shyft probe close failed: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+            LOGGER.info("Shyft probe health %s", self.shyft_probe.health())
+        if self.shyft_simulation is not None:
+            try:
+                await self.shyft_simulation.close()
+            except Exception as exc:  # noqa: BLE001 - shutdown must finish
+                LOGGER.warning(
+                    "Shyft observer close failed: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+            LOGGER.info(
+                "Shyft observer health %s", self.shyft_simulation.health()
+            )
         if self.recorder is not None:
             try:
                 await self.recorder.aclose()

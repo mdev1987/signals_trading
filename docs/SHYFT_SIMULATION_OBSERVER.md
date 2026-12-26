@@ -102,6 +102,8 @@ Environment variables (also parsed by `ShyftSimulationConfig.from_env`):
 | `SHYFT_SIMULATION_SIG_VERIFY` | `0` | verify signatures (not used for unsigned paper tx) |
 | `SHYFT_SIMULATION_INNER_INSTRUCTIONS` | `1` | request inner instructions |
 | `SHYFT_SIMULATION_ACCOUNTS` | empty | comma-separated account addresses to return |
+| `SHYFT_SIMULATION_TAKER` | documented canary public address | public taker for the paper entry keyless Jupiter `/order` probe (never a private key) |
+| `SHYFT_SIMULATION_PROBE_TIMEOUT_S` | `LANE_QUOTE_TIMEOUT_S` | timeout for that separate Jupiter `/order` fetch |
 | `SHYFT_SIMULATION_MIN_CONTEXT_SLOT` | empty | optional minimum slot |
 | `SHYFT_SIMULATION_CONCURRENCY` | `1` | bounded worker count |
 | `SHYFT_SIMULATION_QUEUE_MAX` | `256` | bounded queue size |
@@ -113,14 +115,42 @@ project.
 ## Integration boundary and usage
 
 Current paper mode (`quotes.py`) is quote-only: the Jupiter quote response
-transaction is rejected and no transaction is built. Because touching that
-quote/PnL path is forbidden, the observer has **no automatic injection point
-in the primary paper strategy**. It exposes:
+transaction is rejected and no transaction is built on the primary quote/PnL
+path. The stream migrate paper lane therefore has a **separate measurement-only
+entry probe** (`paper_bot/shyft_probe.py`) that runs only when
+`SHYFT_SIMULATION_ENABLED=1` in paper mode:
+
+1. When a paper entry actually opens after passing its quote guards, the lane
+   schedules one background task (bounded backlog, non-blocking).
+2. The probe makes a separate keyless `GET /order` request with the exact buy
+   amount, the configured/observed slippage tolerance, and only a **public**
+   taker address (`SHYFT_SIMULATION_TAKER`, defaulting to the documented public
+   canary address). It reads no wallet key and does not change or delay the
+   primary quote, fill, guard, sample state, or PnL.
+3. If Jupiter returns a non-empty unsigned transaction, the probe passes it to
+   `ShyftSimulationObserver.enqueue()` as `jupiter_order_execute`. Quote
+   provenance (quoted amounts, router, request id, route plan, timestamps) is
+   kept in the observation `metadata` alongside the Jupiter order result.
+4. Failures (network, HTTP, no transaction, invalid payload) are counted and
+   logged by type/status only; they never raise into the lane. At shutdown the
+   probe cancels unfinished fetches and the observer drains its queue inside the
+   bounded `SHYFT_SIMULATION_DRAIN_TIMEOUT_S`.
+
+The public canary taker only builds **buy** transactions. Jupiter `/order`
+returns `Insufficient funds` for a sell whose taker does not hold the token, so
+the probe deliberately does not send arbitrary-mint exit orders; exit
+simulation would require a taker that actually holds the position's tokens.
+The shared default stays disabled (`SHYFT_SIMULATION_ENABLED=0`); the deployed
+`oxfile.toml` app environment sets `SHYFT_SIMULATION_ENABLED=1` and the public
+`SHYFT_SIMULATION_TAKER` explicitly for the active paper run only. The Shyft
+RPC key/endpoint comes from the host `.env` and is never logged or written to
+observations.
+The observer still exposes these direct interfaces:
 
 - `ShyftSimulationObserver.observe(request)` for one direct, awaited observation
   (disk persistence still runs on the writer thread).
 - `ShyftSimulationObserver.enqueue(request)` for a non-blocking, bounded,
-  best-effort measurement call from a future execution-aware/paper path.
+  best-effort measurement call from any execution-aware/paper path.
 - A standalone one-transaction CLI for externally supplied unsigned
   transactions:
 
@@ -137,8 +167,12 @@ PYTHONPATH=src .venv/bin/python -m paper_bot.shyft_simulation \
 
 `transaction_source` is one of `jupiter_order_execute`,
 `pumpapi_local_transaction`, `local_signing_jito_rpcfast_beam`, or `local`.
+For paper entry observations the source is `jupiter_order_execute`; the
+keyless probe is measurement-only and never feeds strategy or PnL.
 The observer only calls `simulateTransaction`; it contains no
-`sendTransaction`, signing, wallet, or execution import.
+`sendTransaction`, signing, wallet, or execution import. The probe only calls
+Jupiter `GET /order` and the observer; it also contains no signing, wallet, or
+broadcast code and never reads a private key.
 
 Observation IDs are idempotent: existing `observation_id` records are loaded
 during startup recovery and duplicate observations are skipped (no second RPC,
