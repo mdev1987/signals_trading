@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover
         return json.dumps(obj, separators=(",", ":")).encode("utf-8")
 
 
-from stream_migrate_lane import is_liquidity_candidate, to_float
+from stream_migrate_lane import WSOL_MINT, is_liquidity_candidate, to_float
 
 from .config import ResearchConfig
 from .normalize import NormalizationStats, line_fingerprint, normalize_event
@@ -851,13 +851,36 @@ def iter_filtered_raw_lines(
         yield line
 
 
+def _apply_legacy_event_aliases(event: dict[str, Any]) -> dict[str, Any]:
+    """Fill canonical fields missing from older PumpAPI archive schemas.
+
+    Older replay days expose ``price`` instead of ``priceSol`` and
+    ``marketCapQuote`` instead of ``marketCapSol`` for SOL-quoted events.
+    Only missing canonical fields are filled; existing values are never
+    overwritten and the filtered cache line on disk is left unchanged.
+    """
+    if event.get("priceSol") is None and event.get("price") is not None:
+        event["priceSol"] = event["price"]
+    if (
+        event.get("marketCapSol") is None
+        and event.get("marketCapQuote") is not None
+        and event.get("quoteMint") == WSOL_MINT
+    ):
+        event["marketCapSol"] = event["marketCapQuote"]
+    return event
+
+
 def iter_filtered_raw_events(
     cache_files: Iterable[Path],
     *,
     dedupe_window_ms: int = 300_000,
     stats: Counter[str] | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Stream raw candidate events from filtered caches in chronological order."""
+    """Stream raw candidate events from filtered caches in chronological order.
+
+    Legacy field aliases are applied in memory for replay compatibility; the
+    archive/cache bytes remain untouched.
+    """
     for line in iter_filtered_raw_lines(
         cache_files, dedupe_window_ms=dedupe_window_ms, stats=stats
     ):
@@ -875,7 +898,7 @@ def iter_filtered_raw_events(
                     stats.get("cache_non_object_json", 0) + 1
                 )
             continue
-        yield event
+        yield _apply_legacy_event_aliases(event)
 
 
 def iter_normalized_candidate_events(

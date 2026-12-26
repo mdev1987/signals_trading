@@ -21,6 +21,10 @@ execution.
   `v9_stop_study.replay` on the exact shared rule set (upper first-print cap
   disabled for parity; the frozen 10 SOL cap extension is reported separately).
   Entry/exit/hold/matrix optimization runs **only** if parity passes.
+- **Archive schema compatibility**: older PumpAPI replay days expose `price` /
+  `marketCapQuote` instead of `priceSol` / `marketCapSol`. Missing canonical
+  aliases are filled in memory at replay read time for SOL-quoted events; the
+  archive and filtered-cache bytes are left untouched.
 - **Execution model**: direct constant-product fills reconstructed from
   archival pool reserves with the project `ExecutionSimulator`/direct quote
   formulas, strict `snapshot.ts < exec_ts` cutoffs, modeled fees and reserve

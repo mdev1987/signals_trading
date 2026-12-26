@@ -416,6 +416,16 @@ def test_normalize_event_preserves_provenance_never_uses_local_timestamp() -> No
     assert unsupported is not None
     assert unsupported["snapshot_unsupported_reason"]
 
+    legacy = _event(3000, action="buy", quote_amount=0.75)
+    legacy.pop("priceSol")
+    legacy.pop("marketCapSol")
+    legacy["price"] = 4e-5
+    legacy["marketCapQuote"] = 123.0
+    legacy_norm = normalize_event(legacy)
+    assert legacy_norm is not None
+    assert legacy_norm["price_sol"] == pytest.approx(4e-5)
+    assert legacy_norm["market_cap_sol"] == pytest.approx(123.0)
+
 
 def test_fetch_verification_and_verified_local_reuse(tmp_path: Path) -> None:
     assert (
@@ -585,6 +595,52 @@ def test_frozen_strategy_matches_v9_stop_study_without_upper_cap_cases() -> None
     frozen = replay_strategy(events, FrozenStrategyConfig(), hold_ms=30_000)
     assert frozen.skips["first_print_too_large"] == 1
     assert len(frozen.decisions) == 1
+
+
+def test_legacy_archive_price_and_mcap_aliases_restore_entries(tmp_path: Path) -> None:
+    """Older PumpAPI days use ``price`` / ``marketCapQuote`` field names."""
+    events = []
+    for original in _parity_events():
+        legacy = dict(original)
+        price = legacy.pop("priceSol")
+        legacy.pop("marketCapSol", None)
+        legacy["price"] = price
+        legacy["marketCapQuote"] = 100.0
+        events.append(legacy)
+    events.sort(key=lambda ev: ev["timestamp"])
+    cache = tmp_path / "legacy.jsonl.zst"
+    _write_zst_jsonl(cache, events)
+
+    # The alias stream fills canonical fields in memory.
+    aliased = list(iter_filtered_raw_events([cache]))
+    buys = [ev for ev in aliased if ev.get("action") == "buy"]
+    assert buys
+    assert all(ev.get("priceSol") == ev.get("price") for ev in aliased)
+    assert all(
+        ev.get("marketCapSol") == (100.0 if ev.get("quoteMint") == WSOL_MINT else None)
+        for ev in aliased
+    )
+    # Filtered-cache bytes still lack the canonical fields (no rewrite).
+    raw_first = json.loads(next(iter(iter_filtered_raw_lines([cache]))))
+    assert "priceSol" not in raw_first
+    assert "marketCapSol" not in raw_first
+
+    cfg = ResearchConfig(
+        days=("2026-01-01",),
+        hours=(0,),
+        checksum_archives=False,
+        bundle=BundleConfig(enabled=False),
+    )
+    loaded = load_corpus_and_replay([cache], cfg, [30_000])
+    replay = loaded.replays_by_hold[30_000]
+    assert len(replay.decisions) == 1
+    assert replay.decisions[0].mint == "mGood"
+    assert replay.decisions[0].entry_px == pytest.approx(1e-6)
+    assert replay.decisions[0].mcap_sol == pytest.approx(100.0)
+    assert replay.skips.get("entry_window_expired", 0) == 1
+    parity = run_strategy_parity([cache], cfg, loaded, hold_ms=30_000)
+    assert parity["passed"] is True
+    assert parity["summary"]["our_entries"] == parity["summary"]["reference_entries"]
 
 
 def test_run_strategy_parity_artifact_passes_on_filtered_cache(tmp_path: Path) -> None:

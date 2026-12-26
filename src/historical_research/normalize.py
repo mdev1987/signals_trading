@@ -138,7 +138,15 @@ def normalize_event(
             event.get("vTokensInBondingCurve")
         ),
         "v_quote_in_bonding_curve": to_float(event.get("vQuoteInBondingCurve")),
-        "market_cap_sol": to_float(event.get("marketCapSol")),
+        "market_cap_sol": (
+            to_float(event.get("marketCapSol"))
+            if to_float(event.get("marketCapSol")) is not None
+            else (
+                to_float(event.get("marketCapQuote"))
+                if quote_mint_text == WSOL_MINT
+                else None
+            )
+        ),
         "decimals": event.get("decimals")
         if isinstance(event.get("decimals"), int)
         else None,
