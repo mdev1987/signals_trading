@@ -1,0 +1,142 @@
+# Shyft Transaction Simulation Observer
+
+Optional, read-only measurement layer that sends an already-constructed
+unsigned transaction to Shyft's Solana `simulateTransaction` JSON-RPC method
+and appends the result to `execution_simulation.jsonl`.
+
+It is **not** a strategy change, a backtester, or an execution path:
+
+- Disabled by default (`SHYFT_SIMULATION_ENABLED=0`).
+- Accepts a serialized transaction provided by a caller. It never builds,
+  signs, submits, or broadcasts a transaction, and never reads a wallet or
+  private key.
+- Output is isolated in `execution_simulation.jsonl` and is never read by
+  strategy, quote, or PnL code.
+- A Shyft simulation runs against the **current** network slot/state available
+  when the RPC is called. It does not reconstruct the pool state stored in a
+  PumpAPI historical replay archive. A replay observation is historical paper
+  measurement; this observer is current-state transaction validation.
+- `simulation_requested_ms` / `simulation_completed_ms` bracket the Shyft RPC
+  call and `response_latency_ms` measures that RPC round trip. They are **not**
+  transaction confirmation, landing, or fill latency.
+- `simulation_status == "success"` (`err: null`) only means the current-state
+  simulation succeeded. It is not proof that the transaction would land,
+  fill, or remain profitable on-chain.
+
+## Shyft documentation discrepancies and the implemented request
+
+The local Shyft reference (`shyft_llms-full.md`, `simulateTransaction`)
+contains two documentation inconsistencies:
+
+1. The prose lists "The amount of lamports to airdrop" as a required
+   parameter. Neither the cURL example nor the Web3.js
+   `connection.simulateTransaction(tx, config)` example sends an airdrop
+   amount. They use the standard two-parameter Solana JSON-RPC shape:
+   `params: [base64_transaction, config]`. This implementation follows the
+   executable examples and standard Solana RPC: there is **no** airdrop or
+   lamports field in the request. Tests assert that no `lamports` field is
+   sent. If a future Shyft endpoint requires a different parameter, fail the
+   request validation and update the design note/tests first.
+2. The prose describes `accounts` as a boolean that makes the response
+   include inner instructions, which appears to duplicate the
+   `innerInstructions` option and conflicts with standard Solana
+   `simulateTransaction` configuration where `accounts` selects account data
+   (`{ "encoding": ..., "addresses": [...] }`). This implementation omits
+   `accounts` unless explicit addresses are configured and then sends the
+   standard address object, while requesting inner instructions through
+   `innerInstructions: true`.
+
+Endpoint and authentication follow the Shyft examples:
+`https://rpc.shyft.to?api_key=<key>`. The key may be supplied as
+`SHYFT_API_KEY` or embedded in `SHYFT_RPC_URL`. It is never written into
+observations, returned rows, config reprs, or CLI output; error strings are
+redacted before appending. `httpx`/`httpcore` loggers are kept at WARNING in
+the standalone CLI because they log full URLs at INFO.
+
+## Record schema
+
+Every line in `execution_simulation.jsonl` is one JSON observation with at
+least:
+
+- `schema`: `shyft_simulation_observation_v1`
+- `observation_id`, `mint`, `side`, `transaction_source`
+- `transaction_sha256`, `transaction_bytes`, `metadata`
+- `simulation_requested_ms`, `simulation_completed_ms`, `response_latency_ms`
+- `latency_scope`: `shyft_rpc_response_only_not_confirmation_or_fill`
+- `context_slot`, `context_api_version`
+- `simulation_status`, `simulation_error`, `rpc_error`, `http_status`
+- `units_consumed`, `simulation_logs`
+- `pre_token_balances`, `post_token_balances`
+- `inner_instructions`, `accounts`, `replacement_blockhash`,
+  `loaded_accounts_data_size`, `return_data`
+- `request_config`, `observer_endpoint` (API key stripped)
+
+Statuses distinguish `success`, on-chain program `failed` (`value.err` is
+present), `timeout`, `rpc_network_error`, `rpc_http_error`, `rpc_error`
+(JSON-RPC error object), `invalid_response`, `observer_error`,
+`not_run_queue_full`, and `not_run_shutdown`. Queue-full / shutdown rows
+explicitly record that no RPC simulation happened.
+
+`pre_token_balances` and `post_token_balances` are captured when Shyft
+returns them (top-level value, `value.meta`, or result); they are `null` when
+the endpoint does not include them. They are not reconstructed or invented.
+
+## Configuration
+
+Environment variables (also parsed by `ShyftSimulationConfig.from_env`):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SHYFT_SIMULATION_ENABLED` | `0` | opt-in switch |
+| `SHYFT_RPC_URL` | `https://rpc.shyft.to` | RPC URL, may embed `api_key` |
+| `SHYFT_API_KEY` | empty | key if not in the URL |
+| `SHYFT_SIMULATION_OUTPUT_PATH` | `<run_dir>/execution_simulation.jsonl` | append-only output |
+| `SHYFT_SIMULATION_TIMEOUT_S` | `10` | RPC timeout |
+| `SHYFT_SIMULATION_COMMITMENT` | `confirmed` | `processed`, `confirmed`, or `finalized` |
+| `SHYFT_SIMULATION_REPLACE_RECENT_BLOCKHASH` | `1` | replace blockhash; conflicts with `sigVerify` |
+| `SHYFT_SIMULATION_SIG_VERIFY` | `0` | verify signatures (not used for unsigned paper tx) |
+| `SHYFT_SIMULATION_INNER_INSTRUCTIONS` | `1` | request inner instructions |
+| `SHYFT_SIMULATION_ACCOUNTS` | empty | comma-separated account addresses to return |
+| `SHYFT_SIMULATION_MIN_CONTEXT_SLOT` | empty | optional minimum slot |
+| `SHYFT_SIMULATION_CONCURRENCY` | `1` | bounded worker count |
+| `SHYFT_SIMULATION_QUEUE_MAX` | `256` | bounded queue size |
+| `SHYFT_SIMULATION_DRAIN_TIMEOUT_S` | `5` | bounded shutdown drain |
+
+Process environment wins over an env-file mapping, matching the rest of the
+project.
+
+## Integration boundary and usage
+
+Current paper mode (`quotes.py`) is quote-only: the Jupiter quote response
+transaction is rejected and no transaction is built. Because touching that
+quote/PnL path is forbidden, the observer has **no automatic injection point
+in the primary paper strategy**. It exposes:
+
+- `ShyftSimulationObserver.observe(request)` for one synchronous observation.
+- `ShyftSimulationObserver.enqueue(request)` for a non-blocking, bounded,
+  best-effort measurement call from a future execution-aware/paper path.
+- A standalone one-transaction CLI for externally supplied unsigned
+  transactions:
+
+```bash
+PYTHONPATH=src .venv/bin/python -m paper_bot.shyft_simulation \
+  --env-file .env \
+  --transaction-file paper_tx.b64 \
+  --mint <MINT> \
+  --side buy \
+  --source jupiter_order_execute \
+  --metadata-json '{"candidate_id":"example"}' \
+  --output output/run/execution_simulation.jsonl
+```
+
+`transaction_source` is one of `jupiter_order_execute`,
+`pumpapi_local_transaction`, `local_signing_jito_rpcfast_beam`, or `local`.
+The observer only calls `simulateTransaction`; it contains no
+`sendTransaction`, signing, wallet, or execution import.
+
+Observation IDs are idempotent: existing `observation_id` records are loaded
+on startup and duplicate observations are skipped (no second RPC). Corrupt or
+partial JSONL lines are counted in `health()` and preserved; the file is
+append-only with `fsync` on write. Queue overflow and shutdown leftovers are
+recorded as not-run rows instead of silently dropping work. Failure to write
+or start the observer is non-fatal for callers of `enqueue()`.
