@@ -74,8 +74,13 @@ least:
 Statuses distinguish `success`, on-chain program `failed` (`value.err` is
 present), `timeout`, `rpc_network_error`, `rpc_http_error`, `rpc_error`
 (JSON-RPC error object), `invalid_response`, `observer_error`,
-`not_run_queue_full`, and `not_run_shutdown`. Queue-full / shutdown rows
-explicitly record that no RPC simulation happened.
+`not_run_queue_full`, `not_run_shutdown`, `interrupted_shutdown`, and
+`not_run_cancelled`. `not_run_shutdown` records a queued request that never
+started before shutdown; `interrupted_shutdown` records an active observation
+whose in-flight RPC was cancelled by shutdown (with its original request
+timestamp when available). `not_run_cancelled` is the equivalent terminal
+record when a direct caller cancels an active `observe()`. Queue-full and
+shutdown rows explicitly record that no completed simulation result exists.
 
 `pre_token_balances` and `post_token_balances` are captured when Shyft
 returns them (top-level value, `value.meta`, or result); they are `null` when
@@ -144,12 +149,32 @@ All durable disk work — recovery scanning of the existing JSONL file, record
 appends, and `fsync` — runs on a dedicated single-thread writer executor.
 `enqueue()` never performs synchronous disk I/O and never awaits recovery or a
 write, so slow recovery or slow `fsync` cannot block the caller's trade path or
-the asyncio event loop. Queue overflow and shutdown leftovers are serialized as
-`not_run_queue_full` / `not_run_shutdown` rows through that same writer thread
-instead of being written inline. `observe()` awaits recovery and its append
-through asyncio futures so the event loop remains responsive; `close()` drains
-the queue for the configured timeout, marks leftovers, and waits for pending
-writer work before returning. Recovery reconciles IDs that were reserved by
-`enqueue()` while the scan was still running, and the writer skips appending an
-ID that recovery already found. Failure to write or start the observer is
-non-fatal for callers of `enqueue()`.
+the asyncio event loop. Queue overflow and shutdown leftovers are serialized
+through that same writer thread instead of being written inline. `observe()`
+awaits recovery and its append through asyncio futures so the event loop
+remains responsive. Recovery reconciles IDs that were reserved by `enqueue()`
+while the scan was still running, and the writer skips appending an ID that
+recovery already found. Failure to write or start the observer is non-fatal
+for callers of `enqueue()`.
+
+The observer has an explicit one-way lifecycle:
+`OPEN → CLOSING → CLOSED` (`lifecycle_state`). Active observations (both
+direct `observe()` calls and requests already dequeued by a worker) and queued
+requests are tracked separately; `shutdown` accounts for both. Once `close()`
+transitions to `CLOSING`, new direct `observe()` calls and `enqueue()` calls
+are rejected. Bounded shutdown policy:
+
+1. `close(timeout_s)` waits up to the drain timeout (default
+   `SHYFT_SIMULATION_DRAIN_TIMEOUT_S`) for all queued and active observations
+   to finish.
+2. On timeout, active observations are cancelled and written with
+   `simulation_status == "interrupted_shutdown"`; queued observations that
+   never started are written with `simulation_status == "not_run_shutdown"`.
+   `health()` reports `drain_timeout`, `interrupted_shutdown`, and
+   `dropped_shutdown` separately.
+3. Records already submitted to the writer (including those terminal shutdown
+   rows) are flushed through a writer barrier before `close()` returns and the
+   observer enters `CLOSED`. Once `CLOSING`/`CLOSED`, the writer executor is
+   never recreated; a direct `observe()` racing `close()` is rejected after
+   recovery without issuing RPC or reopening the writer. `close()` is
+   idempotent and concurrent callers wait for the same closure.

@@ -37,6 +37,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -587,6 +588,21 @@ def _parse_transport_response(status_code: int, body_text: str) -> dict[str, Any
     }
 
 
+class ObserverLifecycleState(str, Enum):
+    """Explicit one-way lifecycle for the observer and its writer executor."""
+
+    OPEN = "OPEN"
+    CLOSING = "CLOSING"
+    CLOSED = "CLOSED"
+
+
+@dataclass(slots=True)
+class _ActiveObservation:
+    request: SimulationRequest
+    task: asyncio.Task[Any] | None
+    source: str
+
+
 class ShyftSimulationObserver:
     """Append-only Shyft simulation recorder with an optional async queue.
 
@@ -614,8 +630,12 @@ class ShyftSimulationObserver:
         )
         self._workers: list[asyncio.Task[Any]] = []
         self._started = False
-        self._closing = False
-        self._closed = False
+        self._state = ObserverLifecycleState.OPEN
+        self._active_observations: dict[str, _ActiveObservation] = {}
+        self._queued_observations: dict[str, SimulationRequest] = {}
+        self._idle_event = asyncio.Event()
+        self._idle_event.set()
+        self._close_done = asyncio.Event()
         self._loaded = False
         self._seen: set[str] = set()
         self._existing: dict[str, dict[str, Any]] = {}
@@ -627,6 +647,45 @@ class ShyftSimulationObserver:
     @property
     def output_path(self) -> Path:
         return self.config.output_path
+
+    @property
+    def lifecycle_state(self) -> ObserverLifecycleState:
+        with self._state_lock:
+            return self._state
+
+    def _refresh_idle_locked(self) -> None:
+        if self._active_observations or self._queued_observations:
+            self._idle_event.clear()
+        else:
+            self._idle_event.set()
+
+    def _register_active(
+        self,
+        observation_id: str,
+        request: SimulationRequest,
+        *,
+        source: str,
+        task: asyncio.Task[Any] | None,
+    ) -> None:
+        with self._state_lock:
+            self._queued_observations.pop(observation_id, None)
+            self._active_observations[observation_id] = _ActiveObservation(
+                request=request,
+                task=task,
+                source=source,
+            )
+            self._refresh_idle_locked()
+
+    def _unregister_active(self, observation_id: str) -> None:
+        with self._state_lock:
+            self._active_observations.pop(observation_id, None)
+            self._refresh_idle_locked()
+
+    def _check_observe_state_locked(self, *, reserved: bool) -> None:
+        if self._state is ObserverLifecycleState.CLOSED or (
+            self._state is ObserverLifecycleState.CLOSING and not reserved
+        ):
+            raise RuntimeError("Shyft simulation observer is closed")
 
     def health(self) -> dict[str, int]:
         with self._state_lock:
@@ -650,6 +709,8 @@ class ShyftSimulationObserver:
         """
         with self._state_lock:
             if self._io_executor is None:
+                if self._state is not ObserverLifecycleState.OPEN:
+                    raise RuntimeError("Shyft simulation observer is closed")
                 self._io_executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="shyft-simulation-writer"
                 )
@@ -713,7 +774,8 @@ class ShyftSimulationObserver:
     async def _ensure_recovered_async(self) -> None:
         future = self._ensure_io_started()
         if not future.done():
-            await asyncio.wrap_future(future)
+            # Shield the shared recovery future from cancellation of one caller.
+            await asyncio.shield(asyncio.wrap_future(future))
         else:
             future.result()
 
@@ -726,8 +788,13 @@ class ShyftSimulationObserver:
 
     async def _ensure_started(self) -> None:
         if self._started:
+            if self.lifecycle_state is not ObserverLifecycleState.OPEN:
+                raise RuntimeError("Shyft simulation observer is closed")
             return
-        self._started = True
+        with self._state_lock:
+            if self._state is not ObserverLifecycleState.OPEN:
+                raise RuntimeError("Shyft simulation observer is closed")
+            self._started = True
         self._ensure_io_started()
         for index in range(self.config.max_concurrency):
             self._workers.append(
@@ -815,15 +882,23 @@ class ShyftSimulationObserver:
         return True
 
     def _submit_append(self, record: dict[str, Any]) -> Future[bool]:
-        self._ensure_io_started()
-        executor = self._io_executor
-        if executor is None:  # pragma: no cover - guarded by _ensure_io_started
+        with self._state_lock:
+            if self._state is ObserverLifecycleState.CLOSED:
+                raise RuntimeError("Shyft simulation observer is closed")
+            if self._io_executor is None:
+                if self._state is not ObserverLifecycleState.OPEN:
+                    raise RuntimeError("Shyft simulation observer is closed")
+                self._ensure_io_started()
+            executor = self._io_executor
+        if executor is None:  # pragma: no cover - guarded above
             raise RuntimeError("Shyft writer executor is not available")
         return executor.submit(self._append_sync, record)
 
     async def _append_async(self, record: dict[str, Any]) -> bool:
         future = self._submit_append(record)
-        return await asyncio.wrap_future(future)
+        # A cancelled observer task must not cancel an already-submitted
+        # durable append; close() waits for the writer barrier before returning.
+        return await asyncio.shield(asyncio.wrap_future(future))
 
     def _record_not_run(
         self,
@@ -832,20 +907,25 @@ class ShyftSimulationObserver:
         *,
         status: str,
         error: str,
-    ) -> None:
-        """Schedule a not-run row asynchronously; never writes inline."""
+        requested_ms: int | None = None,
+    ) -> bool:
+        """Schedule a terminal row asynchronously; never writes inline."""
         row = self._base_row(self.config, request, observation_id)
         now = self._clock()
         row.update(
             {
-                "simulation_requested_ms": None,
+                "simulation_requested_ms": requested_ms,
                 "simulation_completed_ms": now,
                 "response_latency_ms": None,
                 "simulation_status": status,
                 "simulation_error": error,
             }
         )
-        self._submit_append(row)
+        try:
+            self._submit_append(row)
+        except RuntimeError:
+            return False
+        return True
 
     async def observe(
         self,
@@ -853,6 +933,7 @@ class ShyftSimulationObserver:
         *,
         observation_id: str | None = None,
         _reserved: bool = False,
+        _tracked_active: bool = False,
     ) -> dict[str, Any]:
         """Simulate one constructed transaction and append its observation.
 
@@ -863,84 +944,131 @@ class ShyftSimulationObserver:
         """
         if not self.config.enabled:
             raise RuntimeError("Shyft simulation observer is disabled")
-        if self._closed or (self._closing and not _reserved):
-            raise RuntimeError("Shyft simulation observer is closed")
+        with self._state_lock:
+            self._check_observe_state_locked(reserved=_reserved)
         if not isinstance(request, SimulationRequest):
             raise TypeError("request must be a SimulationRequest")
-        await self._ensure_recovered_async()
-        existing: dict[str, Any] | None = None
-        pending_duplicate = False
-        if observation_id is not None:
+
+        terminal_id: str | None = observation_id if _tracked_active else None
+        tracked_here = False
+        row_started = False
+        append_submitted = False
+        requested_ms: int | None = None
+        try:
+            await self._ensure_recovered_async()
+            existing: dict[str, Any] | None = None
+            pending_duplicate = False
             with self._state_lock:
-                found = self._existing.get(observation_id)
-                if found is not None:
-                    self._health["skipped_duplicate"] += 1
-                    existing = found
-                elif observation_id in self._seen and not _reserved:
-                    self._health["skipped_duplicate"] += 1
-                    pending_duplicate = True
-                elif observation_id not in self._seen:
-                    self._seen.add(observation_id)
+                self._check_observe_state_locked(reserved=_reserved)
+                if observation_id is not None:
+                    found = self._existing.get(observation_id)
+                    if found is not None:
+                        self._health["skipped_duplicate"] += 1
+                        existing = found
+                    elif observation_id in self._seen and not _reserved:
+                        self._health["skipped_duplicate"] += 1
+                        pending_duplicate = True
+                    elif observation_id not in self._seen:
+                        self._seen.add(observation_id)
+                    oid = observation_id
+                else:
+                    oid = uuid.uuid4().hex
+                    self._seen.add(oid)
             if existing is not None:
                 return _sanitize(existing, self.config.secret_values)
             if pending_duplicate:
                 raise RuntimeError(
                     f"observation_id {observation_id!r} is already pending"
                 )
-        else:
-            observation_id = uuid.uuid4().hex
+            terminal_id = oid
+            if not _tracked_active:
+                self._register_active(
+                    oid,
+                    request,
+                    source="direct",
+                    task=asyncio.current_task(),
+                )
+                tracked_here = True
+            row_started = True
+            row = self._base_row(self.config, request, oid)
+            requested_ms = self._clock()
+            row["simulation_requested_ms"] = requested_ms
+            started = time.perf_counter()
+            body = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "simulateTransaction",
+                "params": [request.transaction_b64, self.config.request_config()],
+            }
+            response_fields: dict[str, Any]
+            try:
+                client = await self._get_client()
+                response = await client.post(
+                    self.config.request_endpoint(),
+                    json=body,
+                    timeout=self.config.timeout_s,
+                )
+            except httpx.TimeoutException:
+                response_fields = {
+                    "simulation_status": "timeout",
+                    "simulation_error": "Shyft simulateTransaction timed out",
+                }
+            except httpx.HTTPError as exc:
+                response_fields = {
+                    "simulation_status": "rpc_network_error",
+                    "simulation_error": f"{type(exc).__name__}: {exc}",
+                }
+            except Exception as exc:  # noqa: BLE001 - observation must survive
+                response_fields = {
+                    "simulation_status": "observer_error",
+                    "simulation_error": f"{type(exc).__name__}: {exc}",
+                }
+            else:
+                response_fields = _parse_transport_response(
+                    response.status_code, response.text
+                )
+            completed_ms = self._clock()
+            latency_ms = max(0, int((time.perf_counter() - started) * 1_000))
+            row.update(response_fields)
+            row["simulation_completed_ms"] = completed_ms
+            row["response_latency_ms"] = latency_ms
+            append_submitted = True
+            persisted = await self._append_async(row)
+            status = str(row.get("simulation_status") or "unknown")
             with self._state_lock:
-                self._seen.add(observation_id)
-        row = self._base_row(self.config, request, observation_id)
-        requested_ms = self._clock()
-        row["simulation_requested_ms"] = requested_ms
-        started = time.perf_counter()
-        body = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "simulateTransaction",
-            "params": [request.transaction_b64, self.config.request_config()],
-        }
-        response_fields: dict[str, Any]
-        try:
-            client = await self._get_client()
-            response = await client.post(
-                self.config.request_endpoint(),
-                json=body,
-                timeout=self.config.timeout_s,
-            )
-        except httpx.TimeoutException:
-            response_fields = {
-                "simulation_status": "timeout",
-                "simulation_error": "Shyft simulateTransaction timed out",
-            }
-        except httpx.HTTPError as exc:
-            response_fields = {
-                "simulation_status": "rpc_network_error",
-                "simulation_error": f"{type(exc).__name__}: {exc}",
-            }
-        except Exception as exc:  # noqa: BLE001 - observation must survive
-            response_fields = {
-                "simulation_status": "observer_error",
-                "simulation_error": f"{type(exc).__name__}: {exc}",
-            }
-        else:
-            response_fields = _parse_transport_response(
-                response.status_code, response.text
-            )
-        completed_ms = self._clock()
-        latency_ms = max(0, int((time.perf_counter() - started) * 1_000))
-        row.update(response_fields)
-        row["simulation_completed_ms"] = completed_ms
-        row["response_latency_ms"] = latency_ms
-        persisted = await self._append_async(row)
-        status = str(row.get("simulation_status") or "unknown")
-        with self._state_lock:
-            self._health["completed"] += 1
-            self._health[status] += 1
-            if not persisted:
-                self._health["unpersisted"] += 1
-        return _sanitize(row, self.config.secret_values)
+                self._health["completed"] += 1
+                self._health[status] += 1
+                if not persisted:
+                    self._health["unpersisted"] += 1
+            return _sanitize(row, self.config.secret_values)
+        except asyncio.CancelledError:
+            if (
+                (row_started or _tracked_active)
+                and not append_submitted
+                and terminal_id is not None
+            ):
+                state = self.lifecycle_state
+                if state is ObserverLifecycleState.CLOSING:
+                    status = "interrupted_shutdown"
+                    error = "observer closed before active simulation completed"
+                    metric = "interrupted_shutdown"
+                else:
+                    status = "not_run_cancelled"
+                    error = "observation cancelled before simulation completed"
+                    metric = "cancelled"
+                scheduled = self._record_not_run(
+                    request,
+                    terminal_id,
+                    status=status,
+                    error=error,
+                    requested_ms=requested_ms,
+                )
+                if scheduled:
+                    self._inc_health(metric)
+            raise
+        finally:
+            if tracked_here and terminal_id is not None:
+                self._unregister_active(terminal_id)
 
     async def enqueue(
         self,
@@ -957,11 +1085,12 @@ class ShyftSimulationObserver:
         if not self.config.enabled:
             self._inc_health("skipped_disabled")
             return None
-        if self._closing:
-            self._inc_health("dropped_closing")
-            return None
         if not isinstance(request, SimulationRequest):
             raise TypeError("request must be a SimulationRequest")
+        with self._state_lock:
+            if self._state is not ObserverLifecycleState.OPEN:
+                self._inc_health("dropped_closing")
+                return None
         try:
             await self._ensure_started()
         except Exception as exc:  # noqa: BLE001 - observer must not affect paper
@@ -971,12 +1100,22 @@ class ShyftSimulationObserver:
             )
             return None
         observation_id = observation_id or uuid.uuid4().hex
-        if not self._reserve(observation_id):
-            self._inc_health("dropped_duplicate")
-            return None
-        try:
-            self._queue.put_nowait((observation_id, request))
-        except asyncio.QueueFull:
+        queue_full = False
+        with self._state_lock:
+            if self._state is not ObserverLifecycleState.OPEN:
+                self._inc_health("dropped_closing")
+                return None
+            if not self._reserve(observation_id):
+                self._inc_health("dropped_duplicate")
+                return None
+            try:
+                self._queue.put_nowait((observation_id, request))
+            except asyncio.QueueFull:
+                queue_full = True
+            else:
+                self._queued_observations[observation_id] = request
+                self._refresh_idle_locked()
+        if queue_full:
             self._inc_health("dropped_queue_full")
             self._record_not_run(
                 request,
@@ -995,74 +1134,167 @@ class ShyftSimulationObserver:
                 if item is None:
                     return
                 observation_id, request = item
+                task = asyncio.current_task()
+                self._register_active(
+                    observation_id,
+                    request,
+                    source="queue",
+                    task=task,
+                )
                 try:
                     await self.observe(
-                        request, observation_id=observation_id, _reserved=True
+                        request,
+                        observation_id=observation_id,
+                        _reserved=True,
+                        _tracked_active=True,
                     )
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - worker must survive
                     self._inc_health("worker_errors")
                     # Log only the type: transport errors can echo a URL key.
                     LOGGER.warning(
                         "Shyft simulation worker failed: %s", type(exc).__name__
                     )
+                finally:
+                    self._unregister_active(observation_id)
             finally:
                 self._queue.task_done()
 
+    async def _cancel_tasks(self, tasks: list[asyncio.Task[Any]]) -> None:
+        current = asyncio.current_task()
+        unique: list[asyncio.Task[Any]] = []
+        seen: set[int] = set()
+        for task in tasks:
+            if task is None or task is current or task.done():
+                continue
+            marker = id(task)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            unique.append(task)
+        for task in unique:
+            task.cancel()
+        if unique:
+            await asyncio.gather(*unique, return_exceptions=True)
+
+    async def _cancel_workers_async(self) -> None:
+        await self._cancel_tasks(list(self._workers))
+        self._workers.clear()
+
+    async def _interrupt_active_async(self) -> None:
+        with self._state_lock:
+            active_tasks = [
+                active.task
+                for active in self._active_observations.values()
+                if active.task is not None
+            ]
+        await self._cancel_tasks(active_tasks + list(self._workers))
+        self._workers.clear()
+
+    def _mark_queued_shutdown(self) -> None:
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            try:
+                if item is None:
+                    continue
+                observation_id, request = item
+                with self._state_lock:
+                    self._queued_observations.pop(observation_id, None)
+                    self._refresh_idle_locked()
+                scheduled = self._record_not_run(
+                    request,
+                    observation_id,
+                    status="not_run_shutdown",
+                    error="observer closed before simulation ran",
+                )
+                if scheduled:
+                    self._inc_health("dropped_shutdown")
+            finally:
+                self._queue.task_done()
+        # Defensive cleanup for any queued tracker not present in the queue.
+        with self._state_lock:
+            stale = list(self._queued_observations.items())
+            self._queued_observations.clear()
+            self._refresh_idle_locked()
+        for observation_id, request in stale:
+            scheduled = self._record_not_run(
+                request,
+                observation_id,
+                status="not_run_shutdown",
+                error="observer closed before simulation ran",
+            )
+            if scheduled:
+                self._inc_health("dropped_shutdown")
+
     async def _drain_io_async(self) -> None:
+        # Stop accepting new writer submissions before waiting for the barrier.
+        # A submission racing close sees CLOSING with no executor and is
+        # rejected instead of recreating a writer thread after closure.
         with self._state_lock:
             executor = self._io_executor
+            self._io_executor = None
         if executor is None:
             return
-        barrier = executor.submit(lambda: None)
         try:
+            barrier = executor.submit(lambda: None)
             await asyncio.wrap_future(barrier)
         finally:
             executor.shutdown(wait=False)
-            with self._state_lock:
-                if self._io_executor is executor:
-                    self._io_executor = None
 
     async def close(self, timeout_s: float | None = None) -> None:
-        """Drain for a bounded time, mark leftovers, and close owned clients."""
-        if self._closed or self._closing:
+        """Bounded drain, explicit terminal records, then close owned clients.
+
+        The drain timeout bounds waiting for active simulations and queued
+        work. On expiry, queued observations are marked ``not_run_shutdown``
+        and active observations are cancelled and recorded as
+        ``interrupted_shutdown``. Already-submitted writer work and those
+        terminal records are then flushed through the writer barrier before
+        the observer enters ``CLOSED``.
+        """
+        with self._state_lock:
+            if self._state is ObserverLifecycleState.CLOSED:
+                return
+            if self._state is ObserverLifecycleState.CLOSING:
+                wait_for_existing_close = True
+            else:
+                self._state = ObserverLifecycleState.CLOSING
+                wait_for_existing_close = False
+        if wait_for_existing_close:
+            await self._close_done.wait()
             return
-        self._closing = True
+
         timeout = (
             self.config.drain_timeout_s if timeout_s is None else timeout_s
         )
-        if self._started:
-            try:
-                await asyncio.wait_for(self._queue.join(), timeout=timeout)
-            except asyncio.TimeoutError:
-                self._inc_health("drain_timeout")
-                while True:
-                    try:
-                        item = self._queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-                    try:
-                        if item is not None:
-                            observation_id, request = item
-                            self._record_not_run(
-                                request,
-                                observation_id,
-                                status="not_run_shutdown",
-                                error="observer closed before simulation ran",
-                            )
-                            self._inc_health("dropped_shutdown")
-                    finally:
-                        self._queue.task_done()
-            for worker in self._workers:
-                worker.cancel()
-            if self._workers:
-                await asyncio.gather(*self._workers, return_exceptions=True)
-            self._workers.clear()
-        await self._drain_io_async()
-        if self._owns_client and self._client is not None:
-            await self._client.aclose()
-            self._client = None
-        self._closed = True
-        self._inc_health("closed")
+        timeout = max(0.0, float(timeout))
+        timed_out = False
+        try:
+            if not self._idle_event.is_set():
+                try:
+                    await asyncio.wait_for(
+                        self._idle_event.wait(), timeout=timeout
+                    )
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    self._inc_health("drain_timeout")
+            if timed_out:
+                await self._interrupt_active_async()
+                self._mark_queued_shutdown()
+            else:
+                await self._cancel_workers_async()
+            await self._drain_io_async()
+            if self._owns_client and self._client is not None:
+                await self._client.aclose()
+                self._client = None
+        finally:
+            with self._state_lock:
+                self._state = ObserverLifecycleState.CLOSED
+                self._close_done.set()
+            self._inc_health("closed")
 
 
 

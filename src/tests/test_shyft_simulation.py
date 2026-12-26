@@ -30,6 +30,7 @@ from paper_bot.shyft_simulation import (  # noqa: E402
     OUTPUT_FILENAME,
     SCHEMA,
     TRANSACTION_SOURCES,
+    ObserverLifecycleState,
     ShyftSimulationConfig,
     ShyftSimulationObserver,
     SimulationRequest,
@@ -554,6 +555,169 @@ class ShyftObserverTests(unittest.IsolatedAsyncioTestCase):
                 by_id["s-2"]["simulation_status"], "not_run_shutdown"
             )
             self.assertEqual(observer.health()["dropped_shutdown"], 1)
+
+    async def test_shutdown_interrupts_active_worker_and_records_terminal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                started.set()
+                await release.wait()
+                return httpx.Response(200, json=_success_payload())
+
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            observer = ShyftSimulationObserver(
+                _make_config(tmp, max_concurrency=1, queue_max=4),
+                client=client,
+            )
+            try:
+                await observer.enqueue(_make_request(), observation_id="active-1")
+                await asyncio.wait_for(started.wait(), timeout=1.0)
+                await observer.enqueue(_make_request(), observation_id="queued-1")
+                self.assertEqual(
+                    observer.lifecycle_state, ObserverLifecycleState.OPEN
+                )
+                await observer.close(timeout_s=0.01)
+                self.assertEqual(
+                    observer.lifecycle_state, ObserverLifecycleState.CLOSED
+                )
+                self.assertIsNone(observer._io_executor)
+                # Releasing a late handler must not append a second record.
+                release.set()
+                await asyncio.sleep(0.02)
+                records = _read_records(Path(tmp) / OUTPUT_FILENAME)
+                by_id = {
+                    record["observation_id"]: record for record in records
+                }
+                self.assertEqual(set(by_id), {"active-1", "queued-1"})
+                active = by_id["active-1"]
+                self.assertEqual(
+                    active["simulation_status"], "interrupted_shutdown"
+                )
+                self.assertIsNotNone(active["simulation_requested_ms"])
+                self.assertIsNotNone(active["simulation_completed_ms"])
+                self.assertIsNone(active["response_latency_ms"])
+                queued = by_id["queued-1"]
+                self.assertEqual(
+                    queued["simulation_status"], "not_run_shutdown"
+                )
+                self.assertIsNone(queued["simulation_requested_ms"])
+                self.assertIsNotNone(queued["simulation_completed_ms"])
+                health = observer.health()
+                self.assertEqual(health["interrupted_shutdown"], 1)
+                self.assertEqual(health["dropped_shutdown"], 1)
+                self.assertEqual(health["drain_timeout"], 1)
+                await observer.close(timeout_s=0.1)
+                self.assertIsNone(observer._io_executor)
+            finally:
+                release.set()
+                await observer.close(timeout_s=0.1)
+                await client.aclose()
+
+    async def test_close_interrupts_active_direct_observe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                started.set()
+                await release.wait()
+                return httpx.Response(200, json=_success_payload())
+
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            observer = ShyftSimulationObserver(_make_config(tmp), client=client)
+            observe_task: asyncio.Task[dict[str, object]] | None = None
+            try:
+                observe_task = asyncio.create_task(
+                    observer.observe(
+                        _make_request(), observation_id="direct-active"
+                    )
+                )
+                await asyncio.wait_for(started.wait(), timeout=1.0)
+                await observer.close(timeout_s=0.01)
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(observe_task, timeout=1.0)
+                release.set()
+                await asyncio.sleep(0.02)
+                records = _read_records(Path(tmp) / OUTPUT_FILENAME)
+                self.assertEqual(len(records), 1)
+                self.assertEqual(
+                    records[0]["observation_id"], "direct-active"
+                )
+                self.assertEqual(
+                    records[0]["simulation_status"],
+                    "interrupted_shutdown",
+                )
+                self.assertEqual(
+                    observer.health()["interrupted_shutdown"], 1
+                )
+                self.assertIsNone(observer._io_executor)
+                self.assertEqual(
+                    observer.lifecycle_state, ObserverLifecycleState.CLOSED
+                )
+            finally:
+                release.set()
+                if observe_task is not None and not observe_task.done():
+                    observe_task.cancel()
+                    await asyncio.gather(observe_task, return_exceptions=True)
+                await observer.close(timeout_s=0.1)
+                await client.aclose()
+
+    async def test_direct_observe_racing_close_cannot_recreate_writer(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = 0
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal calls
+                calls += 1
+                return httpx.Response(200, json=_success_payload())
+
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            observer = ShyftSimulationObserver(_make_config(tmp), client=client)
+            original_recovery = observer._ensure_recovered_async
+            recovery_done = asyncio.Event()
+            release_observe = asyncio.Event()
+
+            async def delayed_recovery() -> None:
+                await original_recovery()
+                recovery_done.set()
+                await release_observe.wait()
+
+            observer._ensure_recovered_async = delayed_recovery  # type: ignore[method-assign]
+            observe_task: asyncio.Task[dict[str, object]] | None = None
+            try:
+                observe_task = asyncio.create_task(
+                    observer.observe(
+                        _make_request(), observation_id="race-observe"
+                    )
+                )
+                await asyncio.wait_for(recovery_done.wait(), timeout=1.0)
+                await observer.close(timeout_s=0.1)
+                self.assertEqual(
+                    observer.lifecycle_state, ObserverLifecycleState.CLOSED
+                )
+                self.assertIsNone(observer._io_executor)
+                release_observe.set()
+                with self.assertRaises(RuntimeError):
+                    await asyncio.wait_for(observe_task, timeout=1.0)
+                self.assertIsNone(observer._io_executor)
+                self.assertEqual(
+                    observer.lifecycle_state, ObserverLifecycleState.CLOSED
+                )
+                self.assertEqual(calls, 0)
+                self.assertFalse(
+                    (Path(tmp) / OUTPUT_FILENAME).exists()
+                )
+            finally:
+                release_observe.set()
+                if observe_task is not None and not observe_task.done():
+                    observe_task.cancel()
+                    await asyncio.gather(observe_task, return_exceptions=True)
+                await observer.close(timeout_s=0.1)
+                await client.aclose()
 
     async def test_duplicate_observation_id_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
