@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from .ingest import sha256_file
+from .metrics import FAILED_EXIT_SELECTION_POLICY
 
 
 def utc_now_iso() -> str:
@@ -247,12 +248,24 @@ def build_optimization_payload(
         ),
         "split_assigner": split_assigner,
         "selection_rule": (
-            "Choose the scenario with the highest validation-split mean PnL "
-            "per closed trade, subject to min_selection_trades. Tie-breaks: "
-            "validation total PnL, validation median return, validation profit "
-            "factor, then scenario name. The chronological test split is never "
-            "used to select parameters."
+            "Select on the chronological validation split only, using one "
+            "fixed validation decision set: the zero-delay direct-pool "
+            "baseline's validation decision keys. Each candidate is compared "
+            "with that baseline on the same decisions: closed trades use "
+            "pnl_sol; a filled entry with a failed/missing exit is "
+            "conservatively valued at -notional_sol (total position loss); an "
+            "unfilled/missing entry is valued at 0.0 (no position taken). "
+            "Eligibility requires the fixed decision count and candidate "
+            "closed count >= min_selection_trades, entry coverage >= "
+            "min_entry_coverage of baseline entries, and exit coverage >= "
+            "min_exit_coverage of the candidate's filled entries. Rank by "
+            "paired validation mean delta versus the baseline, then paired "
+            "total delta, conservative candidate PnL, fewer failed exits, "
+            "higher exit coverage, higher entry coverage, more better trades, "
+            "then scenario name. The chronological test split is never used "
+            "to select parameters."
         ),
+        "failed_exit_selection_policy": FAILED_EXIT_SELECTION_POLICY,
         "stage_order": [
             name
             for name in (
@@ -406,10 +419,47 @@ def write_markdown_summary(
         f"print-mark PnL mismatches: {parity.get('summary', {}).get('print_mark_pnl_mismatches')}"
     )
     lines.append(
-        f"- Print-mark baseline total PnL ours/reference: "
+        f"- Parity print-mark total PnL (upper first-print cap disabled) "
+        f"ours/reference: "
         f"{parity.get('summary', {}).get('our_print_mark_pnl_sol')} / "
         f"{parity.get('summary', {}).get('reference_print_mark_pnl_sol')} SOL."
     )
+    frozen_baseline = metrics_by_name.get("frozen_print_zero_delay")
+    if frozen_baseline:
+        parity_entries = parity.get("summary", {}).get("our_entries")
+        upper_cap_skips = parity.get("upper_cap_effect_skips")
+        baseline_config_cap = parity.get("upper_cap_effect", {}).get(
+            "baseline_config_max_first_print_sol"
+        )
+        cap_text = (
+            f"{baseline_config_cap} SOL cap"
+            if baseline_config_cap is not None
+            else "frozen cap"
+        )
+        baseline_decisions = frozen_baseline["counts"]["decisions_total"]
+        arithmetic = ""
+        if (
+            isinstance(parity_entries, int)
+            and isinstance(upper_cap_skips, int)
+            and parity_entries - upper_cap_skips == baseline_decisions
+        ):
+            arithmetic = (
+                f" ({parity_entries} cap-disabled entries - "
+                f"{upper_cap_skips} `first_print_too_large` skips = "
+                f"{baseline_decisions} cap-active decisions)"
+            )
+        lines.append(
+            "- **Print-mark population reconciliation**: the parity total above "
+            f"runs with the upper first-print cap disabled over {parity_entries} "
+            "entries, whereas the `frozen_print_zero_delay` baseline row below "
+            f"applies the frozen {cap_text} "
+            f"(cap-active skips `first_print_too_large` = {upper_cap_skips}; "
+            f"decisions {baseline_decisions}, closed "
+            f"{frozen_baseline['counts']['closed']}, PnL "
+            f"{frozen_baseline['pnl_sol']} SOL){arithmetic}. The two totals are "
+            "therefore different populations (cap-disabled parity vs cap-active "
+            "frozen baseline), not conflicting measurements of the same sample."
+        )
     lines.append("")
 
     lines.append("## Baseline (zero delay, 30 s horizon)")
@@ -492,6 +542,9 @@ def write_markdown_summary(
                     _fmt(metrics["profit_factor"]),
                     _fmt(metrics["breakdowns"]["by_split"]["validation"]["pnl_sol"]),
                     _fmt(metrics["breakdowns"]["by_split"]["validation"]["mean_pnl_sol"]),
+                    _fmt(item.get("selection_delta_mean_sol"), 6),
+                    _fmt(item.get("selection_entry_coverage"), 3),
+                    _fmt(item.get("selection_exit_coverage"), 3),
                     _fmt(metrics["breakdowns"]["by_split"]["test"]["pnl_sol"]),
                     _fmt(common["delta_pnl_sol"]) if common else "n/a",
                     (
@@ -517,6 +570,9 @@ def write_markdown_summary(
                     "PF",
                     "val PnL",
                     "val mean",
+                    "val paired delta",
+                    "val entry cov",
+                    "val exit cov",
                     "test PnL",
                     "full common delta",
                     "common B/W/T",
@@ -529,7 +585,13 @@ def write_markdown_summary(
             lines.append(
                 f"\nSelected on validation: **{selected.get('scenario')}** "
                 f"(selection split used: {selected.get('selection_split_used')}; "
-                f"validation mean PnL {selected.get('validation_mean_pnl_sol')})."
+                f"paired validation delta mean "
+                f"{selected.get('selection_delta_mean_sol')} SOL on "
+                f"{selected.get('validation_decision_count')} fixed decisions; "
+                f"entry coverage {selected.get('selection_entry_coverage')}, "
+                f"exit coverage {selected.get('selection_exit_coverage')}; "
+                f"closed-only validation mean PnL "
+                f"{selected.get('validation_mean_pnl_sol')})."
             )
         lines.append("")
 
@@ -761,7 +823,14 @@ def write_markdown_summary(
     split_info = optimization.get("split_assigner", {})
     lines.append(f"- Split mode: `{split_info.get('mode')}` — {split_info.get('note')}")
     lines.append(f"- Day mapping: `{split_info.get('day_splits')}`")
-    lines.append("- Selection rule: validation split only (see `optimization.json`); the test split is reported as untouched chronological holdout.")
+    lines.append(
+        "- Selection rule: validation split only on a fixed validation decision "
+        "set shared with the zero-delay direct-pool baseline, ranked by paired "
+        "delta with explicit entry/exit coverage and conservative "
+        f"failed-exit valuation ({FAILED_EXIT_SELECTION_POLICY}); see "
+        "`optimization.json`. The test split is reported as untouched "
+        "chronological holdout."
+    )
     stage_map = optimization.get("stages", {}) or {}
 
     def _stage_selected(stage_name: str) -> Any:

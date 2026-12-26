@@ -112,7 +112,8 @@ transaction is rejected and no transaction is built. Because touching that
 quote/PnL path is forbidden, the observer has **no automatic injection point
 in the primary paper strategy**. It exposes:
 
-- `ShyftSimulationObserver.observe(request)` for one synchronous observation.
+- `ShyftSimulationObserver.observe(request)` for one direct, awaited observation
+  (disk persistence still runs on the writer thread).
 - `ShyftSimulationObserver.enqueue(request)` for a non-blocking, bounded,
   best-effort measurement call from a future execution-aware/paper path.
 - A standalone one-transaction CLI for externally supplied unsigned
@@ -135,8 +136,20 @@ The observer only calls `simulateTransaction`; it contains no
 `sendTransaction`, signing, wallet, or execution import.
 
 Observation IDs are idempotent: existing `observation_id` records are loaded
-on startup and duplicate observations are skipped (no second RPC). Corrupt or
-partial JSONL lines are counted in `health()` and preserved; the file is
-append-only with `fsync` on write. Queue overflow and shutdown leftovers are
-recorded as not-run rows instead of silently dropping work. Failure to write
-or start the observer is non-fatal for callers of `enqueue()`.
+during startup recovery and duplicate observations are skipped (no second RPC,
+no duplicate append). Corrupt or partial JSONL lines are counted in `health()`
+and preserved; the file is append-only with `fsync` on every write.
+
+All durable disk work — recovery scanning of the existing JSONL file, record
+appends, and `fsync` — runs on a dedicated single-thread writer executor.
+`enqueue()` never performs synchronous disk I/O and never awaits recovery or a
+write, so slow recovery or slow `fsync` cannot block the caller's trade path or
+the asyncio event loop. Queue overflow and shutdown leftovers are serialized as
+`not_run_queue_full` / `not_run_shutdown` rows through that same writer thread
+instead of being written inline. `observe()` awaits recovery and its append
+through asyncio futures so the event loop remains responsive; `close()` drains
+the queue for the configured timeout, marks leftovers, and waits for pending
+writer work before returning. Recovery reconciles IDs that were reserved by
+`enqueue()` while the scan was still running, and the writer skips appending an
+ID that recovery already found. Failure to write or start the observer is
+non-fatal for callers of `enqueue()`.

@@ -169,6 +169,24 @@ def build_parser() -> argparse.ArgumentParser:
     splits.add_argument("--train-fraction", type=float, default=0.6)
     splits.add_argument("--validation-fraction", type=float, default=0.2)
     splits.add_argument("--min-selection-trades", type=int, default=20)
+    splits.add_argument(
+        "--min-entry-coverage",
+        type=float,
+        default=0.95,
+        help=(
+            "minimum fraction of baseline validation entries a candidate must "
+            "also enter to be eligible for selection"
+        ),
+    )
+    splits.add_argument(
+        "--min-exit-coverage",
+        type=float,
+        default=0.95,
+        help=(
+            "minimum fraction of a candidate's filled validation entries that "
+            "must have a filled exit to be eligible for selection"
+        ),
+    )
     splits.add_argument("--bootstrap-resamples", type=int, default=500)
     splits.add_argument("--bootstrap-seed", type=int, default=20261226)
     splits.add_argument(
@@ -266,6 +284,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         validation_fraction=float(args.validation_fraction),
         selection_split="validation",
         min_selection_trades=int(args.min_selection_trades),
+        min_entry_coverage=float(args.min_entry_coverage),
+        min_exit_coverage=float(args.min_exit_coverage),
     )
     config = ResearchConfig(
         replay_root=Path(args.replay_root),

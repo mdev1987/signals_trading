@@ -944,6 +944,169 @@ def compute_common_subset(
     }
 
 
+FAILED_EXIT_SELECTION_POLICY = (
+    "a filled entry without a filled exit is conservatively valued at "
+    "-notional_sol (assumed total loss of the modeled position); a missing or "
+    "unfilled entry is valued at 0.0 (no position taken)"
+)
+
+
+def _selection_value(
+    row: dict[str, Any] | None,
+    config: ResearchConfig,
+) -> tuple[float, str]:
+    if row is None or not row.get("entry_filled"):
+        return 0.0, "no_entry"
+    if row.get("closed") and row.get("pnl_sol") is not None:
+        return float(row["pnl_sol"]), "closed"
+    return -float(config.strategy.notional_sol), "failed_exit_conservative_loss"
+
+
+def _split_row_map(
+    rows: Sequence[dict[str, Any]],
+    split_assigner: SplitAssigner,
+    split: str,
+) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        timestamp = row.get("entry_decision_ts")
+        if timestamp is None:
+            continue
+        if split_assigner.split_for(int(timestamp)) != split:
+            continue
+        result[str(row["decision_key"])] = row
+    return result
+
+
+def validation_decision_keys(
+    reference_rows: Sequence[dict[str, Any]],
+    split_assigner: SplitAssigner,
+    *,
+    split: str = "validation",
+) -> list[str]:
+    """Return the fixed validation decision-key set used for selection.
+
+    The set is the chronological validation decision-key set of the zero-delay
+    direct-pool reference scenario. Every candidate is scored on exactly these
+    decisions; candidate-specific closed subsets never define the set.
+    """
+    timestamps: dict[str, int] = {}
+    for row in reference_rows:
+        timestamp = row.get("entry_decision_ts")
+        if timestamp is None:
+            continue
+        if split_assigner.split_for(int(timestamp)) != split:
+            continue
+        timestamps[str(row["decision_key"])] = int(timestamp)
+    return sorted(timestamps, key=lambda key: (timestamps[key], key))
+
+
+def compute_fixed_set_selection_metrics(
+    rows: Sequence[dict[str, Any]],
+    reference_rows: Sequence[dict[str, Any]],
+    *,
+    scenario_name: str,
+    reference_name: str,
+    config: ResearchConfig,
+    split_assigner: SplitAssigner,
+    fixed_keys: Sequence[str] | None = None,
+    split: str = "validation",
+) -> dict[str, Any]:
+    """Compare one candidate to the baseline on a fixed validation set.
+
+    Every key in ``fixed_keys`` contributes exactly one observation for both
+    candidate and baseline. Closed trades use their modeled ``pnl_sol``;
+    filled entries without a filled exit are conservatively assigned
+    ``-notional_sol``; missing or unfilled entries contribute zero. Coverage is
+    explicit so a candidate cannot win by dropping baseline entries or by
+    leaving entries unexited.
+    """
+    candidate_map = _split_row_map(rows, split_assigner, split)
+    reference_map = _split_row_map(reference_rows, split_assigner, split)
+    if fixed_keys is None:
+        keys = sorted(
+            reference_map,
+            key=lambda key: (
+                int(reference_map[key].get("entry_decision_ts") or 0),
+                key,
+            ),
+        )
+    else:
+        keys = list(fixed_keys)
+
+    candidate_pnls: list[float] = []
+    reference_pnls: list[float] = []
+    deltas: list[float] = []
+    candidate_entries = 0
+    candidate_exits = 0
+    candidate_closed = 0
+    candidate_failed_exits = 0
+    candidate_no_entry = 0
+    reference_entries = 0
+    candidate_entries_among_reference_entries = 0
+    for key in keys:
+        candidate_row = candidate_map.get(key)
+        reference_row = reference_map.get(key)
+        candidate_value, candidate_state = _selection_value(candidate_row, config)
+        reference_value, reference_state = _selection_value(reference_row, config)
+        candidate_pnls.append(candidate_value)
+        reference_pnls.append(reference_value)
+        deltas.append(candidate_value - reference_value)
+        candidate_entered = candidate_state != "no_entry"
+        reference_entered = reference_state != "no_entry"
+        if candidate_entered:
+            candidate_entries += 1
+            if candidate_row is not None and candidate_row.get("exit_filled"):
+                candidate_exits += 1
+            if candidate_state == "closed":
+                candidate_closed += 1
+            elif candidate_state == "failed_exit_conservative_loss":
+                candidate_failed_exits += 1
+        else:
+            candidate_no_entry += 1
+        if reference_entered:
+            reference_entries += 1
+            if candidate_entered:
+                candidate_entries_among_reference_entries += 1
+
+    fixed_count = len(keys)
+    entry_coverage = (
+        candidate_entries_among_reference_entries / reference_entries
+        if reference_entries
+        else 0.0
+    )
+    exit_coverage = candidate_exits / candidate_entries if candidate_entries else 0.0
+    delta_total = sum(deltas)
+    better = sum(1 for delta in deltas if delta > 0)
+    worse = sum(1 for delta in deltas if delta < 0)
+    tied = sum(1 for delta in deltas if delta == 0)
+    return {
+        "scenario": scenario_name,
+        "reference": reference_name,
+        "split": split,
+        "failed_exit_policy": FAILED_EXIT_SELECTION_POLICY,
+        "failed_exit_loss_sol": -float(config.strategy.notional_sol),
+        "fixed_validation_decisions": fixed_count,
+        "candidate_validation_entry_count": candidate_entries,
+        "candidate_validation_exit_filled_count": candidate_exits,
+        "candidate_validation_closed_count": candidate_closed,
+        "candidate_validation_failed_exit_count": candidate_failed_exits,
+        "candidate_validation_no_entry_count": candidate_no_entry,
+        "reference_validation_entry_count": reference_entries,
+        "entry_coverage": round(entry_coverage, 9),
+        "exit_coverage": round(exit_coverage, 9),
+        "candidate_pnl_conservative_sol": round(sum(candidate_pnls), 9),
+        "reference_pnl_conservative_sol": round(sum(reference_pnls), 9),
+        "delta_total_conservative_sol": round(delta_total, 9),
+        "delta_mean_conservative_sol": (
+            round(delta_total / fixed_count, 9) if fixed_count else None
+        ),
+        "better_trades": better,
+        "worse_trades": worse,
+        "tied_trades": tied,
+    }
+
+
 def compute_adverse_cases(
     rows: Sequence[dict[str, Any]],
     reference_rows: Sequence[dict[str, Any]],
@@ -1055,10 +1218,13 @@ def rejection_examples(
 
 
 __all__ = [
+    "FAILED_EXIT_SELECTION_POLICY",
     "SplitAssigner",
     "build_split_assigner",
     "compute_scenario_metrics",
     "compute_common_subset",
+    "validation_decision_keys",
+    "compute_fixed_set_selection_metrics",
     "compute_adverse_cases",
     "rejection_examples",
 ]

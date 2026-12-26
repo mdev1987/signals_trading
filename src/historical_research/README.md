@@ -22,9 +22,13 @@ execution.
   disabled for parity; the frozen 10 SOL cap extension is reported separately).
   Entry/exit/hold/matrix optimization runs **only** if parity passes.
 - **Archive schema compatibility**: older PumpAPI replay days expose `price` /
-  `marketCapQuote` instead of `priceSol` / `marketCapSol`. Missing canonical
-  aliases are filled in memory at replay read time for SOL-quoted events; the
-  archive and filtered-cache bytes are left untouched.
+  `marketCapQuote` instead of `priceSol` / `marketCapSol`. These legacy fields
+  are quote-denominated, so they are copied to canonical SOL fields only when
+  `quoteMint == WSOL_MINT`; non-WSOL events are left unchanged because the
+  SOL conversion rate is absent. The normalization is applied consistently by
+  `iter_filtered_raw_events`, `iter_normalized_candidate_events`, and
+  `normalize_event`, only fills missing canonical fields, and leaves archive
+  and filtered-cache bytes untouched.
 - **Execution model**: direct constant-product fills reconstructed from
   archival pool reserves with the project `ExecutionSimulator`/direct quote
   formulas, strict `snapshot.ts < exec_ts` cutoffs, modeled fees and reserve
@@ -34,8 +38,17 @@ execution.
   clusters and never inserted inside one.
 - **Splits / selection**: chronological UTC-day train/validation/test
   (timestamp-quantile fallback below 3 days). Selection uses the **validation
-  split only** (min closed trades default 20); the test split is never read
-  during selection.
+  split only**; the test split is never read during selection. Each stage
+  scores every candidate on the same fixed decision set: the zero-delay
+  direct-pool baseline's validation decision keys. Ranking is by paired mean
+  validation delta versus that baseline. Closed trades use `pnl_sol`; a filled
+  entry without a filled exit is conservatively valued at `-notional_sol`
+  (total position loss); an unfilled or missing entry is valued at `0.0` (no
+  position taken). Eligibility requires at least `min_selection_trades` fixed
+  decisions and candidate closed trades (default 20), entry coverage
+  `>= min_entry_coverage` of baseline entries (default 0.95), and exit
+  coverage `>= min_exit_coverage` of the candidate's filled entries (default
+  0.95).
 
 ## Run
 
@@ -55,8 +68,9 @@ execution.
 Key flags: `--entry-delays-ms`, `--exit-delays-ms`, `--holding-periods-ms`,
 `--entry-feed-latency-ms`, `--entry-execution-latency-ms`,
 `--exit-feed-latency-ms`, `--exit-execution-latency-ms`,
-`--bundle-window-ms`, `--min-selection-trades`, `--train-fraction`,
-`--validation-fraction`, `--bootstrap-resamples`, `--bootstrap-seed`,
+`--bundle-window-ms`, `--min-selection-trades`, `--min-entry-coverage`,
+`--min-exit-coverage`, `--train-fraction`, `--validation-fraction`,
+`--bootstrap-resamples`, `--bootstrap-seed`,
 `--block-bootstrap-block-size`, `--no-checksum`, `--allow-missing-hours`,
 `--run-dir`. See `src/historical_research/cli.py`.
 
@@ -77,8 +91,12 @@ Key flags: `--entry-delays-ms`, `--exit-delays-ms`, `--holding-periods-ms`,
 5. `combined_matrix` – full entry × exit matrix at the validation-selected
    holding period (frozen 30 s fallback).
 
-Each stage selects on validation mean PnL per closed trade, then validation
-total PnL, median return, profit factor, scenario name.
+Each stage selects only on validation using the fixed baseline decision set,
+paired delta versus the zero-delay direct-pool baseline, explicit entry/exit
+coverage constraints, and conservative `-notional_sol` valuation for filled
+entries with failed exits. Tie-breaks: paired total delta, conservative
+candidate PnL, fewer failed exits, higher exit coverage, higher entry coverage,
+more better trades, then scenario name.
 
 ## Statistical comparisons and reconciliation
 

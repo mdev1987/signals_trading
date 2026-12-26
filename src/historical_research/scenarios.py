@@ -73,6 +73,27 @@ class Scenario:
         )
         return payload
 
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "Scenario":
+        return cls(
+            name=str(payload["name"]),
+            execution_model=str(payload["execution_model"]),
+            stage=str(payload["stage"]),
+            entry_strategy_delay_ms=int(payload.get("entry_strategy_delay_ms") or 0),
+            exit_strategy_delay_ms=int(payload.get("exit_strategy_delay_ms") or 0),
+            hold_ms=int(payload.get("hold_ms") or 0),
+            entry_feed_latency_ms=int(payload.get("entry_feed_latency_ms") or 0),
+            entry_execution_latency_ms=int(
+                payload.get("entry_execution_latency_ms") or 0
+            ),
+            exit_feed_latency_ms=int(payload.get("exit_feed_latency_ms") or 0),
+            exit_execution_latency_ms=int(
+                payload.get("exit_execution_latency_ms") or 0
+            ),
+            bundle_guard=bool(payload.get("bundle_guard", True)),
+            overlay_fee_per_side=float(payload.get("overlay_fee_per_side") or 0.0),
+        )
+
 
 def make_scenario(
     config: ResearchConfig,

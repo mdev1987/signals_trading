@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -677,6 +678,258 @@ class ShyftObserverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(observer.health()["write_errors"], 1)
             self.assertEqual(observer.health()["unpersisted"], 1)
             self.assertEqual(row["simulation_status"], "success")
+
+
+    async def test_slow_recovery_does_not_block_enqueue_or_event_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / OUTPUT_FILENAME
+            existing = {
+                "schema": SCHEMA,
+                "observation_id": "disk-1",
+                "mint": "OldMint",
+                "simulation_status": "success",
+            }
+            path.write_text(json.dumps(existing) + "\n", encoding="utf-8")
+            entered = threading.Event()
+            release = threading.Event()
+            original_recovery = ShyftSimulationObserver._load_existing_records
+
+            def slow_recovery(self: ShyftSimulationObserver) -> None:
+                entered.set()
+                release.wait(timeout=3.0)
+                return original_recovery(self)
+
+            calls = 0
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal calls
+                calls += 1
+                return httpx.Response(200, json=_success_payload())
+
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            observer = ShyftSimulationObserver(_make_config(tmp), client=client)
+            ticks = 0
+            stop = asyncio.Event()
+
+            async def heartbeat() -> None:
+                nonlocal ticks
+                while not stop.is_set():
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            heartbeat_task: asyncio.Task[None] | None = None
+            try:
+                with patch.object(
+                    ShyftSimulationObserver,
+                    "_load_existing_records",
+                    slow_recovery,
+                ):
+                    observe_task = asyncio.create_task(
+                        observer.observe(
+                            _make_request(), observation_id="obs-direct"
+                        )
+                    )
+                    while not entered.is_set():
+                        await asyncio.sleep(0.005)
+                    heartbeat_task = asyncio.create_task(heartbeat())
+                    begin = time.monotonic()
+                    enqueued = await observer.enqueue(
+                        _make_request(), observation_id="obs-enqueue"
+                    )
+                    enqueue_elapsed = time.monotonic() - begin
+                    self.assertEqual(enqueued, "obs-enqueue")
+                    self.assertLess(enqueue_elapsed, 0.2)
+                    # Queue a duplicate of an on-disk record while recovery is
+                    # still blocked; it is reconciled once recovery finishes.
+                    duplicate = await observer.enqueue(
+                        _make_request(), observation_id="disk-1"
+                    )
+                    self.assertIsNotNone(duplicate)
+                    await asyncio.sleep(0.12)
+                    self.assertGreaterEqual(ticks, 3)
+                    self.assertFalse(observe_task.done())
+
+                    release.set()
+                    row = await asyncio.wait_for(observe_task, timeout=2.0)
+                    self.assertEqual(row["observation_id"], "obs-direct")
+                    await observer.close(timeout_s=3.0)
+
+                records = _read_records(path)
+                self.assertEqual(
+                    sorted(record["observation_id"] for record in records),
+                    ["disk-1", "obs-direct", "obs-enqueue"],
+                )
+                self.assertEqual(calls, 2)
+                self.assertEqual(observer.health()["recovered_records"], 1)
+                self.assertGreaterEqual(
+                    observer.health()["skipped_duplicate"], 1
+                )
+            finally:
+                release.set()
+                stop.set()
+                if heartbeat_task is not None:
+                    await heartbeat_task
+                await observer.close(timeout_s=1.0)
+                await client.aclose()
+
+    async def test_slow_fsync_does_not_block_observe_event_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, json=_success_payload())
+
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            observer = ShyftSimulationObserver(_make_config(tmp), client=client)
+            original_fsync = os.fsync
+            fsync_started = threading.Event()
+
+            def slow_fsync(fd: int) -> None:
+                fsync_started.set()
+                time.sleep(0.3)
+                original_fsync(fd)
+
+            ticks = 0
+            stop = asyncio.Event()
+
+            async def heartbeat() -> None:
+                nonlocal ticks
+                while not stop.is_set():
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            heartbeat_task: asyncio.Task[None] | None = None
+            try:
+                with patch.object(shyft_simulation.os, "fsync", slow_fsync):
+                    observe_task = asyncio.create_task(
+                        observer.observe(
+                            _make_request(), observation_id="obs-slow-fsync"
+                        )
+                    )
+                    wait_deadline = time.monotonic() + 2.0
+                    while not fsync_started.is_set():
+                        self.assertLess(time.monotonic(), wait_deadline)
+                        await asyncio.sleep(0.005)
+                    heartbeat_task = asyncio.create_task(heartbeat())
+                    await asyncio.sleep(0.12)
+                    self.assertGreaterEqual(ticks, 3)
+                    self.assertFalse(observe_task.done())
+                    row = await asyncio.wait_for(observe_task, timeout=2.0)
+                    self.assertEqual(row["observation_id"], "obs-slow-fsync")
+                    await observer.close(timeout_s=2.0)
+                records = _read_records(Path(tmp) / OUTPUT_FILENAME)
+                self.assertEqual(len(records), 1)
+                self.assertEqual(
+                    records[0]["observation_id"], "obs-slow-fsync"
+                )
+            finally:
+                stop.set()
+                if heartbeat_task is not None:
+                    await heartbeat_task
+                await observer.close(timeout_s=1.0)
+                await client.aclose()
+
+    async def test_slow_fsync_keeps_overflow_enqueue_and_event_loop_responsive(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            started = asyncio.Event()
+            release_http = asyncio.Event()
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                if not started.is_set():
+                    started.set()
+                    await release_http.wait()
+                return httpx.Response(200, json=_success_payload())
+
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            observer = ShyftSimulationObserver(
+                _make_config(tmp, max_concurrency=1, queue_max=1),
+                client=client,
+            )
+            original_fsync = os.fsync
+            fsync_started = threading.Event()
+
+            def slow_fsync(fd: int) -> None:
+                fsync_started.set()
+                time.sleep(0.3)
+                original_fsync(fd)
+
+            ticks = 0
+            stop = asyncio.Event()
+
+            async def heartbeat() -> None:
+                nonlocal ticks
+                while not stop.is_set():
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            heartbeat_task: asyncio.Task[None] | None = None
+            try:
+                with patch.object(shyft_simulation.os, "fsync", slow_fsync):
+                    self.assertEqual(
+                        await observer.enqueue(
+                            _make_request(), observation_id="q-1"
+                        ),
+                        "q-1",
+                    )
+                    await asyncio.wait_for(started.wait(), timeout=1.0)
+                    self.assertEqual(
+                        await observer.enqueue(
+                            _make_request(), observation_id="q-2"
+                        ),
+                        "q-2",
+                    )
+                    begin = time.monotonic()
+                    overflow = await observer.enqueue(
+                        _make_request(), observation_id="q-3"
+                    )
+                    overflow_elapsed = time.monotonic() - begin
+                    self.assertIsNone(overflow)
+                    # A synchronous overflow write + slow fsync would block for
+                    # at least 0.3 s here.
+                    self.assertLess(overflow_elapsed, 0.2)
+                    # Wait until the writer thread is actually inside fsync so
+                    # the heartbeat and second overflow run during blocked I/O.
+                    wait_deadline = time.monotonic() + 2.0
+                    while not fsync_started.is_set():
+                        self.assertLess(time.monotonic(), wait_deadline)
+                        await asyncio.sleep(0.005)
+                    heartbeat_task = asyncio.create_task(heartbeat())
+                    begin = time.monotonic()
+                    overflow_again = await observer.enqueue(
+                        _make_request(), observation_id="q-4"
+                    )
+                    again_elapsed = time.monotonic() - begin
+                    self.assertIsNone(overflow_again)
+                    self.assertLess(again_elapsed, 0.2)
+                    await asyncio.sleep(0.12)
+                    self.assertGreaterEqual(ticks, 3)
+                    self.assertEqual(
+                        observer.health()["dropped_queue_full"], 2
+                    )
+                    release_http.set()
+                    await observer.close(timeout_s=4.0)
+
+                records = _read_records(Path(tmp) / OUTPUT_FILENAME)
+                by_id = {
+                    record["observation_id"]: record for record in records
+                }
+                self.assertEqual(
+                    set(by_id), {"q-1", "q-2", "q-3", "q-4"}
+                )
+                self.assertEqual(by_id["q-1"]["simulation_status"], "success")
+                self.assertEqual(by_id["q-2"]["simulation_status"], "success")
+                for queued_full in ("q-3", "q-4"):
+                    self.assertEqual(
+                        by_id[queued_full]["simulation_status"],
+                        "not_run_queue_full",
+                    )
+            finally:
+                release_http.set()
+                stop.set()
+                if heartbeat_task is not None:
+                    await heartbeat_task
+                await observer.close(timeout_s=2.0)
+                await client.aclose()
 
 
 class ShyftIsolationTests(unittest.TestCase):

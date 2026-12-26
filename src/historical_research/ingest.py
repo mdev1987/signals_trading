@@ -851,21 +851,26 @@ def iter_filtered_raw_lines(
         yield line
 
 
+LEGACY_ALIAS_QUOTE_MINT = WSOL_MINT
+
+
 def _apply_legacy_event_aliases(event: dict[str, Any]) -> dict[str, Any]:
-    """Fill canonical fields missing from older PumpAPI archive schemas.
+    """Fill canonical SOL fields missing from older PumpAPI schemas.
 
     Older replay days expose ``price`` instead of ``priceSol`` and
-    ``marketCapQuote`` instead of ``marketCapSol`` for SOL-quoted events.
-    Only missing canonical fields are filled; existing values are never
-    overwritten and the filtered cache line on disk is left unchanged.
+    ``marketCapQuote`` instead of ``marketCapSol``. Those legacy fields are
+    quote-denominated; only when ``quoteMint == WSOL_MINT`` are they identical
+    to the canonical SOL-denominated fields. Non-WSOL events are left alone
+    because converting their price/market cap to SOL would require a quote/SOL
+    rate that the legacy record does not carry. Only missing canonical fields
+    are filled; existing values are never overwritten and the filtered cache
+    line on disk is left unchanged.
     """
+    if event.get("quoteMint") != LEGACY_ALIAS_QUOTE_MINT:
+        return event
     if event.get("priceSol") is None and event.get("price") is not None:
         event["priceSol"] = event["price"]
-    if (
-        event.get("marketCapSol") is None
-        and event.get("marketCapQuote") is not None
-        and event.get("quoteMint") == WSOL_MINT
-    ):
+    if event.get("marketCapSol") is None and event.get("marketCapQuote") is not None:
         event["marketCapSol"] = event["marketCapQuote"]
     return event
 
@@ -920,9 +925,11 @@ def iter_normalized_candidate_events(
             if stats is not None:
                 stats.add("non_object_json_lines")
             continue
-        normalized = normalize_event(event, stats=stats, sequence=sequence)
+        raw_event = event
+        aliased_event = _apply_legacy_event_aliases(dict(event))
+        normalized = normalize_event(aliased_event, stats=stats, sequence=sequence)
         if normalized is not None:
-            normalized["raw_event"] = event
+            normalized["raw_event"] = raw_event
             yield normalized
 
 

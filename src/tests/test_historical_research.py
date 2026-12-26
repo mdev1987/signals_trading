@@ -54,9 +54,11 @@ from historical_research.ingest import (  # noqa: E402
     ingest_corpus,
     iter_filtered_raw_events,
     iter_filtered_raw_lines,
+    iter_normalized_candidate_events,
     list_expected_hours,
 )
 from historical_research.metrics import (  # noqa: E402
+    FAILED_EXIT_SELECTION_POLICY,
     SplitAssigner,
     build_split_assigner,
     compute_adverse_cases,
@@ -611,15 +613,17 @@ def test_legacy_archive_price_and_mcap_aliases_restore_entries(tmp_path: Path) -
     cache = tmp_path / "legacy.jsonl.zst"
     _write_zst_jsonl(cache, events)
 
-    # The alias stream fills canonical fields in memory.
+    # The alias stream fills canonical fields in memory only for WSOL quotes.
     aliased = list(iter_filtered_raw_events([cache]))
     buys = [ev for ev in aliased if ev.get("action") == "buy"]
     assert buys
-    assert all(ev.get("priceSol") == ev.get("price") for ev in aliased)
-    assert all(
-        ev.get("marketCapSol") == (100.0 if ev.get("quoteMint") == WSOL_MINT else None)
-        for ev in aliased
-    )
+    wsol_events = [ev for ev in aliased if ev.get("quoteMint") == WSOL_MINT]
+    non_wsol_events = [ev for ev in aliased if ev.get("quoteMint") != WSOL_MINT]
+    assert wsol_events and non_wsol_events
+    assert all(ev.get("priceSol") == ev.get("price") for ev in wsol_events)
+    assert all(ev.get("marketCapSol") == 100.0 for ev in wsol_events)
+    assert all(ev.get("priceSol") is None for ev in non_wsol_events)
+    assert all(ev.get("marketCapSol") is None for ev in non_wsol_events)
     # Filtered-cache bytes still lack the canonical fields (no rewrite).
     raw_first = json.loads(next(iter(iter_filtered_raw_lines([cache]))))
     assert "priceSol" not in raw_first
@@ -641,6 +645,71 @@ def test_legacy_archive_price_and_mcap_aliases_restore_entries(tmp_path: Path) -
     parity = run_strategy_parity([cache], cfg, loaded, hold_ms=30_000)
     assert parity["passed"] is True
     assert parity["summary"]["our_entries"] == parity["summary"]["reference_entries"]
+
+
+def test_legacy_aliases_are_wsol_only_across_public_ingest_paths(
+    tmp_path: Path,
+) -> None:
+    def legacy_event(ts: int, mint: str, quote_mint: str) -> dict:
+        ev = _event(
+            ts,
+            action="buy",
+            mint=mint,
+            pool_id=f"pool-{mint}",
+            quote_mint=quote_mint,
+            quote_amount=0.75,
+            price=4e-5,
+        )
+        ev.pop("priceSol")
+        ev.pop("marketCapSol")
+        ev["price"] = 4e-5
+        ev["marketCapQuote"] = 123.0
+        return ev
+
+    non_wsol = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+    events = [
+        legacy_event(1_000, "mWsol", WSOL_MINT),
+        legacy_event(2_000, "mUsdc", non_wsol),
+    ]
+    cache = tmp_path / "legacy_paths.jsonl.zst"
+    _write_zst_jsonl(cache, events)
+
+    raw_by_mint = {
+        ev["mint"]: ev for ev in iter_filtered_raw_events([cache])
+    }
+    assert raw_by_mint["mWsol"]["priceSol"] == pytest.approx(4e-5)
+    assert raw_by_mint["mWsol"]["marketCapSol"] == pytest.approx(123.0)
+    assert raw_by_mint["mUsdc"].get("priceSol") is None
+    assert raw_by_mint["mUsdc"].get("marketCapSol") is None
+
+    normalized_by_mint = {
+        ev["mint"]: ev for ev in iter_normalized_candidate_events([cache])
+    }
+    wsol_norm = normalized_by_mint["mWsol"]
+    assert wsol_norm["price_sol"] == pytest.approx(4e-5)
+    assert wsol_norm["market_cap_sol"] == pytest.approx(123.0)
+    # Provenance retains the raw event without synthesized alias fields.
+    assert "priceSol" not in wsol_norm["raw_event"]
+    assert wsol_norm["raw_event"]["price"] == pytest.approx(4e-5)
+    usdc_norm = normalized_by_mint["mUsdc"]
+    assert usdc_norm["price_sol"] is None
+    assert usdc_norm["market_cap_sol"] is None
+
+    # Direct normalize_event uses the same WSOL-only legacy semantics and never
+    # overwrites an existing canonical value.
+    wsol_direct = normalize_event(events[0])
+    assert wsol_direct is not None
+    assert wsol_direct["price_sol"] == pytest.approx(4e-5)
+    assert wsol_direct["market_cap_sol"] == pytest.approx(123.0)
+    usdc_direct = normalize_event(events[1])
+    assert usdc_direct is not None
+    assert usdc_direct["price_sol"] is None
+    assert usdc_direct["market_cap_sol"] is None
+    canonical = dict(events[0], priceSol=9e-5, marketCapSol=456.0)
+    canonical_norm = normalize_event(canonical)
+    assert canonical_norm is not None
+    assert canonical_norm["price_sol"] == pytest.approx(9e-5)
+    assert canonical_norm["market_cap_sol"] == pytest.approx(456.0)
 
 
 def test_run_strategy_parity_artifact_passes_on_filtered_cache(tmp_path: Path) -> None:
@@ -1185,12 +1254,62 @@ def _metrics_for_selection(
     }
 
 
+def _selection_split_assigner() -> SplitAssigner:
+    return SplitAssigner(
+        mode="chronological_quantiles",
+        day_splits={},
+        train_ts_max=1_000,
+        validation_ts_max=2_000,
+        day_boundaries={},
+        reference_timestamps=10,
+        note="synthetic validation window",
+    )
+
+
+def _selection_row(
+    decision_key: str,
+    ts_ms: int,
+    *,
+    outcome: str = "closed",
+    pnl_sol: float = 0.0,
+) -> dict:
+    if outcome == "closed":
+        entry_filled = True
+        exit_filled = True
+        closed = True
+        pnl: float | None = pnl_sol
+    elif outcome == "no_entry":
+        entry_filled = False
+        exit_filled = False
+        closed = False
+        pnl = None
+    elif outcome == "failed_exit":
+        entry_filled = True
+        exit_filled = False
+        closed = False
+        pnl = None
+    else:  # pragma: no cover - test helper guard
+        raise ValueError(outcome)
+    return {
+        "decision_key": decision_key,
+        "entry_decision_ts": ts_ms,
+        "entry_filled": entry_filled,
+        "exit_filled": exit_filled,
+        "closed": closed,
+        "pnl_sol": pnl,
+    }
+
+
 def test_optimizer_selects_on_validation_only_with_min_trades() -> None:
     cfg = ResearchConfig(
         days=("2026-01-01",),
         hours=(0,),
         checksum_archives=False,
-        splits=SplitsConfig(min_selection_trades=5),
+        splits=SplitsConfig(
+            min_selection_trades=5,
+            min_entry_coverage=0.0,
+            min_exit_coverage=0.75,
+        ),
     )
     scenarios = [
         make_scenario(
@@ -1218,18 +1337,53 @@ def test_optimizer_selects_on_validation_only_with_min_trades() -> None:
             name="candidate_too_few_validation_trades",
         ),
     ]
+    reference_name = "direct_zero_delay_h30s"
+    keys = [f"d{i}" for i in range(8)]
+    timestamps = {key: 1_500 + idx for idx, key in enumerate(keys)}
+    reference_rows = [
+        _selection_row(key, timestamps[key], pnl_sol=0.0) for key in keys
+    ]
+    rows_by_name = {
+        reference_name: reference_rows,
+        scenarios[0].name: [
+            _selection_row(key, timestamps[key], pnl_sol=0.01) for key in keys
+        ],
+        scenarios[1].name: [
+            _selection_row(key, timestamps[key], pnl_sol=0.02)
+            for key in keys[:6]
+        ]
+        + [
+            _selection_row(key, timestamps[key], outcome="no_entry")
+            for key in keys[6:]
+        ],
+        scenarios[2].name: [
+            _selection_row(key, timestamps[key], pnl_sol=5.0)
+            for key in keys[:4]
+        ]
+        + [
+            _selection_row(key, timestamps[key], outcome="no_entry")
+            for key in keys[4:]
+        ],
+    }
     metrics = {
         scenarios[0].name: _metrics_for_selection(
             val_n=8, val_mean=0.01, test_mean=-1000.0
         ),
         scenarios[1].name: _metrics_for_selection(
-            val_n=8, val_mean=0.02, test_mean=999_999.0
+            val_n=6, val_mean=0.02, test_mean=999_999.0
         ),
         scenarios[2].name: _metrics_for_selection(
             val_n=4, val_mean=5.0, test_mean=999_999.0
         ),
     }
-    result = select_scenario("entry_sweep", scenarios, metrics, cfg)
+    select_kwargs = {
+        "rows_by_name": rows_by_name,
+        "split_assigner": _selection_split_assigner(),
+        "reference_name": reference_name,
+    }
+    result = select_scenario(
+        "entry_sweep", scenarios, metrics, cfg, **select_kwargs
+    )
     assert result["selection_split_used"] == "validation"
     assert result["test_used_for_selection"] is False
     # The huge test-split value is ignored; the high validation-mean candidate
@@ -1239,23 +1393,33 @@ def test_optimizer_selects_on_validation_only_with_min_trades() -> None:
 
     # Raising the minimum excludes the winner; selection falls back to the
     # next eligible validation candidate, still ignoring test.
-    cfg_strict = replace(cfg, splits=SplitsConfig(min_selection_trades=8))
-    metrics[scenarios[1].name] = _metrics_for_selection(
-        val_n=5, val_mean=0.02, test_mean=999_999.0
+    cfg_strict = replace(
+        cfg,
+        splits=SplitsConfig(
+            min_selection_trades=8,
+            min_entry_coverage=0.0,
+            min_exit_coverage=0.75,
+        ),
     )
-    strict = select_scenario("entry_sweep", scenarios, metrics, cfg_strict)
+    strict = select_scenario(
+        "entry_sweep", scenarios, metrics, cfg_strict, **select_kwargs
+    )
     assert strict["selected"]["scenario"] == scenarios[0].name
 
     # No eligible candidate -> no selection rather than peeking at test.
     cfg_none = replace(cfg, splits=SplitsConfig(min_selection_trades=100))
-    none_result = select_scenario("entry_sweep", scenarios, metrics, cfg_none)
+    none_result = select_scenario(
+        "entry_sweep", scenarios, metrics, cfg_none, **select_kwargs
+    )
     assert none_result["selected"] is None
     assert none_result["eligible_count"] == 0
 
     # Selecting directly on test is structurally prohibited.
     cfg_test = replace(cfg, splits=SplitsConfig(selection_split="test"))
     with pytest.raises(ValueError):
-        select_scenario("entry_sweep", scenarios, metrics, cfg_test)
+        select_scenario(
+            "entry_sweep", scenarios, metrics, cfg_test, **select_kwargs
+        )
 
     # Combined matrix hold follows validation-selected hold or frozen fallback.
     assert selected_hold_ms_from_stage(
@@ -1266,6 +1430,127 @@ def test_optimizer_selects_on_validation_only_with_min_trades() -> None:
     assert len(matrix) == len(cfg.entry_delays_ms) * len(cfg.exit_delays_ms)
     assert all(sc.hold_ms == 45_000 for sc in matrix)
     assert all("_h45s" in sc.name for sc in matrix)
+
+
+def test_selection_does_not_reward_fewer_closed_trades_or_missing_exits() -> None:
+    """Regression: closed-only mean PnL rewarded selective trade dropping."""
+    cfg = ResearchConfig(
+        days=("2026-01-01",),
+        hours=(0,),
+        checksum_archives=False,
+        splits=SplitsConfig(min_selection_trades=5),
+    )
+    fewer_closed = make_scenario(
+        cfg,
+        stage="entry_sweep",
+        entry_delay_ms=100,
+        exit_delay_ms=0,
+        hold_ms=30_000,
+        name="candidate_selective_fewer_closed",
+    )
+    failed_exit = make_scenario(
+        cfg,
+        stage="entry_sweep",
+        entry_delay_ms=250,
+        exit_delay_ms=0,
+        hold_ms=30_000,
+        name="candidate_failed_exit",
+    )
+    honest = make_scenario(
+        cfg,
+        stage="entry_sweep",
+        entry_delay_ms=500,
+        exit_delay_ms=0,
+        hold_ms=30_000,
+        name="candidate_all_closed",
+    )
+    reference_name = "direct_zero_delay_h30s"
+    keys = [f"v{i}" for i in range(10)]
+    timestamps = {key: 1_500 + idx for idx, key in enumerate(keys)}
+    reference_rows = [
+        _selection_row(key, timestamps[key], pnl_sol=-0.02) for key in keys
+    ]
+    fewer_rows = [
+        _selection_row(key, timestamps[key], pnl_sol=0.10) for key in keys[:5]
+    ] + [
+        _selection_row(key, timestamps[key], outcome="no_entry")
+        for key in keys[5:]
+    ]
+    failed_rows = [
+        _selection_row(key, timestamps[key], pnl_sol=0.08) for key in keys[:9]
+    ] + [
+        _selection_row(keys[9], timestamps[keys[9]], outcome="failed_exit")
+    ]
+    honest_rows = [
+        _selection_row(key, timestamps[key], pnl_sol=0.04) for key in keys
+    ]
+    rows_by_name = {
+        reference_name: reference_rows,
+        fewer_closed.name: fewer_rows,
+        failed_exit.name: failed_rows,
+        honest.name: honest_rows,
+    }
+    metrics = {
+        fewer_closed.name: _metrics_for_selection(
+            val_n=5, val_mean=0.10, test_mean=999.0
+        ),
+        failed_exit.name: _metrics_for_selection(
+            val_n=9, val_mean=0.08, test_mean=999.0
+        ),
+        honest.name: _metrics_for_selection(
+            val_n=10, val_mean=0.04, test_mean=-999.0
+        ),
+    }
+    result = select_scenario(
+        "entry_sweep",
+        [fewer_closed, failed_exit, honest],
+        metrics,
+        cfg,
+        rows_by_name=rows_by_name,
+        split_assigner=_selection_split_assigner(),
+        reference_name=reference_name,
+    )
+    by_name = {item["scenario"]: item for item in result["candidates"]}
+    # Under the old closed-only rule, fewer_closed had the highest validation
+    # mean PnL and would have won despite closing only half the fixed set.
+    assert (
+        by_name[fewer_closed.name]["validation_mean_pnl_sol"]
+        > by_name[failed_exit.name]["validation_mean_pnl_sol"]
+        > by_name[honest.name]["validation_mean_pnl_sol"]
+    )
+    assert result["fixed_validation_decision_count"] == 10
+    assert result["selected"]["scenario"] == honest.name
+    assert result["eligible_count"] == 1
+    assert result["failed_exit_loss_sol"] == pytest.approx(-0.2)
+
+    fewer_item = by_name[fewer_closed.name]
+    assert fewer_item["eligible"] is False
+    assert any(
+        "entry_coverage" in reason for reason in fewer_item["eligibility_reasons"]
+    )
+    assert fewer_item["selection_entry_coverage"] == pytest.approx(0.5)
+    assert fewer_item["selection_exit_coverage"] == pytest.approx(1.0)
+
+    failed_item = by_name[failed_exit.name]
+    assert failed_item["eligible"] is False
+    assert any(
+        "exit_coverage" in reason for reason in failed_item["eligibility_reasons"]
+    )
+    assert failed_item["selection_candidate_failed_exit_count"] == 1
+    assert failed_item["selection_exit_coverage"] == pytest.approx(0.9)
+    # The filled entry with a failed exit is conservatively valued at
+    # -notional_sol (0.2), not dropped from the fixed-set sum.
+    assert failed_item["selection_candidate_pnl_sol"] == pytest.approx(0.52)
+    assert failed_item["selection_metrics"][
+        "failed_exit_policy"
+    ] == FAILED_EXIT_SELECTION_POLICY
+
+    honest_item = by_name[honest.name]
+    assert honest_item["eligible"] is True
+    assert honest_item["selection_entry_coverage"] == pytest.approx(1.0)
+    assert honest_item["selection_exit_coverage"] == pytest.approx(1.0)
+    # Paired delta vs baseline: 0.04 - (-0.02) = +0.06 per fixed decision.
+    assert honest_item["selection_delta_mean_sol"] == pytest.approx(0.06)
 
 
 # ---------------------------------------------------------------------------

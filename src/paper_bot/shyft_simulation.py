@@ -35,6 +35,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -592,7 +593,9 @@ class ShyftSimulationObserver:
     ``observe()`` performs one simulation and writes one record. ``enqueue()``
     is the non-blocking integration point for a paper execution path: it only
     places a bounded job on a queue and never changes the caller's fill or
-    decision.
+    decision. All durable disk work (recovery scanning, JSONL writes and
+    ``fsync``) is executed on a dedicated single-thread writer executor so no
+    caller or event-loop coroutine performs synchronous disk I/O.
     """
 
     def __init__(
@@ -616,7 +619,9 @@ class ShyftSimulationObserver:
         self._loaded = False
         self._seen: set[str] = set()
         self._existing: dict[str, dict[str, Any]] = {}
-        self._write_lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._io_executor: ThreadPoolExecutor | None = None
+        self._load_future: Future[None] | None = None
         self._health: Counter[str] = Counter()
 
     @property
@@ -624,58 +629,96 @@ class ShyftSimulationObserver:
         return self.config.output_path
 
     def health(self) -> dict[str, int]:
-        return dict(self._health)
+        with self._state_lock:
+            return dict(self._health)
+
+    def _inc_health(self, key: str, amount: int = 1) -> None:
+        with self._state_lock:
+            self._health[key] += amount
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=self.config.timeout_s)
         return self._client
 
-    def _ensure_loaded(self) -> None:
+    def _ensure_io_started(self) -> Future[None]:
+        """Create the writer executor and schedule recovery without blocking.
+
+        ``ThreadPoolExecutor.submit`` only enqueues the task; the recovery scan
+        itself runs on the dedicated writer thread. Because the executor has one
+        worker, recovery is guaranteed to finish before any queued append.
+        """
+        with self._state_lock:
+            if self._io_executor is None:
+                self._io_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="shyft-simulation-writer"
+                )
+            if self._load_future is None:
+                self._load_future = self._io_executor.submit(
+                    self._load_existing_records
+                )
+            return self._load_future
+
+    def _load_existing_records(self) -> None:
         """Load existing observation ids so restarts and retries are idempotent.
 
-        Corrupt or partial JSONL lines are counted and ignored; they are never
-        rewritten or removed. Loading is tolerant because the file is an
-        append-only measurement log.
+        Runs only on the writer executor thread. Corrupt or partial JSONL lines
+        are counted and ignored; they are never rewritten or removed. Loading
+        is tolerant because the file is an append-only measurement log.
         """
-        with self._write_lock:
-            if self._loaded:
-                return
+        seen: set[str] = set()
+        existing: dict[str, dict[str, Any]] = {}
+        bad_lines = 0
+        recovered = 0
+        read_errors = 0
+        path = self.config.output_path
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        bad_lines += 1
+                        continue
+                    if not isinstance(record, dict):
+                        bad_lines += 1
+                        continue
+                    observation_id = record.get("observation_id")
+                    if not observation_id:
+                        continue
+                    key = str(observation_id)
+                    seen.add(key)
+                    existing[key] = record
+                    recovered += 1
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            read_errors += 1
+            LOGGER.warning(
+                "could not read prior Shyft simulation records: %s",
+                type(exc).__name__,
+            )
+        with self._state_lock:
+            self._seen.update(seen)
+            self._existing.update(existing)
+            self._health["recovery_bad_lines"] += bad_lines
+            self._health["recovered_records"] += recovered
+            if read_errors:
+                self._health["recovery_read_errors"] += read_errors
             self._loaded = True
-            path = self.config.output_path
-            try:
-                with path.open("r", encoding="utf-8") as handle:
-                    for line in handle:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            record = json.loads(line)
-                        except ValueError:
-                            self._health["recovery_bad_lines"] += 1
-                            continue
-                        if not isinstance(record, dict):
-                            self._health["recovery_bad_lines"] += 1
-                            continue
-                        observation_id = record.get("observation_id")
-                        if not observation_id:
-                            continue
-                        key = str(observation_id)
-                        self._seen.add(key)
-                        self._existing[key] = record
-                        self._health["recovered_records"] += 1
-            except FileNotFoundError:
-                return
-            except OSError as exc:
-                self._health["recovery_read_errors"] += 1
-                LOGGER.warning(
-                    "could not read prior Shyft simulation records: %s",
-                    type(exc).__name__,
-                )
+
+    async def _ensure_recovered_async(self) -> None:
+        future = self._ensure_io_started()
+        if not future.done():
+            await asyncio.wrap_future(future)
+        else:
+            future.result()
 
     def _reserve(self, observation_id: str) -> bool:
-        with self._write_lock:
-            self._ensure_loaded()
+        with self._state_lock:
             if observation_id in self._seen:
                 return False
             self._seen.add(observation_id)
@@ -685,7 +728,7 @@ class ShyftSimulationObserver:
         if self._started:
             return
         self._started = True
-        self._ensure_loaded()
+        self._ensure_io_started()
         for index in range(self.config.max_concurrency):
             self._workers.append(
                 asyncio.create_task(
@@ -731,36 +774,56 @@ class ShyftSimulationObserver:
             "return_data": None,
         }
 
-    def _append(self, record: dict[str, Any]) -> bool:
-        secrets = self.config.secret_values
-        clean = _sanitize(record, secrets)
+    def _append_sync(self, record: dict[str, Any]) -> bool:
+        """Serialize and durably append one record on the writer thread."""
+        clean = _sanitize(record, self.config.secret_values)
         line = json.dumps(
             clean, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         )
-        self._ensure_loaded()
-        with self._write_lock:
-            try:
-                self.config.output_path.parent.mkdir(parents=True, exist_ok=True)
-                with self.config.output_path.open("a", encoding="utf-8") as handle:
-                    handle.write(line + "\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            except OSError as exc:
+        with self._state_lock:
+            loaded = self._loaded
+        if not loaded:
+            self._load_existing_records()
+        observation_id = clean.get("observation_id")
+        if observation_id:
+            key = str(observation_id)
+            with self._state_lock:
+                if key in self._existing:
+                    self._health["skipped_duplicate"] += 1
+                    return True
+        try:
+            self.config.output_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.config.output_path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            with self._state_lock:
                 self._health["write_errors"] += 1
-                observation_id = clean.get("observation_id")
                 if observation_id:
                     self._seen.discard(str(observation_id))
-                LOGGER.warning(
-                    "Shyft simulation record write failed: %s",
-                    type(exc).__name__,
-                )
-                return False
-            observation_id = clean.get("observation_id")
-            if observation_id:
-                key = str(observation_id)
+            LOGGER.warning(
+                "Shyft simulation record write failed: %s",
+                type(exc).__name__,
+            )
+            return False
+        if observation_id:
+            key = str(observation_id)
+            with self._state_lock:
                 self._seen.add(key)
                 self._existing[key] = clean
         return True
+
+    def _submit_append(self, record: dict[str, Any]) -> Future[bool]:
+        self._ensure_io_started()
+        executor = self._io_executor
+        if executor is None:  # pragma: no cover - guarded by _ensure_io_started
+            raise RuntimeError("Shyft writer executor is not available")
+        return executor.submit(self._append_sync, record)
+
+    async def _append_async(self, record: dict[str, Any]) -> bool:
+        future = self._submit_append(record)
+        return await asyncio.wrap_future(future)
 
     def _record_not_run(
         self,
@@ -770,6 +833,7 @@ class ShyftSimulationObserver:
         status: str,
         error: str,
     ) -> None:
+        """Schedule a not-run row asynchronously; never writes inline."""
         row = self._base_row(self.config, request, observation_id)
         now = self._clock()
         row.update(
@@ -781,7 +845,7 @@ class ShyftSimulationObserver:
                 "simulation_error": error,
             }
         )
-        self._append(row)
+        self._submit_append(row)
 
     async def observe(
         self,
@@ -794,6 +858,8 @@ class ShyftSimulationObserver:
 
         An explicit ``observation_id`` that already has a durable record is
         idempotent: the existing record is returned without another RPC call.
+        Recovery and persistence are awaited asynchronously on the writer
+        thread, so the event loop is never blocked by disk I/O.
         """
         if not self.config.enabled:
             raise RuntimeError("Shyft simulation observer is disabled")
@@ -801,23 +867,29 @@ class ShyftSimulationObserver:
             raise RuntimeError("Shyft simulation observer is closed")
         if not isinstance(request, SimulationRequest):
             raise TypeError("request must be a SimulationRequest")
-        self._ensure_loaded()
+        await self._ensure_recovered_async()
+        existing: dict[str, Any] | None = None
+        pending_duplicate = False
         if observation_id is not None:
-            with self._write_lock:
-                existing = self._existing.get(observation_id)
-                if existing is not None:
+            with self._state_lock:
+                found = self._existing.get(observation_id)
+                if found is not None:
                     self._health["skipped_duplicate"] += 1
-                    return _sanitize(existing, self.config.secret_values)
-                if observation_id in self._seen and not _reserved:
+                    existing = found
+                elif observation_id in self._seen and not _reserved:
                     self._health["skipped_duplicate"] += 1
-                    raise RuntimeError(
-                        f"observation_id {observation_id!r} is already pending"
-                    )
-                if observation_id not in self._seen:
+                    pending_duplicate = True
+                elif observation_id not in self._seen:
                     self._seen.add(observation_id)
+            if existing is not None:
+                return _sanitize(existing, self.config.secret_values)
+            if pending_duplicate:
+                raise RuntimeError(
+                    f"observation_id {observation_id!r} is already pending"
+                )
         else:
             observation_id = uuid.uuid4().hex
-            with self._write_lock:
+            with self._state_lock:
                 self._seen.add(observation_id)
         row = self._base_row(self.config, request, observation_id)
         requested_ms = self._clock()
@@ -861,12 +933,13 @@ class ShyftSimulationObserver:
         row.update(response_fields)
         row["simulation_completed_ms"] = completed_ms
         row["response_latency_ms"] = latency_ms
-        persisted = self._append(row)
+        persisted = await self._append_async(row)
         status = str(row.get("simulation_status") or "unknown")
-        self._health["completed"] += 1
-        self._health[status] += 1
-        if not persisted:
-            self._health["unpersisted"] += 1
+        with self._state_lock:
+            self._health["completed"] += 1
+            self._health[status] += 1
+            if not persisted:
+                self._health["unpersisted"] += 1
         return _sanitize(row, self.config.secret_values)
 
     async def enqueue(
@@ -878,33 +951,33 @@ class ShyftSimulationObserver:
         """Queue a simulation without blocking the caller's trade path.
 
         Returns the observation id when queued, or ``None`` when disabled,
-        closing, or the bounded queue is full. A queued observation is written
-        later by a background worker; the caller must not wait for it.
+        closing, or the bounded queue is full. Recovery, simulation and writes
+        happen asynchronously off the caller/event-loop path.
         """
         if not self.config.enabled:
-            self._health["skipped_disabled"] += 1
+            self._inc_health("skipped_disabled")
             return None
         if self._closing:
-            self._health["dropped_closing"] += 1
+            self._inc_health("dropped_closing")
             return None
         if not isinstance(request, SimulationRequest):
             raise TypeError("request must be a SimulationRequest")
         try:
             await self._ensure_started()
         except Exception as exc:  # noqa: BLE001 - observer must not affect paper
-            self._health["start_failed"] += 1
+            self._inc_health("start_failed")
             LOGGER.warning(
                 "Shyft simulation observer failed to start: %s", type(exc).__name__
             )
             return None
         observation_id = observation_id or uuid.uuid4().hex
         if not self._reserve(observation_id):
-            self._health["dropped_duplicate"] += 1
+            self._inc_health("dropped_duplicate")
             return None
         try:
             self._queue.put_nowait((observation_id, request))
         except asyncio.QueueFull:
-            self._health["dropped_queue_full"] += 1
+            self._inc_health("dropped_queue_full")
             self._record_not_run(
                 request,
                 observation_id,
@@ -912,7 +985,7 @@ class ShyftSimulationObserver:
                 error="observer queue is full",
             )
             return None
-        self._health["enqueued"] += 1
+        self._inc_health("enqueued")
         return observation_id
 
     async def _worker(self) -> None:
@@ -927,13 +1000,27 @@ class ShyftSimulationObserver:
                         request, observation_id=observation_id, _reserved=True
                     )
                 except Exception as exc:  # noqa: BLE001 - worker must survive
-                    self._health["worker_errors"] += 1
+                    self._inc_health("worker_errors")
                     # Log only the type: transport errors can echo a URL key.
                     LOGGER.warning(
                         "Shyft simulation worker failed: %s", type(exc).__name__
                     )
             finally:
                 self._queue.task_done()
+
+    async def _drain_io_async(self) -> None:
+        with self._state_lock:
+            executor = self._io_executor
+        if executor is None:
+            return
+        barrier = executor.submit(lambda: None)
+        try:
+            await asyncio.wrap_future(barrier)
+        finally:
+            executor.shutdown(wait=False)
+            with self._state_lock:
+                if self._io_executor is executor:
+                    self._io_executor = None
 
     async def close(self, timeout_s: float | None = None) -> None:
         """Drain for a bounded time, mark leftovers, and close owned clients."""
@@ -947,7 +1034,7 @@ class ShyftSimulationObserver:
             try:
                 await asyncio.wait_for(self._queue.join(), timeout=timeout)
             except asyncio.TimeoutError:
-                self._health["drain_timeout"] += 1
+                self._inc_health("drain_timeout")
                 while True:
                     try:
                         item = self._queue.get_nowait()
@@ -962,7 +1049,7 @@ class ShyftSimulationObserver:
                                 status="not_run_shutdown",
                                 error="observer closed before simulation ran",
                             )
-                            self._health["dropped_shutdown"] += 1
+                            self._inc_health("dropped_shutdown")
                     finally:
                         self._queue.task_done()
             for worker in self._workers:
@@ -970,11 +1057,13 @@ class ShyftSimulationObserver:
             if self._workers:
                 await asyncio.gather(*self._workers, return_exceptions=True)
             self._workers.clear()
+        await self._drain_io_async()
         if self._owns_client and self._client is not None:
             await self._client.aclose()
             self._client = None
         self._closed = True
-        self._health["closed"] += 1
+        self._inc_health("closed")
+
 
 
 def build_parser() -> Any:

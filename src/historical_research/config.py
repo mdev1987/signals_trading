@@ -145,12 +145,28 @@ class SplitsConfig:
     When fewer than three calendar days are present, the dates are grouped by
     chronological unique timestamp quantiles instead. Selection uses only the
     validation split; the test split is never used to pick parameters.
+
+    Selection coverage constraints prevent a candidate from winning by
+    selectively dropping baseline entries or leaving filled entries unexited:
+    ``min_entry_coverage`` is the fraction of baseline validation entries the
+    candidate must also enter, and ``min_exit_coverage`` is the fraction of the
+    candidate's filled validation entries that must have a filled exit.
     """
 
     train_fraction: float = 0.6
     validation_fraction: float = 0.2
     selection_split: str = "validation"
     min_selection_trades: int = 20
+    min_entry_coverage: float = 0.95
+    min_exit_coverage: float = 0.95
+
+    def __post_init__(self) -> None:
+        if self.min_selection_trades < 0:
+            raise ValueError("min_selection_trades must be non-negative")
+        for name in ("min_entry_coverage", "min_exit_coverage"):
+            value = float(getattr(self, name))
+            if not (0.0 <= value <= 1.0):
+                raise ValueError(f"{name} must be between 0 and 1")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

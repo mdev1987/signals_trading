@@ -124,9 +124,15 @@ def normalize_event(
         "token_amount": to_float(event.get("tokenAmount")),
         "quote_amount": to_float(event.get("quoteAmount")),
         "notional_sol": canonical_notional_sol(event),
-        "price_sol": to_float(event.get("priceSol"))
-        if to_float(event.get("priceSol")) is not None
-        else to_float(event.get("price")),
+        "price_sol": (
+            to_float(event.get("priceSol"))
+            if to_float(event.get("priceSol")) is not None
+            else (
+                to_float(event.get("price"))
+                if quote_mint_text == WSOL_MINT
+                else None
+            )
+        ),
         "quote_price_sol": to_float(event.get("quotePriceSol")),
         "pool_fee_rate": to_float(event.get("poolFeeRate")),
         "sol_route_fee_rate": to_float(event.get("solRouteFeeRate")),

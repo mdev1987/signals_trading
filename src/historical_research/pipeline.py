@@ -333,8 +333,9 @@ def _finalize_research_outputs(
             "stage": "combined_matrix",
             "scenario": None,
             "basis": (
-                "no combined-matrix candidate met min_selection_trades on the "
-                "validation split"
+                "no combined-matrix candidate met the validation selection "
+                "constraints (min_selection_trades, entry coverage, exit "
+                "coverage)"
             ),
             "selected_on": "validation",
             "test_used_for_selection": False,
@@ -472,7 +473,7 @@ def rebuild_research_reports(run_dir: Path) -> dict[str, Any]:
     previous_optimization = json.loads(
         (run_dir / "optimization.json").read_text(encoding="utf-8")
     )
-    stages = dict(previous_optimization.get("stages") or {})
+    previous_stages = dict(previous_optimization.get("stages") or {})
     baseline_names = list(previous_optimization.get("baseline_scenarios") or [])
     if not baseline_names:
         baseline_names = [
@@ -485,6 +486,62 @@ def rebuild_research_reports(run_dir: Path) -> dict[str, Any]:
     )
     combined_hold_ms = previous_optimization.get("combined_matrix_hold_ms")
     combined_hold_source = previous_optimization.get("combined_matrix_hold_source")
+
+    # Recompute stage selections from the saved trade rows with the current
+    # fixed-validation-set selection contract. No simulation is rerun.
+    stages: dict[str, dict[str, Any]] = {}
+    ordered_previous_stages = [
+        name
+        for name in ("entry_sweep", "exit_sweep", "hold_sweep", "combined_matrix")
+        if name in previous_stages
+    ] + [
+        name
+        for name in previous_stages
+        if name
+        not in ("entry_sweep", "exit_sweep", "hold_sweep", "combined_matrix")
+    ]
+    for stage_name in ordered_previous_stages:
+        previous_stage = previous_stages[stage_name]
+        if not previous_stage.get("ran"):
+            stages[stage_name] = dict(previous_stage)
+            continue
+        candidate_names = [
+            str(item["scenario"])
+            for item in previous_stage.get("candidates", [])
+            if isinstance(item, dict) and item.get("scenario")
+        ]
+        if not candidate_names:
+            candidate_names = [
+                name
+                for name in scenario_order
+                if (scenario_defs.get(name) or {}).get("stage") == stage_name
+            ]
+        stage_scenarios: list[Scenario] = []
+        for name in candidate_names:
+            definition = scenario_defs.get(name)
+            if not isinstance(definition, dict):
+                continue
+            try:
+                stage_scenarios.append(Scenario.from_dict(definition))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not stage_scenarios:
+            stages[stage_name] = dict(previous_stage)
+            continue
+        recomputed = select_scenario(
+            stage_name,
+            stage_scenarios,
+            metrics_by_name,
+            config,
+            rows_by_name=rows_by_name,
+            split_assigner=split_assigner,
+            reference_name=reference_name,
+        )
+        recomputed["ran"] = True
+        if stage_name == "combined_matrix":
+            recomputed["hold_ms"] = combined_hold_ms
+            recomputed["hold_source"] = combined_hold_source
+        stages[stage_name] = recomputed
     archive_manifest = json.loads(
         (run_dir / "archive_manifest.json").read_text(encoding="utf-8")
     )
@@ -645,7 +702,13 @@ def run_research(
         for scenario in entry_scenarios:
             evaluate(scenario)
         entry_result = select_scenario(
-            "entry_sweep", entry_scenarios, metrics_by_name, config
+            "entry_sweep",
+            entry_scenarios,
+            metrics_by_name,
+            config,
+            rows_by_name=rows_by_name,
+            split_assigner=split_assigner,
+            reference_name=reference_name,
         )
         entry_result["ran"] = True
         stages["entry_sweep"] = entry_result
@@ -654,7 +717,13 @@ def run_research(
         for scenario in exit_scenarios:
             evaluate(scenario)
         exit_result = select_scenario(
-            "exit_sweep", exit_scenarios, metrics_by_name, config
+            "exit_sweep",
+            exit_scenarios,
+            metrics_by_name,
+            config,
+            rows_by_name=rows_by_name,
+            split_assigner=split_assigner,
+            reference_name=reference_name,
         )
         exit_result["ran"] = True
         stages["exit_sweep"] = exit_result
@@ -663,7 +732,13 @@ def run_research(
         for scenario in hold_scenarios:
             evaluate(scenario)
         hold_result = select_scenario(
-            "hold_sweep", hold_scenarios, metrics_by_name, config
+            "hold_sweep",
+            hold_scenarios,
+            metrics_by_name,
+            config,
+            rows_by_name=rows_by_name,
+            split_assigner=split_assigner,
+            reference_name=reference_name,
         )
         hold_result["ran"] = True
         stages["hold_sweep"] = hold_result
@@ -680,7 +755,13 @@ def run_research(
         for scenario in matrix_scenarios:
             evaluate(scenario)
         matrix_result = select_scenario(
-            "combined_matrix", matrix_scenarios, metrics_by_name, config
+            "combined_matrix",
+            matrix_scenarios,
+            metrics_by_name,
+            config,
+            rows_by_name=rows_by_name,
+            split_assigner=split_assigner,
+            reference_name=reference_name,
         )
         matrix_result["ran"] = True
         matrix_result["hold_ms"] = combined_hold_ms
