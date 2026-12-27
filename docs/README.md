@@ -76,4 +76,8 @@ decisions above, not instructions:
 ([`README_DATASET_BUILDER.md`](README_DATASET_BUILDER.md), formerly this
 directory's `README.md`).
 
+[`SHRINE_STAGE1_DATA_QUALITY.md`](SHRINE_STAGE1_DATA_QUALITY.md) is the Stage 1
+Shrine archive coverage and data-quality audit, including the Stage 2 adapter
+gates and go/no-go recommendation.
+
 `scanner_evidence_summary.csv` is a generated table for `SCANNER_EVIDENCE.md`.
